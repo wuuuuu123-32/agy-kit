@@ -1,6 +1,6 @@
 ---
 name: gemlatch-web
-description: 把大范围读码摸底、跨文件溯源与独立代码审查派给本机 GemLatch（Gemini 网页端 4 Neon High，0 弹窗只读，等待期 0 Token），为 Antigravity 主力节省高配额度；支持按需自动冷启动、跨通道并行（--detach / wait）以及精确按 chat_id 用完即删（0 历史残留）。当任务涉及读取/排查 ≥ 5 个代码文件、陌生仓库勘察、大范围 Diff 独立审查，或用户要求用 Gemini 网页端 / GemLatch 分流省额度时触发。
+description: 把大范围读码摸底、跨文件溯源、独立代码/方案审查，以及多文档/长日志跨文件综合、PDF/图片课件消化与长讲义初稿派给本机 GemLatch（Gemini 网页端 4 Neon High，0 弹窗只读，等待期 0 Token），为 Antigravity 主力节省高配额度；支持按需自动冷启动、跨通道并行（--detach / wait）以及精确按 chat_id 用完即删（0 历史残留）。当任务涉及读取/排查 ≥ 5 个代码文件、陌生仓库勘察、大范围 Diff 独立审查、≥ 3 份长文档/日志综合、附带 PDF/图片课件写重度讲义初稿，或用户要求用 Gemini 网页端 / GemLatch 分流省额度时触发。
 ---
 
 # GemLatch（Gemini Web 4 Neon High）全自动省额执行手册
@@ -10,9 +10,15 @@ description: 把大范围读码摸底、跨文件溯源与独立代码审查派�
 ## 1. 定位、并行边界与分工标准
 
 - **网页端内部严禁并发**：单人单号串行（防封红线），多条网页任务用 `delegate-batch` 顺序排队。
-- **跨通道真并行（推荐）**：主代理用 `--detach` 把耗时读码/审查丢给 Gemini 网页端后台跑，主代理同步做其他工作或并行拉起原生轻量 Flash 子代理 / Codex，需要结论时 `gemlatch wait <task_id>`（等待期 0 Token）收结果。
-- **优先派给 Gemini Web（0 弹窗只读）**：读取/排查 **≥ 5 个代码文件**、跨模块调用链溯源、陌生仓库摸底（`--template recon`）、大改动 `git diff` 独立审查（`--template review`）。
-- **由 Antigravity 主力直接做**：1~3 步轻任务、精准改代码与本地验收（先 `recon` 摸清路径行号，再由主力 `read_file` 复核关键行并落盘）、多模态/桌面/自由 Shell 任务，或代理未开时的温和降级。
+- **跨通道真并行（推荐）**：主代理用 `--detach` 把耗时读码/审查/长文档综合丢给 Gemini 网页端后台跑，主代理同步做其他工作或并行拉起原生轻量 Flash 子代理 / Codex，需要结论时 `gemlatch wait <task_id>`（等待期 0 Token）收结果。
+- **优先派给 Gemini Web（4 类高收益 0 弹窗只读场景）**：
+  1. **大范围代码摸底 / 跨文件排错（`--template recon`）**：读取或检索 **≥ 5 个代码文件**、梳理陌生目录结构、追踪跨模块调用链。
+  2. **独立 Diff / 架构方案第二意见审查（`--template review`）**：大改动完成后对 `git diff` 或关键模块/技术方案做独立审查。
+  3. **多文档 / 长日志 / 交接文档跨文件综合**：综合阅读 **≥ 3 份长 `.md`/`.txt`/`.log`/`.json` 或总计 >30KB** 的文字材料并提炼结论（配合 `--context-file`）。
+  4. **PDF / 图片课件消化与重度讲义 / 长文初稿**：学习讲义、长篇研究报告初稿等大输出生成（配合 `--attach <文件>`、跨目录加 `--attach-any`，并显式指定 `--report-path` 落盘，防止 3KB stdout 截断）。
+- **与原生 `flash` 子代理 / `context-mode` 的分工边界，及何时由主力直接做**：
+  - **秒级检索/过滤优先用 `flash` 或 `context-mode`**：快速多文件/日志信息提取、本地脚本跑大数据、磁盘盘点与普通检索优先走原生 `flash`/`flash_lite` 子代理或 `context-mode`（`ctx_execute`/`ctx_index`/`ctx_search`），秒级返回且无 20–40 秒网页冷启动开销；需要**深度高阶推理、跨多份长文档/PDF 综合或大篇幅长讲义初稿**时，再派给 `GemLatch 4 Neon High`。
+  - **1~3 步轻任务、精准改代码与本地验收**（先 `recon` 摸清路径行号，再由主力 `read_file` 复核关键行并落盘）、多步骤网页点击/桌面交互、或本地代理未开时的温和降级，均直接由主力/原生子代理完成。
 
 ## 2. 质量守门规则
 
@@ -52,6 +58,9 @@ node "$S\prepare-web.mjs"
 & $cfg.gemlatchExe delegate --detach --prompt "<任务说明>" --mention $cfg.mention --template recon --web-model Neon --format json --port $cfg.gatewayPort --cdp-port $cfg.cdpPort
 # ... 主力同步处理其他任务后收结果：
 & $cfg.gemlatchExe wait <task_id> --format json --port $cfg.gatewayPort
+
+# 附带 PDF/图片 & 长输出落盘（课件讲义 / 多文档综合）
+& $cfg.gemlatchExe delegate --prompt "<明确需消化的附件与长文结构要求，最后调用 report_task_done 提交>" --mention $cfg.mention --attach "<PDF/图片/长文档路径>" --attach-any --report-path "$($cfg.gemlatchDir)\.runtime\reports\<id>.json" --web-model Neon --format json --port $cfg.gatewayPort --cdp-port $cfg.cdpPort
 ```
 
 ### Step 5：精确按 `chat_url` 用完即删（0 历史残留）

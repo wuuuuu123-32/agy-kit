@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "codegraph": {
+      "command": "node",
+      "args": [
+        "<NPM_GLOBAL_ROOT>/@colbymchenry/codegraph/npm-shim.js",
+        "serve",
+        "--mcp"
+      ]
+    },
+    "context-mode": {
+      "command": "node",
+      "args": [
+        "<NPM_GLOBAL_ROOT>/context-mode/cli.mjs",
+        "server",
+        "--agent",
+        "gemini"
+      ]
+    }
+  }
+}

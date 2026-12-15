@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.1.0 (2026-12-16)
+
+### 新增
+- **原生省额插件 `plugins/token-guard/`（第 8 个插件）**：
+  - `PreToolUse (run_command)`：严格白名单匹配单行无副作用的只读高频开发命令（`git [-C ...] status/diff/log/show/branch`、`pytest`、`ruff check`、`tsc --noEmit`、`eslint`、`cargo check/test/clippy`、`gh pr/issue/run list/view/status/checks/diff`）自动前置 `rtk`；其余分支明确返回 `{"decision":"allow"}` 避免拦截正常命令。
+  - `PreInvocation (invocationNum === 0)`：扫描 `transcript.jsonl` 末尾估算上下文体量，跨过 `160K / 260K / 400K` 时通过 `metadata.user_markdown` 注入 **0 模型 Token** 的 `/compact` 提醒，低于 `100K` 自动重置状态。
+- **本地省 Token 工具集成脚本与示例配置**：
+  - 新增 `scripts/install-token-tools.ps1`：一键全局安装/合并配置 `context-mode` MCP 与 `@colbymchenry/codegraph` MCP 到 `~/.gemini/config/mcp_config.json`（保留用户已有配置），并检测 `rtk` 安装状态。
+  - 新增 `rules/mcp_config.example.json`（脱敏示例）。
+
+### 改进
+- **扩容 `gemlatch-web/skill/SKILL.md`**：适用范围从 ≥5 代码文件摸底与独立 Diff 审查，扩展到 **≥3 份长文档/长日志跨文件综合（`--context-file`）** 与 **PDF/图片课件消化、重度讲义/长文初稿（`--attach --attach-any --report-path`）**，并明确与原生 `flash` 子代理 / `context-mode` 的边界。
+- **升级 `rules/GEMINI.example.md`**：建立 `L1 原生 flash/flash_lite 子代理` → `L2 GemLatch (4 Neon High)` → `L3 High 主力` 三层模型调度与 `context-mode + CodeGraph + RTK/token-guard + /compact` 完整闭环。
+
+---
+
 ## v1.0.0 (2026-12-16)
 
 ### 新增
