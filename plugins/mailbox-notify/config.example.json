@@ -1,0 +1,28 @@
+{
+  "channel": "mail",
+  "notifyOn": "goals",
+  "longTaskMs": 60000,
+  "minToolCalls": 2,
+  "debounceMs": 60000,
+  "cleanupOld": true,
+  "mailTag": "[agy-notify]",
+  "approvalTimeoutMs": 60000,
+  "questionTimeoutMs": 60000,
+  "link": "https://antigravity.google.com",
+  "mail": {
+    "host": "smtp.qq.com",
+    "port": 465,
+    "starttls": false,
+    "user": "your-email@example.com",
+    "pass": "your-smtp-auth-code",
+    "to": "recipient@example.com"
+  },
+  "imap": {
+    "host": "imap.qq.com",
+    "port": 993
+  },
+  "ntfy": {
+    "topic": "",
+    "server": "https://ntfy.sh"
+  }
+}

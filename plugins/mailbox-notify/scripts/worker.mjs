@@ -1,0 +1,174 @@
+/**
+ * 独立后台发信/超时守护 worker：
+ *   - node worker.mjs send <payloadJsonPath>
+ *   - node worker.mjs wait <convStateFile> <callId> <timeoutMs>
+ * 复用 dsh-mailbox-notify/index.js 导出的 sendMail 与 dropOldMails（可通过 AGY_MAILBOX_NOTIFY_DIR 指定路径）。
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
+const STATE_DIR = process.env.PLUGIN_DATA || path.join(PLUGIN_ROOT, '.state');
+const LOG_FILE = path.join(STATE_DIR, 'notify.log');
+
+function log(msg) {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${msg}\n`, 'utf8');
+  } catch {}
+}
+
+function loadConfig() {
+  const upstreamDir = process.env.AGY_MAILBOX_NOTIFY_DIR || path.resolve(PLUGIN_ROOT, '..');
+  const candidates = [
+    process.env.AGY_MAILBOX_NOTIFY_CONFIG,
+    path.join(PLUGIN_ROOT, 'config.json'),
+    path.join(upstreamDir, 'config.json'),
+  ].filter(Boolean);
+
+  let merged = {
+    channel: 'mail',
+    cleanupOld: true,
+    mailTag: '[agy-notify]',
+    link: 'https://antigravity.google.com',
+    mailTimeoutMs: 15000,
+    timeoutMs: 25000,
+    mail: { host: '', port: 465, starttls: false, user: '', pass: '', to: '' },
+    imap: { host: 'imap.qq.com', port: 993 },
+    ntfy: { topic: '', server: 'https://ntfy.sh' },
+  };
+
+  for (const p of candidates.reverse()) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        merged = {
+          ...merged,
+          ...parsed,
+          mail: { ...(merged.mail || {}), ...(parsed.mail || {}) },
+          imap: { ...(merged.imap || {}), ...(parsed.imap || {}) },
+          ntfy: { ...(merged.ntfy || {}), ...(parsed.ntfy || {}) },
+        };
+      }
+    } catch {}
+  }
+  if (!process.env.AGY_NOTIFY_KEEP_DSH_TAG) {
+    merged.mailTag = '[agy-notify]';
+  }
+  if (!merged.link || merged.link.includes('.ts.net')) {
+    merged.link = 'https://antigravity.google.com';
+  }
+  return merged;
+}
+
+function encodeHeaderPart(text) {
+  const s = String(text || '').replace(/[\r\n]+/g, ' ').trim();
+  if (/^[\x20-\x7e]*$/.test(s)) return s;
+  return `=?UTF-8?B?${Buffer.from(s, 'utf8').toString('base64')}?=`;
+}
+
+function buildSubject(tag, rawSubject) {
+  const prefix = String(tag || '[agy-notify]').trim();
+  const rest = rawSubject.startsWith(prefix) ? rawSubject.slice(prefix.length).trim() : rawSubject;
+  return `${prefix} ${encodeHeaderPart(rest)}`;
+}
+
+async function deliver(cfg, subject, text) {
+  if (process.env.AGY_NOTIFY_DRYRUN === '1') {
+    log(`DRYRUN subject="${subject}" text=${JSON.stringify(text)}`);
+    return;
+  }
+
+  const upstreamDir = process.env.AGY_MAILBOX_NOTIFY_DIR || path.resolve(PLUGIN_ROOT, '..');
+  const upstreamEntry = path.join(upstreamDir, 'index.js');
+  if (!fs.existsSync(upstreamEntry)) {
+    throw new Error(`Missing dsh-mailbox-notify/index.js at ${upstreamEntry}. Set AGY_MAILBOX_NOTIFY_DIR to your dsh-mailbox-notify directory.`);
+  }
+  const dshMod = await import(pathToFileURL(upstreamEntry).href);
+  const { sendMail, dropOldMails } = dshMod;
+
+  if (cfg.channel === 'mail' || cfg.channel === 'both') {
+    if (cfg.cleanupOld) {
+      try {
+        const deleted = await dropOldMails(cfg);
+        log(`IMAP cleaned old mails: ${deleted}`);
+      } catch (e) {
+        log(`IMAP cleanup warning: ${e?.message || e}`);
+      }
+    }
+    const mailCfg = { ...cfg.mail, mailTimeoutMs: cfg.mailTimeoutMs ?? cfg.timeoutMs ?? 15000 };
+    const encodedSubject = buildSubject(cfg.mailTag, subject);
+    await sendMail(mailCfg, encodedSubject, text);
+    log(`SMTP sent: ${subject}`);
+  }
+
+  if ((cfg.channel === 'ntfy' || cfg.channel === 'both') && cfg.ntfy?.topic) {
+    try {
+      const url = `${cfg.ntfy.server || 'https://ntfy.sh'}/${encodeURIComponent(cfg.ntfy.topic)}`;
+      await fetch(url, {
+        method: 'POST',
+        headers: { Title: subject },
+        body: text,
+      });
+      log(`ntfy sent: ${subject}`);
+    } catch (e) {
+      log(`ntfy warning: ${e?.message || e}`);
+    }
+  }
+}
+
+async function runSend(payloadPath) {
+  let payload;
+  try {
+    payload = JSON.parse(fs.readFileSync(payloadPath, 'utf8'));
+  } catch (e) {
+    log(`Failed to read payload ${payloadPath}: ${e?.message || e}`);
+    return;
+  } finally {
+    try { fs.unlinkSync(payloadPath); } catch {}
+  }
+  const cfg = loadConfig();
+  await deliver(cfg, payload.subject, payload.text);
+}
+
+async function runWait(stateFile, callId, timeoutMsStr) {
+  const timeoutMs = Math.max(1000, Number(timeoutMsStr) || 60000);
+  await new Promise((r) => setTimeout(r, timeoutMs));
+
+  let state;
+  try {
+    state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  } catch {
+    return;
+  }
+  const item = state?.pending?.[callId];
+  if (!item) return; // 已在超时前完成或停止
+
+  const cfg = loadConfig();
+  const isQuestion = item.kind === 'question';
+  const waitedSec = Math.round((Date.now() - (item.startedAt || Date.now())) / 1000);
+  const titleSnippet = (state.lastUserInput || '未命名对话').replace(/\s+/g, ' ').slice(0, 36);
+  const subject = `${cfg.mailTag} ${isQuestion ? '⏳ 待回答' : '🔐 等审批/长操作'} · ${titleSnippet}`;
+  const lines = [
+    isQuestion ? '⏳ Agent 正在等你回答问题' : '🔐 工具等待确认或执行已超过阈值',
+    `已等待: ${waitedSec} 秒`,
+    `会话: ${(state.conversationId || '').slice(0, 8)}`,
+    `工作区: ${state.cwd || '(未知)'}`,
+    item.detail || '',
+    cfg.link ? `远程处理: ${cfg.link}` : '',
+  ].filter(Boolean);
+
+  await deliver(cfg, subject, lines.join('\n'));
+}
+
+async function main() {
+  const [mode, ...args] = process.argv.slice(2);
+  if (mode === 'send') await runSend(args[0]);
+  else if (mode === 'wait') await runWait(args[0], args[1], args[2]);
+}
+
+main().catch((e) => {
+  log(`Worker error: ${e?.stack || e?.message || e}`);
+});

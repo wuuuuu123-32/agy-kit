@@ -1,0 +1,11 @@
+{
+  "name": "cover-pipeline",
+  "displayName": "本地 AI 翻唱流水线",
+  "version": "1.0.0",
+  "description": "移植自 dsh-cover-pipeline：通过 9 个 MCP 工具驱动本机 MSST 与 DDSP-SVC，完成分离、移调、换声、混音与技术验收全流程。",
+  "suggestedPrompts": [
+    "跑一下 cover_doctor 检查翻唱环境和可用音色",
+    "用祥子的声音翻唱这首歌（先做 25 秒 pilot 试听）",
+    "列出当前可用的翻唱音色与工程状态"
+  ]
+}

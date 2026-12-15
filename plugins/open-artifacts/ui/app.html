@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>产物文件夹</title>
+<style>
+  :root {
+    color-scheme: light dark;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 14px;
+    background: var(--color-background-primary, #13151a);
+    color: var(--color-text-primary, #e8eaed);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+  .title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    font-size: 14px;
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  button {
+    cursor: pointer;
+    border: 1px solid var(--color-border-primary, rgba(255,255,255,0.14));
+    background: var(--color-background-secondary, rgba(255,255,255,0.06));
+    color: var(--color-text-primary, #e8eaed);
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-family: inherit;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover {
+    background: var(--color-background-tertiary, rgba(255,255,255,0.12));
+  }
+  button.primary {
+    background: #2563eb;
+    border-color: #2563eb;
+    color: #fff;
+    font-weight: 500;
+  }
+  button.primary:hover {
+    background: #1d4ed8;
+  }
+  select, input[type="text"] {
+    width: 100%;
+    border: 1px solid var(--color-border-primary, rgba(255,255,255,0.16));
+    background: var(--color-background-secondary, rgba(255,255,255,0.05));
+    color: var(--color-text-primary, #e8eaed);
+    border-radius: 7px;
+    padding: 6px 9px;
+    font-size: 12px;
+    font-family: inherit;
+    outline: none;
+  }
+  select:focus, input[type="text"]:focus {
+    border-color: #3b82f6;
+  }
+  .toolbar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 12px;
+    padding: 10px;
+    border-radius: 9px;
+    background: var(--color-background-secondary, rgba(255,255,255,0.04));
+    border: 1px solid var(--color-border-secondary, rgba(255,255,255,0.08));
+  }
+  .toolbar-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--color-text-secondary, #a8b0be);
+    cursor: pointer;
+    user-select: none;
+  }
+  .status {
+    padding: 8px 10px;
+    border-radius: 8px;
+    margin-bottom: 10px;
+    font-size: 12px;
+    display: none;
+    word-break: break-all;
+  }
+  .status.show { display: block; }
+  .status.ok {
+    background: rgba(34, 197, 94, 0.14);
+    border: 1px solid rgba(34, 197, 94, 0.35);
+    color: var(--color-text-primary, #e8eaed);
+  }
+  .status.err {
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    color: var(--color-text-primary, #fecaca);
+  }
+  .section-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    color: var(--color-text-secondary, #9aa4b2);
+    margin: 10px 0 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .card-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .card {
+    padding: 10px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--color-border-primary, rgba(255,255,255,0.12));
+    background: var(--color-background-secondary, rgba(255,255,255,0.04));
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s, transform 0.08s;
+  }
+  .card:hover {
+    border-color: #3b82f6;
+    background: var(--color-background-tertiary, rgba(59,130,246,0.1));
+  }
+  .card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .card-name {
+    font-weight: 600;
+    font-size: 13px;
+    word-break: break-all;
+  }
+  .badge {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(59, 130, 246, 0.16);
+    color: var(--color-text-info, #93c5fd);
+    white-space: nowrap;
+  }
+  .badge.ext { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+  .badge.blender { background: rgba(168, 85, 247, 0.2); color: #d8b4fe; }
+  .card-path {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11px;
+    color: var(--color-text-secondary, #9aa4b2);
+    margin-top: 4px;
+    word-break: break-all;
+  }
+  .card-files {
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--color-text-tertiary, #7f8a99);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .file-chip {
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: rgba(255,255,255,0.05);
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .empty {
+    padding: 16px 12px;
+    text-align: center;
+    border-radius: 9px;
+    border: 1px dashed var(--color-border-primary, rgba(255,255,255,0.18));
+    color: var(--color-text-secondary, #9aa4b2);
+    margin-bottom: 10px;
+  }
+  .quick-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .create-box {
+    margin-top: 12px;
+    padding: 10px;
+    border-radius: 9px;
+    background: var(--color-background-secondary, rgba(255,255,255,0.03));
+    border: 1px solid var(--color-border-secondary, rgba(255,255,255,0.08));
+    display: flex;
+    gap: 6px;
+  }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="title-wrap">
+      <span>📂 产物文件夹</span>
+    </div>
+    <div class="controls">
+      <button id="btn-open-all" style="display:none">全部打开</button>
+      <button id="btn-refresh">刷新</button>
+    </div>
+  </div>
+
+  <div class="toolbar">
+    <select id="conv-select" title="切换要查看产物目录的对话"></select>
+    <div class="toolbar-row">
+      <label class="toggle">
+        <input type="checkbox" id="chk-auto-open" checked />
+        <span>仅 1 个产物目录时自动打开资源管理器</span>
+      </label>
+    </div>
+  </div>
+
+  <div id="status" class="status"></div>
+  <div id="content">
+    <div class="empty">正在扫描会话产物目录…</div>
+  </div>
+
+  <div class="section-label"><span>快捷兜底入口</span></div>
+  <div class="quick-row" id="quick-row"></div>
+
+  <div class="create-box">
+    <input type="text" id="new-dir-name" placeholder="新建工作区产物子目录名（如 report-ch05）" />
+    <button id="btn-create" class="primary">新建并打开</button>
+  </div>
+  <div id="perf-tag" style="margin-top:8px;font-size:11px;color:var(--color-text-tertiary,#6b7280);text-align:right;"></div>
+
+<!--__BOOTSTRAP__-->
+<script>
+(() => {
+  let reqId = 1;
+  const pending = new Map();
+  let currentData = null;
+  let autoOpenedKey = '';
+
+  function postRpc(msg) {
+    window.parent.postMessage(msg, '*');
+  }
+
+  function sendRequest(method, params) {
+    const id = reqId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      postRpc({ jsonrpc: '2.0', id, method, params });
+      setTimeout(() => {
+        if (pending.has(id)) {
+          pending.delete(id);
+          reject(new Error(`RPC timeout: ${method}`));
+        }
+      }, 15000);
+    });
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx) return;
+    if (ctx.theme) {
+      document.documentElement.dataset.theme = ctx.theme;
+      document.documentElement.style.colorScheme = ctx.theme;
+    }
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === 'object') {
+      for (const [k, v] of Object.entries(vars)) {
+        if (typeof v === 'string') {
+          document.documentElement.style.setProperty(k.startsWith('--') ? k : `--${k}`, v);
+        }
+      }
+    }
+  }
+
+  window.addEventListener('message', (ev) => {
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
+
+    // 响应来自 host 的 ping 等请求
+    if (msg.method && msg.id !== undefined) {
+      if (msg.method === 'ping') {
+        postRpc({ jsonrpc: '2.0', id: msg.id, result: {} });
+      }
+      return;
+    }
+
+    // 处理我们发出的请求响应
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      else resolve(msg.result);
+      return;
+    }
+
+    // 处理 host 推送通知
+    if (msg.method === 'ui/notifications/host-context-changed') {
+      applyHostContext(msg.params);
+    } else if (msg.method === 'ui/notifications/tool-result') {
+      const sc = msg.params && msg.params.structuredContent;
+      if (sc) renderState(sc, true);
+    } else if (msg.method === 'ui/notifications/tool-input') {
+      setStatus('正在扫描产物目录…', 'ok');
+    }
+  });
+
+  function setStatus(text, type = 'ok') {
+    const el = document.getElementById('status');
+    if (!text) { el.className = 'status'; el.textContent = ''; return; }
+    el.className = `status show ${type}`;
+    el.textContent = text;
+  }
+
+  async function callAppTool(name, args = {}) {
+    const res = await sendRequest('tools/call', { name, arguments: args });
+    if (res && res.isError) {
+      const msg = (res.content && res.content[0] && res.content[0].text) || '操作失败';
+      throw new Error(msg);
+    }
+    return res;
+  }
+
+  async function openDir(dirPath) {
+    try {
+      const res = await callAppTool('app_open_dir', { path: dirPath });
+      const msg = (res && res.content && res.content[0] && res.content[0].text) || `已打开 ${dirPath}`;
+      setStatus(msg, 'ok');
+    } catch (e) {
+      setStatus(`❌ 打开失败：${e.message}`, 'err');
+    }
+  }
+
+  function badgeClass(kind) {
+    if (kind === 'blender-inferred') return 'badge blender';
+    if (kind === 'external' || kind === 'workspace-root') return 'badge ext';
+    return 'badge';
+  }
+
+  function escapeHtml(s) {
+    return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function renderState(data, allowAutoOpen = false) {
+    currentData = data;
+    const select = document.getElementById('conv-select');
+    const chk = document.getElementById('chk-auto-open');
+    const btnAll = document.getElementById('btn-open-all');
+    const content = document.getElementById('content');
+    const quick = document.getElementById('quick-row');
+
+    chk.checked = data.prefs?.autoOpenSingle !== false;
+
+    const convs = Array.isArray(data.conversations) ? data.conversations : [];
+    // 按项目分组（<optgroup>），与左侧边栏一一对应
+    const byProject = new Map();
+    for (const c of convs) {
+      const p = c.projectName || '其他';
+      if (!byProject.has(p)) byProject.set(p, []);
+      byProject.get(p).push(c);
+    }
+    let optsHtml = '';
+    for (const [proj, list] of byProject.entries()) {
+      optsHtml += `<optgroup label="📂 ${escapeHtml(proj)}">`;
+      for (const c of list) {
+        const selected = c.id === data.conversationId ? 'selected' : '';
+        const t = c.timeText ? ` · ${c.timeText}` : '';
+        optsHtml += `<option value="${escapeHtml(c.id)}" ${selected}>${escapeHtml(c.title)}${escapeHtml(t)}</option>`;
+      }
+      optsHtml += `</optgroup>`;
+    }
+    select.innerHTML = optsHtml || `<option value="">${escapeHtml(data.conversationTitle || data.conversationId || '当前会话')}</option>`;
+
+    const dirs = Array.isArray(data.dirs) ? data.dirs : [];
+    const wsDirs = dirs.filter((d) => d.kind === 'workspace-sub' || d.kind === 'blender-inferred');
+    const extDirs = dirs.filter((d) => d.kind === 'workspace-root' || d.kind === 'external');
+    const brainDirs = dirs.filter((d) => d.kind === 'brain');
+    const primaryDirs = wsDirs.length ? wsDirs : extDirs;
+    btnAll.style.display = primaryDirs.length > 1 ? 'inline-block' : 'none';
+
+    function renderGroup(title, list) {
+      if (!list.length) return '';
+      const cards = list.map((d) => {
+        const idx = dirs.indexOf(d);
+        const fileChips = (d.files || []).slice(0, 6).map((f) => {
+          const base = f.split(/[/\\]/).pop();
+          return `<span class="file-chip">${escapeHtml(base)}</span>`;
+        }).join('');
+        const more = d.fileCount > 6 ? `<span class="file-chip">+${d.fileCount - 6}</span>` : '';
+        return `
+          <div class="card" data-idx="${idx}">
+            <div class="card-top">
+              <span class="card-name">📁 ${escapeHtml(d.label)}</span>
+              <span class="${badgeClass(d.kind)}">${d.fileCount > 0 ? `${d.fileCount} 个文件` : '按时间推断'}</span>
+            </div>
+            <div class="card-path">${escapeHtml(d.dir)}</div>
+            ${fileChips ? `<div class="card-files">${fileChips}${more}</div>` : ''}
+          </div>
+        `;
+      }).join('');
+      return `<div class="section-label"><span>${title}</span></div><div class="card-list">${cards}</div>`;
+    }
+
+    if (!dirs.length) {
+      content.innerHTML = `<div class="empty">对话「${escapeHtml(data.conversationTitle || '')}」暂未检测到产出文件目录。<br/>可用下方快捷入口打开工作区或新建子目录。</div>`;
+    } else {
+      content.innerHTML =
+        renderGroup(wsDirs.length > 1 ? `本对话工作区产物（${wsDirs.length} 个目录 — 点击选择打开）` : '本对话工作区产物（点击打开）', wsDirs) +
+        renderGroup('工作区外修改 / 根目录', extDirs) +
+        renderGroup('AGY 对话内部产物', brainDirs);
+      content.querySelectorAll('.card').forEach((card) => {
+        card.addEventListener('click', () => {
+          const d = dirs[Number(card.dataset.idx)];
+          if (d) openDir(d.dir);
+        });
+      });
+    }
+
+    // 快捷兜底按钮
+    const quickButtons = [];
+    if (data.cwd) quickButtons.push({ label: '打开工作区根目录', path: data.cwd });
+    if (data.brainDir) quickButtons.push({ label: '打开 AGY 对话产物 (brain)', path: data.brainDir });
+    if (data.blenderRoot) quickButtons.push({ label: '打开 Blender 产物根', path: data.blenderRoot });
+    quick.innerHTML = '';
+    for (const qb of quickButtons) {
+      const b = document.createElement('button');
+      b.textContent = qb.label;
+      b.addEventListener('click', () => openDir(qb.path));
+      quick.appendChild(b);
+    }
+
+    // 核心特性：只有 1 个主产物目录 + 开启自动打开 → 立即弹出资源管理器（同一目录不重复弹）
+    if (allowAutoOpen && chk.checked && primaryDirs.length === 1) {
+      const only = primaryDirs[0];
+      const key = `${data.conversationId}:${only.dir}`;
+      if (autoOpenedKey !== key) {
+        autoOpenedKey = key;
+        openDir(only.dir);
+      }
+    }
+  }
+
+  async function refresh(convId = '', allowAutoOpen = false) {
+    try {
+      setStatus('');
+      const res = await callAppTool('app_get_state', convId ? { conversationId: convId } : {});
+      if (res && res.structuredContent) {
+        renderState(res.structuredContent, allowAutoOpen);
+      }
+    } catch (e) {
+      setStatus(`❌ 刷新失败：${e.message}`, 'err');
+    }
+  }
+
+  document.getElementById('btn-refresh').addEventListener('click', () => {
+    const sel = document.getElementById('conv-select').value;
+    autoOpenedKey = '';
+    refresh(sel, false);
+  });
+
+  document.getElementById('conv-select').addEventListener('change', (e) => {
+    autoOpenedKey = '';
+    refresh(e.target.value, false);
+  });
+
+  document.getElementById('btn-open-all').addEventListener('click', async () => {
+    if (!currentData) return;
+    const dirs = (currentData.dirs || []).filter((d) => d.kind !== 'brain');
+    for (const d of dirs) {
+      await openDir(d.dir);
+    }
+  });
+
+  document.getElementById('chk-auto-open').addEventListener('change', async (e) => {
+    try {
+      await callAppTool('app_set_pref', { autoOpenSingle: e.target.checked });
+      setStatus(e.target.checked ? '已开启：仅 1 个产物目录时自动打开' : '已关闭自动打开，始终先显示列表', 'ok');
+    } catch (err) {
+      setStatus(`保存设置失败：${err.message}`, 'err');
+    }
+  });
+
+  document.getElementById('btn-create').addEventListener('click', async () => {
+    const input = document.getElementById('new-dir-name');
+    const name = input.value.trim();
+    if (!name) { setStatus('请先输入要新建的子目录名称', 'err'); return; }
+    try {
+      const res = await callAppTool('app_create_dir', {
+        name,
+        workspace: currentData?.cwd || '',
+      });
+      const msg = (res && res.content && res.content[0] && res.content[0].text) || '已创建并打开';
+      input.value = '';
+      setStatus(msg, 'ok');
+    } catch (err) {
+      setStatus(`❌ 创建失败：${err.message}`, 'err');
+    }
+  });
+
+  let rpcReady = false;
+
+  function notifySize() {
+    try {
+      postRpc({
+        jsonrpc: '2.0',
+        method: 'ui/notifications/size-changed',
+        params: {
+          width: document.documentElement.scrollWidth || window.innerWidth,
+          height: document.documentElement.scrollHeight || document.body.scrollHeight || 420,
+        },
+      });
+    } catch {}
+  }
+
+  // 1) 首帧 0ms 瞬出：直接渲染 resources/read 内联的 __INITIAL_DATA__，无需等待任何二次 RPC 往返
+  if (window.__INITIAL_DATA__) {
+    renderState(window.__INITIAL_DATA__, false);
+    const pt = document.getElementById('perf-tag');
+    if (pt && typeof window.__INITIAL_DATA__.serverMs === 'number') {
+      pt.textContent = `⚡ 后端耗时 ${window.__INITIAL_DATA__.serverMs} ms`;
+    }
+  }
+
+  // 2) 并行完成 SEP-1865 握手 + 上报尺寸，握手就绪后立即执行单目录自动打开（如有）
+  (async () => {
+    try {
+      const initRes = await sendRequest('ui/initialize', {
+        appInfo: { name: 'open-artifacts', version: '1.3.0' },
+        appCapabilities: {},
+        protocolVersion: '2026-01-26',
+      });
+      rpcReady = true;
+      applyHostContext(initRes?.hostContext);
+      postRpc({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
+      notifySize();
+
+      if (window.__INITIAL_DATA__) {
+        // 握手就绪后，如果开启了“仅 1 个目录自动打开”，立刻触发打开
+        const d = window.__INITIAL_DATA__;
+        const wsDirs = (d.dirs || []).filter((x) => x.kind === 'workspace-sub' || x.kind === 'blender-inferred');
+        const extDirs = (d.dirs || []).filter((x) => x.kind === 'workspace-root' || x.kind === 'external');
+        const primary = wsDirs.length ? wsDirs : extDirs;
+        if (d.prefs?.autoOpenSingle !== false && primary.length === 1) {
+          const only = primary[0];
+          const key = `${d.conversationId}:${only.dir}`;
+          if (autoOpenedKey !== key) {
+            autoOpenedKey = key;
+            openDir(only.dir);
+          }
+        }
+      } else {
+        refresh('', true);
+      }
+    } catch (e) {
+      if (!currentData) setStatus(`初始化连接失败：${e.message}`, 'err');
+    }
+  })();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "gemlatchDir": "D:/tools/gemlatch",
+  "gemlatchExe": "D:/tools/gemlatch/pkg/gemlatch.exe",
+  "ngrokExe": "D:/tools/gemlatch/pkg/ngrok.exe",
+  "allowlist": "D:/tools/gemlatch/pkg/allowlist.toml",
+  "keyFile": "D:/tools/gemlatch/.runtime/secret.key",
+  "ngrokConfig": "D:/tools/gemlatch/.runtime/ngrok.yml",
+  "ngrokUrl": "https://your-static-domain.ngrok-free.dev",
+  "chromeExe": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "chromeProfileDir": "",
+  "proxyHost": "127.0.0.1",
+  "proxyPort": 7897,
+  "gatewayPort": 3006,
+  "cdpPort": 9222,
+  "mention": "Gemlatch",
+  "defaultRoot": ""
+}

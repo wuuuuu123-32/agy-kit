@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cover-pipeline-mcp": {
+      "command": "node",
+      "args": ["__PLUGIN_ROOT__/scripts/mcp-server.mjs"]
+    }
+  }
+}

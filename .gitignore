@@ -1,0 +1,18 @@
+# Local secrets & configs
+**/config.json
+**/skills-map.json
+**/*.key
+**/secret.key
+**/ngrok.yml
+**/current-mcp-url.txt
+**/.env
+**/.env.*
+
+# Runtime state & logs
+**/.state/
+**/.data/
+**/.runtime/
+**/*.log
+node_modules/
+.DS_Store
+Thumbs.db

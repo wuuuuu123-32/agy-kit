@@ -1,0 +1,11 @@
+{
+  "name": "personal-skills",
+  "displayName": "个人工作流技能包（AGY 适配壳）",
+  "version": "1.0.0",
+  "description": "将原有 DSH / 个人工作流技能一键桥接适配到 Antigravity 的插件壳：含 AGY 原生工具映射规则与 sync-skills.mjs 同步脚本。",
+  "suggestedPrompts": [
+    "帮我把这个 B 站视频用 video-digest 总结一下",
+    "用 study-pack 把这份课件整理成讲义 PDF",
+    "用 disk-cleanup 帮我分析磁盘大文件占用"
+  ]
+}
