@@ -1,5 +1,5 @@
-// Ensures debug Chrome (CDP) is on a clean English Gemini Web chat (?hl=en)
-// with model = 4 Neon and Thinking level = High (no Google account language change required).
+// Ensures debug Chrome (CDP 9222) is on a clean English Gemini Web chat (?hl=en)
+// with model = 4 Neon and Thinking level = High.
 const cdpPort = process.argv[2] || '9222';
 const skipNav = process.argv.includes('--no-nav');
 
@@ -36,16 +36,22 @@ async function main() {
     return res?.result?.value;
   };
 
-  if (!skipNav) {
+  await send('Page.bringToFront').catch(() => {});
+
+  const isCleanHome = /^https:\/\/gemini\.google\.com\/app(\?hl=en)?\/?$/.test(tab.url || '');
+  if (!skipNav && !isCleanHome) {
     await send('Page.navigate', { url: 'https://gemini.google.com/app?hl=en' });
     await sleep(3500);
   }
 
+  const findBtnJs = `[...document.querySelectorAll('button')].find(x => x.offsetParent !== null && (/Hydrogen|Neon|Carbon|Auto/i.test((x.innerText||'').trim()) || /Open mode picker/i.test(x.getAttribute('aria-label')||'')))`;
+
+  // Wait up to 25s for model selector button to appear
   let btnText = '';
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 25; i++) {
     btnText = await evalJs(`(() => {
-      const b = [...document.querySelectorAll('button')].find(x => x.offsetParent !== null && /Hydrogen|Neon|Carbon|Auto/i.test((x.innerText||'').trim()));
-      return b ? b.innerText.trim() : '';
+      const b = ${findBtnJs};
+      return b ? (b.innerText || b.getAttribute('aria-label') || '').trim() : '';
     })()`);
     if (btnText) break;
     await sleep(1000);
@@ -58,8 +64,9 @@ async function main() {
     process.exit(2);
   }
 
+  // Open model menu, ensure 4 Neon + Thinking level High
   await evalJs(`(() => {
-    const b = [...document.querySelectorAll('button')].find(x => x.offsetParent !== null && /Hydrogen|Neon|Carbon|Auto/i.test((x.innerText||'').trim()));
+    const b = ${findBtnJs};
     if (b) b.click();
   })()`);
   await sleep(600);
@@ -75,12 +82,13 @@ async function main() {
   if (neonChecked === 'SWITCHED_NEON') {
     await sleep(800);
     await evalJs(`(() => {
-      const b = [...document.querySelectorAll('button')].find(x => x.offsetParent !== null && /Hydrogen|Neon|Carbon|Auto/i.test((x.innerText||'').trim()));
+      const b = ${findBtnJs};
       if (b) b.click();
     })()`);
     await sleep(600);
   }
 
+  // Open Thinking level submenu and ensure High
   await evalJs(`(() => {
     const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => /Thinking level/i.test(e.innerText||''));
     if (el) el.click();
@@ -102,7 +110,7 @@ async function main() {
     (await evalJs(`JSON.stringify({
       url: location.href,
       lang: document.documentElement.lang,
-      btn: (([...document.querySelectorAll('button')].find(x => x.offsetParent !== null && /Hydrogen|Neon|Carbon|Auto/i.test((x.innerText||'').trim()))?.innerText)||'').trim()
+      btn: ((${findBtnJs}?.innerText)||'').trim()
     })`)) || '{}'
   );
 

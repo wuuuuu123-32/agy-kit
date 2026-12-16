@@ -14,13 +14,14 @@ description: 把大范围读码摸底、跨文件溯源、独立代码/方案审
 - **优先派给 Gemini Web（4 类高收益 0 弹窗只读场景）**：
   1. **大范围代码摸底 / 跨文件排错（`--template recon`）**：读取或检索 **≥ 5 个代码文件**、梳理陌生目录结构、追踪跨模块调用链。
   2. **独立 Diff / 架构方案第二意见审查（`--template review`）**：大改动完成后对 `git diff` 或关键模块/技术方案做独立审查。
-  3. **多文档 / 长日志 / 交接文档跨文件综合**：综合阅读 **≥ 3 份长 `.md`/`.txt`/`.log`/`.json` 或总计 >40KB** 的文字材料并提炼结论（配合 `--context-file`）。
-  4. **PDF / 图片课件消化与重度讲义 / 长文初稿**：预计输出 **>5,000 字**或一次新建/大改 **≥ 3 份重度长文档**（配合 `--attach <文件>`、跨目录加 `--attach-any`，并显式指定 `--report-path` 落盘，防止 3KB stdout 截断）。
+  3. **多文档 / 长日志 / 交接文档跨文件综合**：综合阅读 **≥ 3 份长 `.md`/`.txt`/`.log`/`.json` 或总计 ≥50KB** 的文字材料并提炼结论（一律配合 `-ContextFile` 本地 MCP 0 秒直读）。
+  4. **PDF / 图片课件消化与重度讲义 / 长文初稿**：一次性产出 **≥ 8,000 字**或 **≥ 3 份重度长文档初稿**（仅工作区外扫描 PDF/图片用 `-Attach`，长输出必用 `-OutFile` 走 `extract-last-reply.mjs` 无损抓原文，绕开 `summary` 5,200 字符硬截断）。
 - **与原生 `flash` 子代理 / `context-mode` 的分工边界，及速度与质量防线**：
-  - **不强塞网页端的速度/质量边界**：网页端单号严格串行且有 20–40 秒冷启动，**≤3,000 字中短文档、强交互局部快改、SVG/LaTeX 精细调版、急需秒级返回的小任务**绝不强塞网页端。
-  - **秒级检索与看图隔离走 `flash` 或 `context-mode`**：批量验收截图（≥3 张图）QA、秒级磁盘/日志/多文档信息过滤，以及规格已完全冻结的 ≥3 个本地文件并发改写优先走原生 `flash` 子代理或 `context-mode`（`ctx_execute`/`ctx_index`/`ctx_search`）；严禁把核心架构决策或复杂深度推导降级丢给 `flash`。
+  - **不强塞网页端的盈亏与速度边界**：网页端单号严格串行且固有 2–3 分钟深度思考耗时，**≤5,000 字或 ≤5 页单份 PDF/速查表、强交互局部快改、SVG/LaTeX 精细调版、急需秒级返回的小任务**严禁强塞网页端（改由主力或单次 `flash` 2–3 分钟交付）。
+  - **秒级检索与看图隔离走 `flash` 或 `context-mode`**：批量验收截图（≥3 张图）QA（仅修 P0 硬伤且最多返工 1 轮）、秒级磁盘/日志/多文档信息过滤，以及规格已完全冻结的 ≥3 个本地文件并发改写优先走原生 `flash` 子代理或 `context-mode`（`ctx_execute`/`ctx_index`/`ctx_search`）；严禁把核心架构决策或复杂深度推导降级丢给 `flash`。
   - **1~3 步轻任务、精准改代码与本地验收**（先 `recon` 摸清路径行号，再由主力 `read_file` 复核关键行并落盘）、多步骤网页点击/桌面交互均由主力或原生子代理完成。
-  - **代理未开时自动拉起与 12 秒熔断降级**：若 `proxy_ok=false` 且 `config.json` 配有 `proxyExe`，先尝试用 `app_launch` 自动拉起并轮询复检 ≤12 秒；未配置或超时再温和降级。
+  - **三条实测铁律（必守）**：① 优先通过 `run-gemlatch.ps1` 单命令调用（把 6 步合并成 1 个回合）；② 严禁在 `run_command` 中用 `--detach`（Windows Job Object 会误杀 worker）；③ 重度长文（>5,200 字）使用 `-AllowTextSentinel -OutFile` 无损抓 Copy 原文（重度 KaTeX 渲染触发 2.5s CDP 冻结时脚本自动 `--wait-done` 抢救抓回；也可分两段 ≤4,500 字走 `report_task_done`），工作区内文件一律走 `-ContextFile` 而非 `-Attach`（免网页附件 30s 超时）。
+  - **代理未开时自动拉起与 12 秒熔断降级**：若 `proxy_ok=false` 且 `config.json` 配有 `proxyExe`，自动拉起并轮询复检 ≤12 秒；未配置或超时再温和降级。
 
 ## 2. 质量守门规则
 
@@ -28,48 +29,34 @@ description: 把大范围读码摸底、跨文件溯源、独立代码/方案审
 2. 动代码前必须用 `read_file` 复核简报中给出的关键行，不盲信摘要。
 3. 同一子任务最多委派 2 轮；超时或截断由主力接管收尾。
 
-## 3. 全自动闭环流程（免手动开程序 + 0 历史残留）
+## 3. 全自动单命令一键闭环（免手动开程序 + 零截断 + 0 历史残留）
 
 设 `$S = if ($env:AGY_GEMLATCH_SCRIPTS) { $env:AGY_GEMLATCH_SCRIPTS } else { Join-Path $env:USERPROFILE ".gemini\config\skills\gemlatch-web\scripts" }`：
 
-### Step 1：1 秒探活
+### 首选入口：`run-gemlatch.ps1`（1 条命令跑完探活、锁模型、派单、无损抓全文与删对话）
 ```powershell
-powershell -ExecutionPolicy Bypass -File "$S\ensure-gemlatch.ps1" -CheckOnly
+# 1) 重度长文档 / 讲义初稿（加 -AllowTextSentinel 让网页端完整吐出正文并抓 Copy 原文落盘 -OutFile，绕开 5,200 字符截断）
+powershell -ExecutionPolicy Bypass -File "$S\run-gemlatch.ps1" `
+  -Root "<当前工作区绝对路径>" `
+  -PromptFile "<提示词.txt>" `
+  -ContextFile @("相对路径/讲义.md") `
+  -OutFile "<目标输出.md>" `
+  -AllowTextSentinel
+
+# 2) 大范围读码摸底 / Diff 审查
+powershell -ExecutionPolicy Bypass -File "$S\run-gemlatch.ps1" `
+  -Root "<仓库绝对路径>" `
+  -Template recon `
+  -Prompt "<明确排查问题、范围，最后调用 report_task_done 提交>" `
+  -OutFile "<分析报告.md>"
 ```
+*(执行 `run_command` 设 `WaitMsBeforeAsync: 10000`、`NotificationTimeoutSeconds: 300`，勿用 `--detach`。)*
 
-### Step 2：自动冷启动缺失组件
-- `proxy_ok=false`：若 `config.json` 配置了 `proxyExe`（如本地 Clash/代理客户端路径），**先自动调用 `desktop-control` 的 `app_launch` 拉起 `cfg.proxyExe` 并轮询复检 `proxyPort` 最多 12 秒**；就绪即正常派单，若未配置或 12 秒超时则触发熔断，温和降级由主力/原生子代理完成。
-- `gateway_ok=false` 或 `ngrok_ok=false`：使用 **`run_command(IsDaemon: true)`** 启动保活：
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File "$S\ensure-gemlatch.ps1" -RunServices -Root "<当前工作区绝对路径>"
-  ```
-- `cdp_ok=false`：通过 `desktop-control` 的 `app_launch` 拉起带 `--remote-debugging-port=9222`、`--user-data-dir=<独立目录>`、`--proxy-server=http://127.0.0.1:<proxyPort>`、`--proxy-bypass-list=localhost;127.0.0.1;<local>`、`--lang=en-US` 的调试 Chrome 打开 `https://gemini.google.com/app?hl=en`。
-- 目标目录与当前 `root` 不同时，运行 `& $cfg.gemlatchExe workspace set "<目标目录>" --port <gatewayPort>` 热切目录。
-
-### Step 3：切干净英文对话并锁定 `4 Neon (High)`
-```powershell
-node "$S\prepare-web.mjs"
-```
-
-### Step 4：同步或 `--detach` 跨通道并行派单
-```powershell
-# 同步模式（等待期主力 0 Token）
-& $cfg.gemlatchExe delegate --prompt "<明确范围、要求输出文件路径与行号并调用 report_task_done>" --mention $cfg.mention --template recon --web-model Neon --format json --port $cfg.gatewayPort --cdp-port $cfg.cdpPort
-
-# 跨通道并行模式
-& $cfg.gemlatchExe delegate --detach --prompt "<任务说明>" --mention $cfg.mention --template recon --web-model Neon --format json --port $cfg.gatewayPort --cdp-port $cfg.cdpPort
-# ... 主力同步处理其他任务后收结果：
-& $cfg.gemlatchExe wait <task_id> --format json --port $cfg.gatewayPort
-
-# 附带 PDF/图片 & 长输出落盘（课件讲义 / 多文档综合）
-& $cfg.gemlatchExe delegate --prompt "<明确需消化的附件与长文结构要求，最后调用 report_task_done 提交>" --mention $cfg.mention --attach "<PDF/图片/长文档路径>" --attach-any --report-path "$($cfg.gemlatchDir)\.runtime\reports\<id>.json" --web-model Neon --format json --port $cfg.gatewayPort --cdp-port $cfg.cdpPort
-```
-
-### Step 5：精确按 `chat_url` 用完即删（0 历史残留）
-任务完成且不再需要 `--continue` 追问后，**必须**用返回 JSON 中的精确 `chat_url` 清理本次临时对话：
-```powershell
-node "$S\cleanup-chat.mjs" "<JSON返回的chat_url>"
-```
+### 独立分步工具（备用）
+- 探活/常驻保活：`powershell -ExecutionPolicy Bypass -File "$S\ensure-gemlatch.ps1" -CheckOnly`（或 `-RunServices` + `IsDaemon: true`）；
+- 锁模型：`node "$S\prepare-web.mjs"`；
+- 独立零截断抓取最后一条网页回复：`node "$S\extract-last-reply.mjs" "<out_file>" "<chat_url>"`；
+- 独立按精确 `chat_url` 清理临时对话（≤5 秒硬超时）：`node "$S\cleanup-chat.mjs" "<chat_url>"`。
 
 ## 4. 避坑与安全红线
 - 调试 Chrome 窗口可压在后台，但**不要最小化**（避免后台节流导致 `exit 7` 截断）。

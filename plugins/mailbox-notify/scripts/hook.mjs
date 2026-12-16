@@ -113,6 +113,29 @@ function formatDuration(ms) {
   return rem ? `${m} 分 ${rem} 秒` : `${m} 分钟`;
 }
 
+function isSubagentConversation(input, state) {
+  if (input.lastUserInput || state.lastUserInput) return false;
+  const tp = input.transcriptPath;
+  if (tp) {
+    let fd;
+    try {
+      fd = fs.openSync(tp, 'r');
+      const buf = Buffer.alloc(4096);
+      const bytesRead = fs.readSync(fd, buf, 0, 4096, 0);
+      const head = buf.subarray(0, bytesRead).toString('utf8');
+      if (head.includes('"USER_INPUT"')) return false;
+      return true;
+    } catch {
+      // ignore read failure and fall through
+    } finally {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
+  }
+  return true;
+}
+
 async function main() {
   const raw = await readStdin();
   let input = {};
@@ -137,6 +160,15 @@ async function main() {
   if (input.lastUserInput) state.lastUserInput = String(input.lastUserInput).slice(0, 200);
   if (input.cwd) state.cwd = input.cwd;
   else if (Array.isArray(input.workspacePaths) && input.workspacePaths[0]) state.cwd = input.workspacePaths[0];
+
+  if (cfg.notifySubagents !== true && isSubagentConversation(input, state)) {
+    if (event === 'PreToolUse') {
+      process.stdout.write(JSON.stringify({ decision: 'allow' }));
+    } else {
+      process.stdout.write('{}');
+    }
+    return;
+  }
 
   if (event === 'PreInvocation') {
     // 若上一轮已 Stop（turnStartMs === 0），标记新一轮起点

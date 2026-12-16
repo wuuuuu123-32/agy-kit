@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.2.0 (2026-12-16)
+
+### 新增
+- **一键闭环封装 `gemlatch-web/run-gemlatch.ps1`**：将探活、按需拉起代理/网关/ngrok/调试 Chrome、热切工作区、`prepare-web.mjs` 锁模型、UTF-8 `--task-file` 同步 `delegate`（彻底避免 Windows 命令行引号/换行劈裂参数）、CDP 无损抓正文与用完删对话收拢为**单条命令（主 Agent 仅 1 个回合）**；彻底避开 Windows `run_command` Job Object 误杀 `--detach` 子进程问题，并在 `summary` 短于预期时自动以 `--wait-done` 等网页吐完后无损抓取 Copy 原文。
+- **CDP 零截断全量提取 `gemlatch-web/extract-last-reply.mjs`**：利用 CDP 拦截 `navigator.clipboard.writeText` / `write` 并触发网页端回复的原生 Copy 按钮（不污染系统剪贴板，带 DOM 回退与 `--wait-done` 重度渲染冻结自动恢复），直接将 100% 原始 Markdown 落盘到 `-OutFile`，**彻底绕开 `report_task_done.summary` 5,200 字符硬截断**。
+
+### 改进
+- **加固 `gemlatch-web/cleanup-chat.mjs`**：新增每步 4 秒 CDP 超时、15 秒看门狗与 `Page.bringToFront` 防后台节流，将删对话耗时压到 ≤5 秒。
+- **同步 `gemlatch-web/prepare-web.mjs`**：干净 `/app` 首页不再强刷，等待模型按钮放宽至 25 秒并支持 `Open mode picker` 选择器。
+- **优化调度门槛与 QA 纪律（`rules/GEMINI.example.md`、`gemlatch-web/skill/SKILL.md`）**：
+  - 明确 GemLatch 盈亏线：≤5,000 字 / 5 页以内单份文档不绕网页端；仅 ≥8,000 字长初稿、≥50KB 多文档消化或 ≥5 代码文件摸底走 `run-gemlatch.ps1`，工作区文件一律走 `-ContextFile` 免浏览器大附件上传超时；
+  - 新增视觉 QA 只修 P0 硬伤且最多返工 1 轮的纪律，配合 `急用极速覆盖` 彻底解决单次任务长耗时痛点。
+- **静默过滤内部子代理通知（`plugins/mailbox-notify/scripts/hook.mjs`）**：通过 `isSubagentConversation` 识别无 `USER_INPUT` 的内部子代理并直接放行，消除“未命名对话完成”垃圾通知（可通过 `notifySubagents: true` 恢复）。
+
+---
+
 ## v1.1.1 (2026-12-16)
 
 ### 改进
