@@ -8,6 +8,7 @@
   "ngrokUrl": "https://your-static-domain.ngrok-free.dev",
   "chromeExe": "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "chromeProfileDir": "",
+  "proxyExe": "",
   "proxyHost": "127.0.0.1",
   "proxyPort": 7897,
   "gatewayPort": 3006,

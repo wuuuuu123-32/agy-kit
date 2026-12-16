@@ -14,11 +14,13 @@ description: 把大范围读码摸底、跨文件溯源、独立代码/方案审
 - **优先派给 Gemini Web（4 类高收益 0 弹窗只读场景）**：
   1. **大范围代码摸底 / 跨文件排错（`--template recon`）**：读取或检索 **≥ 5 个代码文件**、梳理陌生目录结构、追踪跨模块调用链。
   2. **独立 Diff / 架构方案第二意见审查（`--template review`）**：大改动完成后对 `git diff` 或关键模块/技术方案做独立审查。
-  3. **多文档 / 长日志 / 交接文档跨文件综合**：综合阅读 **≥ 3 份长 `.md`/`.txt`/`.log`/`.json` 或总计 >30KB** 的文字材料并提炼结论（配合 `--context-file`）。
-  4. **PDF / 图片课件消化与重度讲义 / 长文初稿**：学习讲义、长篇研究报告初稿等大输出生成（配合 `--attach <文件>`、跨目录加 `--attach-any`，并显式指定 `--report-path` 落盘，防止 3KB stdout 截断）。
-- **与原生 `flash` 子代理 / `context-mode` 的分工边界，及何时由主力直接做**：
-  - **秒级检索/过滤优先用 `flash` 或 `context-mode`**：快速多文件/日志信息提取、本地脚本跑大数据、磁盘盘点与普通检索优先走原生 `flash`/`flash_lite` 子代理或 `context-mode`（`ctx_execute`/`ctx_index`/`ctx_search`），秒级返回且无 20–40 秒网页冷启动开销；需要**深度高阶推理、跨多份长文档/PDF 综合或大篇幅长讲义初稿**时，再派给 `GemLatch 4 Neon High`。
-  - **1~3 步轻任务、精准改代码与本地验收**（先 `recon` 摸清路径行号，再由主力 `read_file` 复核关键行并落盘）、多步骤网页点击/桌面交互、或本地代理未开时的温和降级，均直接由主力/原生子代理完成。
+  3. **多文档 / 长日志 / 交接文档跨文件综合**：综合阅读 **≥ 3 份长 `.md`/`.txt`/`.log`/`.json` 或总计 >40KB** 的文字材料并提炼结论（配合 `--context-file`）。
+  4. **PDF / 图片课件消化与重度讲义 / 长文初稿**：预计输出 **>5,000 字**或一次新建/大改 **≥ 3 份重度长文档**（配合 `--attach <文件>`、跨目录加 `--attach-any`，并显式指定 `--report-path` 落盘，防止 3KB stdout 截断）。
+- **与原生 `flash` 子代理 / `context-mode` 的分工边界，及速度与质量防线**：
+  - **不强塞网页端的速度/质量边界**：网页端单号严格串行且有 20–40 秒冷启动，**≤3,000 字中短文档、强交互局部快改、SVG/LaTeX 精细调版、急需秒级返回的小任务**绝不强塞网页端。
+  - **秒级检索与看图隔离走 `flash` 或 `context-mode`**：批量验收截图（≥3 张图）QA、秒级磁盘/日志/多文档信息过滤，以及规格已完全冻结的 ≥3 个本地文件并发改写优先走原生 `flash` 子代理或 `context-mode`（`ctx_execute`/`ctx_index`/`ctx_search`）；严禁把核心架构决策或复杂深度推导降级丢给 `flash`。
+  - **1~3 步轻任务、精准改代码与本地验收**（先 `recon` 摸清路径行号，再由主力 `read_file` 复核关键行并落盘）、多步骤网页点击/桌面交互均由主力或原生子代理完成。
+  - **代理未开时自动拉起与 12 秒熔断降级**：若 `proxy_ok=false` 且 `config.json` 配有 `proxyExe`，先尝试用 `app_launch` 自动拉起并轮询复检 ≤12 秒；未配置或超时再温和降级。
 
 ## 2. 质量守门规则
 
@@ -36,7 +38,7 @@ powershell -ExecutionPolicy Bypass -File "$S\ensure-gemlatch.ps1" -CheckOnly
 ```
 
 ### Step 2：自动冷启动缺失组件
-- `proxy_ok=false`：本地代理未开，温和降级由主力直接完成。
+- `proxy_ok=false`：若 `config.json` 配置了 `proxyExe`（如本地 Clash/代理客户端路径），**先自动调用 `desktop-control` 的 `app_launch` 拉起 `cfg.proxyExe` 并轮询复检 `proxyPort` 最多 12 秒**；就绪即正常派单，若未配置或 12 秒超时则触发熔断，温和降级由主力/原生子代理完成。
 - `gateway_ok=false` 或 `ngrok_ok=false`：使用 **`run_command(IsDaemon: true)`** 启动保活：
   ```powershell
   powershell -ExecutionPolicy Bypass -File "$S\ensure-gemlatch.ps1" -RunServices -Root "<当前工作区绝对路径>"
