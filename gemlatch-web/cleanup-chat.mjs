@@ -3,7 +3,7 @@
 const rawArg = (process.argv[2] || '').trim();
 const cdpPort = process.argv[3] || '9222';
 
-const m = rawArg.match(/(?:\/app\/)?([0-9a-f]{12,32})/i);
+const m = rawArg.match(/^(?:https:\/\/gemini\.google\.com\/app\/)?([0-9a-f]{12,32})(?:[?#].*)?$/i);
 if (!m) {
   console.log(JSON.stringify({ ok: false, reason: 'invalid_chat_id', input: rawArg }));
   process.exit(1);
@@ -21,9 +21,10 @@ async function main() {
   const res = await fetch(`http://127.0.0.1:${cdpPort}/json`, { signal: AbortSignal.timeout(4000) });
   const tabs = await res.json();
   const pageTabs = tabs.filter((t) => t.type === 'page');
-  const tab = pageTabs.find((t) => (t.url || '').includes('gemini.google.com')) || pageTabs[0];
+  const hits = pageTabs.filter((t) => (t.url || '').split(/[?#]/)[0] === 'https://gemini.google.com/app/' + chatId);
+  const tab = hits.length === 1 ? hits[0] : null;
   if (!tab) {
-    console.log(JSON.stringify({ ok: false, reason: 'no_gemini_tab' }));
+    console.log(JSON.stringify({ ok: false, reason: hits.length > 1 ? 'duplicate_gemini_tab' : 'no_gemini_tab', count: hits.length }));
     process.exit(1);
   }
 
@@ -59,84 +60,134 @@ async function main() {
     return r?.result?.value;
   };
 
-  await send('Page.bringToFront', {}, 3000).catch(() => {});
+  try {
+    await send('Page.bringToFront', {}, 3000).catch(() => {});
 
-  // Ensure sidebar is visible so the chat item link is in DOM
-  await evalJs(`(() => {
-    const openBtn = document.querySelector('button[aria-label="Open sidebar"], button[aria-label="Main menu"]');
-    if (openBtn && openBtn.offsetParent !== null) openBtn.click();
-  })()`);
-  await sleep(350);
-
-  // Locate exact link by chatId and open its sibling More options button
-  const opened = await evalJs(`(() => {
-    const a = document.querySelector('a[href*="/app/${chatId}"]');
-    if (!a) return 'NOT_FOUND';
-    a.scrollIntoView({ block: 'center' });
-    const row = a.closest('div, li') || a.parentElement;
-    const btn = row?.querySelector('button[aria-label^="More options"]')
-      || a.parentElement?.querySelector('button')
-      || a.nextElementSibling?.querySelector?.('button')
-      || (a.nextElementSibling?.tagName === 'BUTTON' ? a.nextElementSibling : null);
-    if (!btn) return 'NO_MORE_BTN';
-    btn.click();
-    return 'OPENED';
-  })()`);
-
-  if (opened !== 'OPENED') {
-    console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: opened }));
-    ws.close();
-    process.exit(2);
-  }
-
-  await sleep(400);
-
-  // Click Delete in the context menu
-  const clickedDel = await evalJs(`(() => {
-    const items = [...document.querySelectorAll('[role=menuitem],[role=option],.mat-mdc-menu-item')];
-    const del = items.find(el => {
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0 && /Delete/i.test((el.innerText||'').trim());
-    });
-    if (!del) return 'NO_DELETE_ITEM:' + JSON.stringify(items.map(e => (e.innerText||'').trim()));
-    del.click();
-    return 'CLICKED_DELETE';
-  })()`);
-
-  if (clickedDel !== 'CLICKED_DELETE') {
-    console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: clickedDel }));
-    ws.close();
-    process.exit(3);
-  }
-
-  // Wait up to 2.4s for Delete confirmation dialog and click its Delete button
-  let confirmed = 'NO_DIALOG';
-  for (let i = 0; i < 6; i++) {
-    await sleep(400);
-    confirmed = await evalJs(`(() => {
-      const dialog = document.querySelector('[role="dialog"], mat-dialog-container, .mdc-dialog--open');
-      if (!dialog) return 'NO_DIALOG';
-      const btns = [...dialog.querySelectorAll('button')];
-      const confirmBtn = btns.find(b => {
-        const r = b.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && /^Delete$/i.test((b.innerText||'').trim());
-      });
-      if (!confirmBtn) return 'NO_CONFIRM_BTN:' + JSON.stringify(btns.map(b => (b.innerText||'').trim()));
-      confirmBtn.click();
-      return 'CONFIRMED_DELETE';
+    await evalJs(`(() => {
+      const openBtn = document.querySelector('button[aria-label="Open sidebar"], button[aria-label="Main menu"]');
+      if (openBtn && openBtn.offsetParent !== null) openBtn.click();
     })()`);
-    if (confirmed !== 'NO_DIALOG') break;
-  }
+    await sleep(350);
 
-  let stillThere = true;
-  for (let i = 0; i < 8; i++) {
-    await sleep(300);
-    stillThere = await evalJs(`Boolean(document.querySelector('a[href*="/app/${chatId}"]'))`);
-    if (!stillThere) break;
+    // Locate exact link by chatId and find a strictly single-chat row container
+    const opened = await evalJs(`(() => {
+      if (location.pathname !== '/app/${chatId}') return 'PATH_MISMATCH';
+      const busyMenus = [...document.querySelectorAll('.cdk-overlay-container [role="menu"], .cdk-overlay-container .mat-mdc-menu-panel')].filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      const busyDialogs = [...document.querySelectorAll('.cdk-overlay-container [role="dialog"], mat-dialog-container, .mdc-dialog--open')].filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      if (busyMenus.length || busyDialogs.length) return 'BUSY';
+
+      const links = [...document.querySelectorAll('a[href*="/app/${chatId}"]')].filter((el) => {
+        const href = (el.getAttribute('href') || '').split(/[?#]/)[0];
+        return href === '/app/${chatId}';
+      });
+      if (links.length !== 1) return links.length === 0 ? 'NOT_FOUND' : 'AMBIGUOUS_LINK';
+      const a = links[0];
+      a.scrollIntoView({ block: 'center' });
+
+      let row = null;
+      let cur = a.parentElement;
+      for (let depth = 0; depth < 5 && cur; depth++) {
+        const appLinks = cur.querySelectorAll('a[href^="/app/"]');
+        const moreBtns = cur.querySelectorAll('button[aria-label^="More options"]');
+        if (appLinks.length === 1 && moreBtns.length === 1) {
+          row = cur;
+          break;
+        }
+        if (appLinks.length > 1) break;
+        cur = cur.parentElement;
+      }
+      if (!row) return 'AMBIGUOUS_ROW';
+      const btn = row.querySelector('button[aria-label^="More options"]');
+      if (!btn) return 'NO_MORE_BTN';
+      btn.click();
+      return 'OPENED';
+    })()`);
+
+    if (opened !== 'OPENED') {
+      console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: opened }));
+      process.exit(2);
+    }
+
+    await sleep(400);
+
+    // Click Delete ONLY inside a unique visible overlay menu panel
+    const clickedDel = await evalJs(`(() => {
+      if (location.pathname !== '/app/${chatId}') return 'MISMATCH';
+      const menus = [...document.querySelectorAll('.cdk-overlay-container [role="menu"], .cdk-overlay-container .mat-mdc-menu-panel, [role="menu"]')].filter((m) => {
+        const r = m.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      const uniqueMenus = [...new Set(menus)];
+      if (uniqueMenus.length !== 1) return 'AMBIGUOUS_MENU:' + uniqueMenus.length;
+      const items = [...uniqueMenus[0].querySelectorAll('[role=menuitem],[role=option],.mat-mdc-menu-item')];
+      const del = items.find((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && /^Delete$/i.test((el.innerText || '').trim());
+      });
+      if (!del) return 'NO_DELETE_ITEM:' + JSON.stringify(items.map((e) => (e.innerText || '').trim()));
+      del.click();
+      return 'CLICKED_DELETE';
+    })()`);
+
+    if (clickedDel !== 'CLICKED_DELETE') {
+      console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: clickedDel }));
+      process.exit(3);
+    }
+
+    // Wait up to 2.4s for a unique Delete confirmation dialog bound with Cancel + Delete + delete text
+    let confirmed = 'NO_DIALOG';
+    for (let i = 0; i < 6; i++) {
+      await sleep(400);
+      confirmed = await evalJs(`(() => {
+        if (location.pathname !== '/app/${chatId}') return 'MISMATCH';
+        const dialogs = [...document.querySelectorAll('.cdk-overlay-container [role="dialog"], mat-dialog-container, .mdc-dialog--open')].filter((d) => {
+          const r = d.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        const uniqueDialogs = [...new Set(dialogs)];
+        if (!uniqueDialogs.length) return 'NO_DIALOG';
+        if (uniqueDialogs.length !== 1) return 'AMBIGUOUS_DIALOG:' + uniqueDialogs.length;
+        const dialog = uniqueDialogs[0];
+        if (!/delete/i.test(dialog.innerText || '')) return 'DIALOG_MISMATCH';
+        const btns = [...dialog.querySelectorAll('button')];
+        const hasCancel = btns.some((b) => {
+          const r = b.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && /^Cancel$/i.test((b.innerText || '').trim());
+        });
+        const confirmBtn = btns.find((b) => {
+          const r = b.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && /^Delete$/i.test((b.innerText || '').trim());
+        });
+        if (!hasCancel || !confirmBtn) return 'DIALOG_MISMATCH:' + JSON.stringify(btns.map((b) => (b.innerText || '').trim()));
+        confirmBtn.click();
+        return 'CONFIRMED_DELETE';
+      })()`);
+      if (confirmed !== 'NO_DIALOG') break;
+    }
+
+    if (confirmed !== 'CONFIRMED_DELETE') {
+      console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: confirmed }));
+      process.exit(3);
+    }
+
+    let stillThere = true;
+    for (let i = 0; i < 8; i++) {
+      await sleep(300);
+      stillThere = await evalJs(`[...document.querySelectorAll('a[href*="/app/${chatId}"]')].some((el) => (el.getAttribute('href') || '').split(/[?#]/)[0] === '/app/${chatId}')`);
+      if (typeof stillThere !== 'boolean') throw new Error('unknown_state');
+      if (!stillThere) break;
+    }
+    console.log(JSON.stringify({ ok: !stillThere, chat_id: chatId, step: confirmed, still_in_sidebar: stillThere }));
+    process.exit(stillThere ? 4 : 0);
+  } finally {
+    try { ws.close(); } catch {}
   }
-  console.log(JSON.stringify({ ok: !stillThere, chat_id: chatId, step: confirmed, still_in_sidebar: stillThere }));
-  ws.close();
-  process.exit(stillThere ? 4 : 0);
 }
 
 main().catch((err) => {

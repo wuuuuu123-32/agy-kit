@@ -1,30 +1,87 @@
-// Ensures debug Chrome (CDP 9222) is on a clean English Gemini Web chat (?hl=en)
-// with model = 4 Neon and Thinking level = High.
-const cdpPort = process.argv[2] || '9222';
-const skipNav = process.argv.includes('--no-nav');
+// Ensures debug Chrome (CDP 9222) has a clean English Gemini Web chat (?hl=en)
+// with model = 4 Neon and Thinking level = High, opening a dedicated new tab if needed.
+const args = process.argv.slice(2);
+let cdpPort = '9222';
+let timeoutMs = 35000;
+const skipNav = args.includes('--no-nav');
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--timeout-ms' && args[i + 1]) {
+    timeoutMs = Math.max(5000, Number(args[i + 1]) || 35000);
+    i++;
+  } else if (!args[i].startsWith('-') && /^\d+$/.test(args[i])) {
+    cdpPort = args[i];
+  }
+}
+
+const watchdog = setTimeout(() => {
+  console.log(JSON.stringify({ ok: false, reason: 'prepare_timeout', timeout_ms: timeoutMs }));
+  process.exit(13);
+}, timeoutMs);
+watchdog.unref();
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const HOME_RE = /^https:\/\/gemini\.google\.com\/app\/?(?:[?].*)?$/;
+const CLEAN_EN_RE = /^https:\/\/gemini\.google\.com\/app(\?hl=en)?\/?$/;
+
+async function openNewGeminiTab(port) {
+  const newUrl = 'https://gemini.google.com/app?hl=en';
+  const endpoint = `http://127.0.0.1:${port}/json/new?${encodeURIComponent(newUrl)}`;
+  let res = await fetch(endpoint, { method: 'PUT', signal: AbortSignal.timeout(4000) });
+  if (res.status === 405) {
+    res = await fetch(endpoint, { method: 'GET', signal: AbortSignal.timeout(4000) });
+  }
+  if (!res.ok) throw new Error(`cdp_new_tab_failed:${res.status}`);
+  return await res.json();
+}
 
 async function main() {
-  const tabs = await (await fetch(`http://127.0.0.1:${cdpPort}/json`)).json();
+  const listRes = await fetch(`http://127.0.0.1:${cdpPort}/json/list`, { signal: AbortSignal.timeout(4000) });
+  const tabs = await listRes.json();
   const pageTabs = tabs.filter((t) => t.type === 'page');
   if (pageTabs.length === 0) {
     console.log(JSON.stringify({ ok: false, reason: 'no_page_tab' }));
     process.exit(1);
   }
-  const tab = pageTabs.find((t) => (t.url || '').includes('gemini.google.com')) || pageTabs[0];
+
+  let createdTab = false;
+  let tab = pageTabs.find((t) => HOME_RE.test(t.url || ''));
+  if (!tab) {
+    if (skipNav) {
+      console.log(JSON.stringify({ ok: false, reason: 'open_clean_gemini_home' }));
+      process.exit(1);
+    }
+    tab = await openNewGeminiTab(cdpPort);
+    createdTab = true;
+    await sleep(3000);
+  }
+
+  if (!tab || !tab.webSocketDebuggerUrl) {
+    console.log(JSON.stringify({ ok: false, reason: 'missing_tab_ws' }));
+    process.exit(1);
+  }
+
   const ws = new WebSocket(tab.webSocketDebuggerUrl);
-  await new Promise((r) => ws.addEventListener('open', r));
+  await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('ws_open_timeout')), 4000);
+    ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, { once: true });
+    ws.addEventListener('error', (e) => { clearTimeout(t); reject(e); }, { once: true });
+  });
 
   let id = 1;
-  const send = (method, params = {}) =>
-    new Promise((resolve) => {
+  const send = (method, params = {}, stepTimeoutMs = 5000) =>
+    new Promise((resolve, reject) => {
       const cid = id++;
+      const timer = setTimeout(() => {
+        ws.removeEventListener('message', handler);
+        reject(new Error(`cdp_timeout:${method}`));
+      }, stepTimeoutMs);
       const handler = (e) => {
         const m = JSON.parse(e.data);
         if (m.id === cid) {
+          clearTimeout(timer);
           ws.removeEventListener('message', handler);
-          resolve(m.result);
+          if (m.error) reject(new Error(m.error.message || JSON.stringify(m.error)));
+          else resolve(m.result);
         }
       };
       ws.addEventListener('message', handler);
@@ -36,86 +93,118 @@ async function main() {
     return res?.result?.value;
   };
 
-  await send('Page.bringToFront').catch(() => {});
+  try {
+    await send('Page.bringToFront', {}, 3000).catch(() => {});
 
-  const isCleanHome = /^https:\/\/gemini\.google\.com\/app(\?hl=en)?\/?$/.test(tab.url || '');
-  if (!skipNav && !isCleanHome) {
-    await send('Page.navigate', { url: 'https://gemini.google.com/app?hl=en' });
-    await sleep(3500);
-  }
+    const isCleanEn = CLEAN_EN_RE.test(tab.url || '');
+    if (!skipNav && !createdTab && !isCleanEn) {
+      await send('Page.navigate', { url: 'https://gemini.google.com/app?hl=en' });
+      await sleep(3000);
+    }
 
-  const findBtnJs = `[...document.querySelectorAll('button')].find(x => x.offsetParent !== null && (/Hydrogen|Neon|Carbon|Auto/i.test((x.innerText||'').trim()) || /Open mode picker/i.test(x.getAttribute('aria-label')||'')))`;
+    const findBtnJs = `[...document.querySelectorAll('button')].find(x => x.offsetParent !== null && (/Hydrogen|Neon|Carbon|Auto/i.test((x.innerText||'').trim()) || /Open mode picker/i.test(x.getAttribute('aria-label')||'')))`;
 
-  // Wait up to 25s for model selector button to appear
-  let btnText = '';
-  for (let i = 0; i < 25; i++) {
-    btnText = await evalJs(`(() => {
-      const b = ${findBtnJs};
-      return b ? (b.innerText || b.getAttribute('aria-label') || '').trim() : '';
-    })()`);
-    if (btnText) break;
-    await sleep(1000);
-  }
+    let btnText = '';
+    for (let i = 0; i < 20; i++) {
+      btnText = await evalJs(`(() => {
+        const b = ${findBtnJs};
+        return b ? (b.innerText || b.getAttribute('aria-label') || '').trim() : '';
+      })()`);
+      if (btnText) break;
+      await sleep(1000);
+    }
 
-  if (!btnText) {
-    const info = await evalJs('JSON.stringify({url: location.href, lang: document.documentElement.lang})');
-    console.log(JSON.stringify({ ok: false, reason: 'model_button_not_found', page: JSON.parse(info || '{}') }));
-    ws.close();
-    process.exit(2);
-  }
+    if (!btnText) {
+      const info = await evalJs('JSON.stringify({url: location.href, lang: document.documentElement.lang})');
+      console.log(JSON.stringify({ ok: false, reason: 'model_button_not_found', page: JSON.parse(info || '{}') }));
+      process.exit(2);
+    }
 
-  // Open model menu, ensure 4 Neon + Thinking level High
-  await evalJs(`(() => {
-    const b = ${findBtnJs};
-    if (b) b.click();
-  })()`);
-  await sleep(600);
-
-  const neonChecked = await evalJs(`(() => {
-    const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => /Neon/i.test(e.innerText||''));
-    if (!el) return 'MISSING';
-    const c = el.getAttribute('aria-checked') || el.getAttribute('aria-selected') || '';
-    if (c !== 'true') el.click();
-    return c === 'true' ? 'ALREADY_NEON' : 'SWITCHED_NEON';
-  })()`);
-
-  if (neonChecked === 'SWITCHED_NEON') {
-    await sleep(800);
     await evalJs(`(() => {
       const b = ${findBtnJs};
       if (b) b.click();
     })()`);
     await sleep(600);
+
+    const neonChecked = await evalJs(`(() => {
+      const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => /Neon/i.test(e.innerText||''));
+      if (!el) return 'MISSING';
+      const c = el.getAttribute('aria-checked') || el.getAttribute('aria-selected') || '';
+      if (c !== 'true') el.click();
+      return c === 'true' ? 'ALREADY_NEON' : 'SWITCHED_NEON';
+    })()`);
+
+    if (neonChecked === 'MISSING') {
+      console.log(JSON.stringify({ ok: false, reason: 'model_option_missing', target: 'Neon' }));
+      process.exit(3);
+    }
+
+    if (neonChecked === 'SWITCHED_NEON') {
+      await sleep(800);
+      await evalJs(`(() => {
+        const b = ${findBtnJs};
+        if (b) b.click();
+      })()`);
+      await sleep(600);
+    }
+
+    await evalJs(`(() => {
+      const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => /Thinking level/i.test(e.innerText||''));
+      if (el) el.click();
+    })()`);
+    await sleep(600);
+
+    const highRes = await evalJs(`(() => {
+      const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => /High/i.test(e.innerText||''));
+      if (!el) return 'MISSING';
+      const c = el.getAttribute('aria-checked') || el.getAttribute('aria-selected') || '';
+      if (c !== 'true') el.click();
+      return c === 'true' ? 'ALREADY_HIGH' : 'SWITCHED_HIGH';
+    })()`);
+
+    if (highRes === 'MISSING') {
+      console.log(JSON.stringify({ ok: false, reason: 'model_option_missing', target: 'High' }));
+      process.exit(3);
+    }
+
+    await sleep(400);
+    await evalJs('document.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true})); document.body.click();');
+
+    const finalInfo = JSON.parse(
+      (await evalJs(`JSON.stringify({
+        url: location.href,
+        lang: document.documentElement.lang,
+        btn: ((${findBtnJs}?.innerText)||'').trim()
+      })`)) || '{}'
+    );
+
+    if (!/Neon/i.test(finalInfo.btn || '')) {
+      console.log(JSON.stringify({ ok: false, reason: 'model_not_confirmed', btn: finalInfo.btn || '' }));
+      process.exit(3);
+    }
+
+    await evalJs(`(${findBtnJs})?.click()`);
+    await sleep(600);
+    await evalJs("Array.from(document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')).find(e=>/Thinking level/i.test(e.innerText))?.click()");
+    await sleep(600);
+    const highConfirmed = await evalJs("Array.from(document.querySelectorAll('[aria-checked=true],[aria-selected=true]')).some(e=>/High/i.test(e.innerText))");
+    await evalJs('document.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true})); document.body.click();');
+    if (!highConfirmed) {
+      console.log(JSON.stringify({ ok: false, reason: 'high_not_confirmed' }));
+      process.exit(3);
+    }
+
+    console.log(JSON.stringify({
+      ok: true,
+      tab_id: tab.id || '',
+      created_tab: createdTab,
+      neon: neonChecked,
+      thinking: highRes,
+      ...finalInfo
+    }));
+  } finally {
+    try { ws.close(); } catch {}
   }
-
-  // Open Thinking level submenu and ensure High
-  await evalJs(`(() => {
-    const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => /Thinking level/i.test(e.innerText||''));
-    if (el) el.click();
-  })()`);
-  await sleep(600);
-
-  const highRes = await evalJs(`(() => {
-    const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => /High/i.test(e.innerText||''));
-    if (!el) return 'MISSING';
-    const c = el.getAttribute('aria-checked') || el.getAttribute('aria-selected') || '';
-    if (c !== 'true') el.click();
-    return c === 'true' ? 'ALREADY_HIGH' : 'SWITCHED_HIGH';
-  })()`);
-
-  await sleep(400);
-  await evalJs('document.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true})); document.body.click();');
-
-  const finalInfo = JSON.parse(
-    (await evalJs(`JSON.stringify({
-      url: location.href,
-      lang: document.documentElement.lang,
-      btn: ((${findBtnJs}?.innerText)||'').trim()
-    })`)) || '{}'
-  );
-
-  console.log(JSON.stringify({ ok: true, neon: neonChecked, thinking: highRes, ...finalInfo }));
-  ws.close();
 }
 
 main().catch((err) => {

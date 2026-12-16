@@ -1,6 +1,7 @@
 param(
     [string]$TargetRoot = "",
     [string[]]$Plugins = @(),
+    [ValidateSet("core","full")][string]$Profile = "full",
     [switch]$SkipGemlatch,
     [switch]$SkipPlugins,
     [switch]$InstallGlobalRuleTemplate
@@ -15,7 +16,15 @@ if (-not $TargetRoot) {
 
 $pluginsDst = Join-Path $TargetRoot "plugins"
 $skillsDst = Join-Path $TargetRoot "skills"
-New-Item -ItemType Directory -Force -Path $pluginsDst, $skillsDst | Out-Null
+$scriptsDst = Join-Path $TargetRoot "scripts"
+New-Item -ItemType Directory -Force -Path $pluginsDst, $skillsDst, $scriptsDst | Out-Null
+
+foreach ($sf in @("diagnose.ps1", "page-qa.mjs", "HANDOFF.md")) {
+    $srcScript = Join-Path $repoRoot ("scripts\" + $sf)
+    if (Test-Path -LiteralPath $srcScript) {
+        Copy-Item -LiteralPath $srcScript -Destination (Join-Path $scriptsDst $sf) -Force
+    }
+}
 
 if (-not $SkipGemlatch) {
     $glSkillDst = Join-Path $skillsDst "gemlatch-web"
@@ -23,7 +32,7 @@ if (-not $SkipGemlatch) {
     New-Item -ItemType Directory -Force -Path $glScriptsDst | Out-Null
 
     Copy-Item (Join-Path $repoRoot "gemlatch-web\skill\SKILL.md") (Join-Path $glSkillDst "SKILL.md") -Force
-    foreach ($f in @("ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")) {
+    foreach ($f in @("run-gemlatch.ps1", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")) {
         Copy-Item (Join-Path $repoRoot "gemlatch-web\$f") (Join-Path $glScriptsDst $f) -Force
     }
 
@@ -35,10 +44,11 @@ if (-not $SkipGemlatch) {
     Write-Host "[gemlatch-web] Installed skill & scripts -> $glSkillDst" -ForegroundColor Green
 }
 
+$installedPlugins = @()
 if (-not $SkipPlugins) {
     $pluginsSrc = Join-Path $repoRoot "plugins"
     $allPlugins = Get-ChildItem $pluginsSrc -Directory | ForEach-Object { $_.Name }
-    $selected = if ($Plugins.Count -gt 0) { $Plugins } else { $allPlugins }
+    $selected = if ($Plugins.Count -gt 0) { $Plugins -split "," } elseif ($Profile -eq "core") { @("token-guard") } else { $allPlugins }
 
     foreach ($name in $selected) {
         $src = Join-Path $pluginsSrc $name
@@ -58,6 +68,7 @@ if (-not $SkipPlugins) {
                 [IO.File]::WriteAllText($outFile, $txt, [System.Text.UTF8Encoding]::new($false))
             }
         }
+        $installedPlugins += $name
         Write-Host "[plugin] Installed $name -> $dst" -ForegroundColor Green
     }
 }
@@ -69,6 +80,27 @@ if ($InstallGlobalRuleTemplate) {
     } else {
         Copy-Item (Join-Path $repoRoot "rules\GEMINI.example.md") $ruleDst
         Write-Host "[rule] Installed template -> $ruleDst" -ForegroundColor Green
+    }
+}
+
+$requiredChecks = New-Object System.Collections.Generic.List[string]
+foreach ($sf in @("diagnose.ps1", "page-qa.mjs", "HANDOFF.md")) {
+    $requiredChecks.Add((Join-Path $scriptsDst $sf))
+}
+if (-not $SkipGemlatch) {
+    foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
+        $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\" + $f)))
+    }
+}
+foreach ($pName in $installedPlugins) {
+    $requiredChecks.Add((Join-Path $pluginsDst ($pName + "\plugin.json")))
+}
+if ($InstallGlobalRuleTemplate) {
+    $requiredChecks.Add((Join-Path $TargetRoot "GEMINI.md"))
+}
+foreach ($chk in $requiredChecks) {
+    if (-not (Test-Path -LiteralPath $chk)) {
+        throw "Install integrity check failed: missing $chk"
     }
 }
 

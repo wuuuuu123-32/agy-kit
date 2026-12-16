@@ -1,14 +1,11 @@
-# gemlatch-web — Antigravity × Gemini 网页端（4 Neon High）全自动省额闭环
+# gemlatch-web — Antigravity × Gemini 网页端（4 Neon High）协同封装
 
-基于开源官方 MCP 网关 [DicSeek/gemlatch](https://github.com/DicSeek/gemlatch) 打造的 Antigravity 全自动协同封装：
+基于开源官方 MCP 网关 [DicSeek/gemlatch](https://github.com/DicSeek/gemlatch) 打造的 Antigravity 协同封装：
 
 - **无需改动 Google 账号语言**：通过独立调试 Chrome + `?hl=en` 临时英文参数解锁 `Developer Mode`，手机端 Gemini App 与其他 Google 服务保持中文不受影响。
 - **无需开启 Windows 系统代理**：仅给调试 Chrome 进程定向注入 `--proxy-server=http://127.0.0.1:<port>`，同时自动清除 `ngrok` 进程代理环境变量避开免费版 `ERR_NGROK_9009`。
-- **用到时自动冷启动**：`ensure-gemlatch.ps1` 自动 1 秒探活并仅拉起缺失的 `gemlatch` 与 `ngrok`；配合 `desktop-control` 自动拉起调试 Chrome。
-- **自动锁定 `4 Neon (High)`**：`prepare-web.mjs` 每次派单前切干净英文新对话并自动把模型和 Thinking level 校准为 `4 Neon / High`。
-- **一键单命令闭环（v1.2.0）**：`run-gemlatch.ps1` 将探活自愈、热切工作区、锁定 `4 Neon High`、同步 `delegate`、CDP 零截断抓取全文与删对话收拢为 1 条命令。
-- **零截断无损提取（v1.2.0）**：`extract-last-reply.mjs` 通过 CDP Hook 回复 Copy 按钮抓完整原始 Markdown（绕开 `summary` 5,200 字符硬截断，且不污染系统剪贴板）。
-- **用完即删（≤5 秒）**：`cleanup-chat.mjs` 严格按派单返回的 16 位精确 `chat_id` 删除临时对话并带超时看门狗，绝不污染正常 Gemini 对话历史。
+- **单命令自动闭环**：统一使用 [`run-gemlatch.ps1`](run-gemlatch.ps1) 自动探测并拉起缺失服务（代理、网关、`ngrok`、调试 Chrome），找不到干净首页时自动新开专用空白标签页（不覆盖既有对话），锁定 `4 Neon` + `High` 后同步派单并在端到端预算内回收结果；长文验收通过且确认为本次新建会话时才会精确清理该临时对话，清理脚本带全局菜单/弹窗单目标约束及 15 秒看门狗。详见 [调用示例](skill/SKILL.md)。
+- **边界与失败恢复**：网页 DOM 改版、限流或未登录可能导致失败；禁止在 `run_command` 中使用 `--detach`；`run-gemlatch.ps1` 提取失败返回退出码 `22` 时保留原文件与网页会话，可用 `-RecoverFromReport <report_path>` 仅重提取、不重复派单。
 
 ## 配置步骤
 
@@ -17,4 +14,4 @@
 3. 首次运行 `powershell -ExecutionPolicy Bypass -File .\start-gemlatch-proxy.ps1 -Url "https://gemini.google.com/devmode?hl=en"`：
    - 在弹出的独立 Chrome 里登录你的个人 Google 账号；
    - 添加 Custom MCP App（协议 `Streamable HTTP`，URL 为 `https://<你的域名>/mcp/<secret.key内容>`，名称 `Gemlatch`）；
-   - 首次执行只读派单触发 `report_task_done` 权限卡时点击一次 **`Always allow`**，之后所有只读侦察与审查即可永久 **0 弹窗全自动**。
+   - 首次执行派单触发 `report_task_done` 权限卡时手工确认一次（如选择 `Always allow`），后续即可减少重复弹窗提示。

@@ -1,6 +1,6 @@
 {
   "name": "token-guard",
   "displayName": "省额守卫（自动 RTK & 上下文预警）",
-  "version": "1.0.0",
-  "description": "自动为只读高频开发命令补加 RTK 压缩；在每轮对话前基于真实 transcript token 统计向用户界面注入 0-Token /compact 上下文预警。"
+  "version": "2.0.0",
+  "description": "部分开发命令自动使用 RTK，按增量 transcript 统计上下文与阶段累计缓存读取，提示 /compact。"
 }

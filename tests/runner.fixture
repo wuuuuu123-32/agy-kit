@@ -1,0 +1,47 @@
+param($case)
+$OutFile = "$PSScriptRoot\$case.md"
+$lock = [IO.MemoryStream]::new()
+try {
+    $MinChars = 5
+    $RequiredSection = @('chapter')
+    $totalSw = [Diagnostics.Stopwatch]::StartNew()
+    $TimeoutSec = 300
+    $tsTag = 'abc'
+    $tsTag = 'abc'
+    $delExit = if ($case -eq 'freeze') { 12 } else { 0 }
+    $repObj = @{ task_id = 'id'; status = 'completed'; chat_url = 'https://gemini.google.com/app/1111111111111111'; summary = '[summary truncated]'; duration_ms = 123 }
+    $chatUrl = $repObj.chat_url
+    if ($case -eq 'missing') { $repObj = $null; $chatUrl = '' }
+    $extractScript = 'extract'
+    $cleanupScript = 'cleanup'
+    $CdpPort = 9222
+    $KeepChat = $false
+    $isRecoverMode = ($case -eq 'recover')
+    $beforeChatIds = if ($case -eq 'oldchat') { @('1111111111111111') } else { @() }
+    $reportPath = "$PSScriptRoot\run_$case.json"
+    $metaPath = "$PSScriptRoot\meta_$case.json"
+    function Write-ShortJson([bool]$Ok, [int]$ExitCode, [string]$Status, [hashtable]$Extra = @{}) {
+        $obj = [ordered]@{ ok = $Ok; exit_code = $ExitCode; status = $Status }
+        foreach ($k in $Extra.Keys) { $obj[$k] = $Extra[$k] }
+        $obj | ConvertTo-Json -Compress
+    }
+    function Get-RemainingSec([System.Diagnostics.Stopwatch]$Sw, [int]$BudgetSec) { [int][Math]::Floor($BudgetSec - $Sw.Elapsed.TotalSeconds) }
+    function node {
+        $script:LASTEXITCODE = 0
+        if ($args[0] -eq 'cleanup') {
+            if ($case -ne 'valid' -and $case -ne 'recover') { throw "unsafe cleanup in case $case" }
+            return
+        }
+        if ($args[0] -eq 'extract') {
+            if ($case -eq 'empty') { $script:LASTEXITCODE = 3; return }
+            $text = switch ($case) {
+                'valid'     { 'chapter complete' }
+                'recover'   { 'chapter complete' }
+                'oldchat'   { 'chapter complete' }
+                'short'     { 'x' }
+                'truncated' { 'chapter [summary truncated]' }
+                default     { 'missing heading' }
+            }
+            [IO.File]::WriteAllText($args[1], $text, [Text.UTF8Encoding]::new($false))
+        }
+    }
