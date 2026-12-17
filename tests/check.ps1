@@ -17,9 +17,23 @@ foreach ($p in 'core', 'full') {
         Assert-True (Test-Path "$d/$p/scripts/bench/$bf") "missing bench script $bf in $p"
     }
     $expected = if ($p -eq 'core') { 1 } else { 8 }
-    Assert-True (@(Get-ChildItem "$d/$p/plugins").Count -eq $expected) "plugin count mismatch for $p"
+    Assert-True (@(Get-ChildItem "$d/$p/plugins" -Directory).Count -eq $expected) "plugin count mismatch for $p"
 }
-'PASS install core/full + scripts'
+& ./install.ps1 -TargetRoot "$d/selected" -Plugins @('personal-memory','mailbox-notify') -SkipMailboxNotify 6>$null
+Assert-True (Test-Path "$d/selected/plugins/personal-memory/scripts/mcp-server.mjs") 'missing selected plugin'
+Assert-True (Test-Path "$d/selected/plugins/mcp-frames.mjs") 'missing shared module'
+Assert-True (-not (Test-Path "$d/selected/plugins/mailbox-notify")) 'unexpected mailbox'
+$noteDir = New-Item -ItemType Directory -Force -Path "$d/selected/plugins/personal-memory/notes"
+[IO.File]::WriteAllText("$noteDir/keep.md", 'preserve')
+$localMcp = "$d/selected/plugins/personal-memory/mcp_config.json"
+Assert-True (-not [IO.File]::ReadAllText($localMcp).Contains('__PLUGIN_ROOT__')) 'unresolved plugin path'
+[IO.File]::WriteAllText($localMcp, '{"mcpServers":{},"local":true}')
+& ./install.ps1 -TargetRoot "$d/selected" -Plugins personal-memory 6>$null
+Assert-True ([IO.File]::ReadAllText($localMcp) -eq '{"mcpServers":{},"local":true}') 'custom MCP config lost'
+Assert-True ([IO.File]::ReadAllText("$noteDir/keep.md") -eq 'preserve') 'note lost on reinstall'
+'{"jsonrpc":"2.0","method":"initialize","id":7}' | node "$d/selected/plugins/personal-memory/scripts/mcp-server.mjs" | ConvertFrom-Json | ForEach-Object { Assert-True ($_.id -eq 7) 'installed plugin failed' }
+Assert-True ($LASTEXITCODE -eq 0) 'installed plugin startup'
+'PASS install core/full + scripts + selected'
 
 # 2) token-guard v2: 68KB tail, dedup, phase reset (280->55 and 220->135), 1M cache, overwrite head-hash, 4MB+ cold start, RTK strict flags
 $log = "$d/data.jsonl"
@@ -135,11 +149,12 @@ Assert-True ($tailIdx -gt 0) 'runner tail marker not found'
 $tail = $src.Substring($tailIdx)
 ([IO.File]::ReadAllText("$PSScriptRoot/runner.fixture", [Text.UTF8Encoding]::new($false)) + "`n" + $tail) | Set-Content -Encoding UTF8 "$d/test.ps1"
 
-foreach ($case in 'missing', 'freeze', 'empty', 'short', 'truncated', 'section', 'oldchat', 'recover', 'valid') {
+foreach ($case in 'missing', 'freeze', 'empty', 'short', 'truncated', 'section', 'oldchat', 'recover', 'valid', 'expired', 'grace') {
     [IO.File]::WriteAllText("$d/$case.md", "old`n", [Text.UTF8Encoding]::new($false))
     $res = (& "$d/test.ps1" $case) | ConvertFrom-Json
-    $pass = ($case -eq 'valid' -or $case -eq 'recover' -or $case -eq 'oldchat')
+    $pass = ($case -eq 'valid' -or $case -eq 'recover' -or $case -eq 'oldchat' -or $case -eq 'grace')
     Assert-True ($res.ok -eq $pass) "runner ok mismatch: $case"
+    if ($case -eq 'expired') { Assert-True ($res.status -eq 'extract_budget_exhausted' -and $res.exit_code -eq 22) 'expired recovery' }
     $expectedClean = ($case -eq 'valid' -or $case -eq 'recover')
     Assert-True ($res.chat_cleaned -eq $expectedClean) "runner cleanup mismatch: $case"
     $nowOld = ((Get-Content -Encoding UTF8 "$d/$case.md" -Raw).Trim() -eq 'old')
@@ -153,7 +168,18 @@ $fnDef = $src.Substring($fnStart, $fnEnd - $fnStart)
 . ([scriptblock]::Create($fnDef))
 $quoted = Format-WinArg @('--root', 'C:\Test Dir\中文 路径', '--flag', 'plain')
 Assert-True ($quoted -eq '--root "C:\Test Dir\中文 路径" --flag plain') "Format-WinArg mismatch: $quoted"
-'PASS runner nine cases (receipt, oldchat guard, recover, PS5.1 quoting)'
+$startGuard = $src.IndexOf('if ($remForDel -lt 55)')
+$endGuard = $src.IndexOf('$delArgs =', $startGuard)
+$guard = $src.Substring($startGuard, $endGuard - $startGuard)
+$guardTest = @'
+param($remForDel)
+$totalSw = [Diagnostics.Stopwatch]::StartNew()
+function Write-ShortJson([bool]$Ok,[int]$ExitCode,[string]$Status,[hashtable]$Extra) { $Extra.stage }
+'@
+[IO.File]::WriteAllText("$d/guard.ps1", $guardTest + [Environment]::NewLine + $guard + [Environment]::NewLine + '$delBudgetSec')
+Assert-True ((& "$d/guard.ps1" 54) -eq 'before_delegate') 'unsafe delegate'
+Assert-True ((& "$d/guard.ps1" 55) -eq 30) 'wrong delegate budget'
+'PASS runner eleven cases (receipt, oldchat guard, recover, PS5.1 quoting)'
 
 # 5) extract.mjs offline CDP mock tests
 node tests/extract.mjs
@@ -176,3 +202,6 @@ if ($LASTEXITCODE) { throw 'agy-hook-bench.cjs failed' }
 $benchJson = $benchOut | ConvertFrom-Json
 Assert-True ($benchJson.ok -and $benchJson.idleAlertVerified) 'agy-hook-bench.cjs assertion failed'
 'PASS bench scripts (syntax + agy-hook-bench)'
+
+node --test tests/update.mjs
+if ($LASTEXITCODE) { throw 'update tests failed' }

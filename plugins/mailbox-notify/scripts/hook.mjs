@@ -1,7 +1,8 @@
 /**
- * Antigravity 生命周期 Hook 入口 —— 轻量同步（<30ms），实际发信与超时等待交给 detached 后台进程。
+ * Antigravity 生命周期 Hook 入口 —— 同步处理轮次状态，实际发信与超时等待交给 detached 后台进程。
  * 配置文件读取顺序：环境变量 AGY_MAILBOX_NOTIFY_CONFIG > 插件目录 config.json > 上游 dsh-mailbox-notify/config.json。
  */
+import { beginTurn, countRequests } from './turn.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -136,12 +137,14 @@ function isSubagentConversation(input, state) {
   return true;
 }
 
+let fallback = {};
 async function main() {
   const raw = await readStdin();
   let input = {};
   try { input = raw.trim() ? JSON.parse(raw) : {}; } catch {}
 
   const event = input.hookEventName || '';
+  if (event === 'PreToolUse') fallback = {decision:'allow'};
   const convId = input.conversationId || 'unknown';
   const file = stateFile(convId);
   const now = Date.now();
@@ -150,7 +153,6 @@ async function main() {
   const state = readJson(file, {
     conversationId: convId,
     turnStartMs: 0,
-    toolCalls: 0,
     lastNotifyMs: 0,
     lastUserInput: '',
     cwd: '',
@@ -174,7 +176,7 @@ async function main() {
     // 若上一轮已 Stop（turnStartMs === 0），标记新一轮起点
     if (!state.turnStartMs) {
       state.turnStartMs = now;
-      state.toolCalls = 0;
+      state.mark = beginTurn(input.transcriptPath);
     }
     state.pending = {};
     writeJson(file, state);
@@ -183,7 +185,10 @@ async function main() {
   }
 
   if (event === 'PreToolUse') {
-    if (!state.turnStartMs) state.turnStartMs = now;
+    if (!state.turnStartMs) {
+      state.turnStartMs = now;
+      state.mark = beginTurn(input.transcriptPath);
+    }
     const tc = input.toolCall || {};
     const toolName = String(tc.name || '');
     const callId = String(tc.id || `call_${now}`);
@@ -231,7 +236,6 @@ async function main() {
     if (callId && state.pending && state.pending[callId]) {
       delete state.pending[callId];
     }
-    state.toolCalls = (state.toolCalls || 0) + 1;
     writeJson(file, state);
     process.stdout.write('{}');
     return;
@@ -242,7 +246,7 @@ async function main() {
     const reason = String(input.terminationReason || 'NO_TOOL_CALL');
     const fullyIdle = input.fullyIdle !== false;
     const elapsedMs = state.turnStartMs ? (now - state.turnStartMs) : 0;
-    const toolCalls = state.toolCalls || 0;
+    const toolCalls = countRequests(state.mark, input.transcriptPath);
 
     // 决定是否发送通知
     let kind = null;
@@ -254,7 +258,7 @@ async function main() {
       if (cfg.notifyOn === 'all') {
         kind = 'completed';
       } else if (cfg.notifyOn === 'goals') {
-        if (elapsedMs >= cfg.longTaskMs || toolCalls >= cfg.minToolCalls) {
+        if (elapsedMs >= cfg.longTaskMs || (toolCalls !== null && toolCalls >= cfg.minToolCalls)) {
           if (now - (state.lastNotifyMs || 0) >= cfg.debounceMs) {
             kind = 'completed';
           }
@@ -264,7 +268,7 @@ async function main() {
 
     // 重置本轮计时
     state.turnStartMs = 0;
-    state.toolCalls = 0;
+    delete state.mark;
     if (kind === 'completed') state.lastNotifyMs = now;
     writeJson(file, state);
 
@@ -282,7 +286,7 @@ async function main() {
         `${meta.title}`,
         `会话: ${convId.slice(0, 8)}`,
         `工作区: ${state.cwd || '(未知)'}`,
-        `耗时: ${formatDuration(elapsedMs)} · 工具调用: ${toolCalls} 次`,
+        `耗时: ${formatDuration(elapsedMs)} · 工具请求: ${toolCalls ?? '未知'}`,
         state.lastUserInput ? `请求: ${state.lastUserInput}` : '',
         input.error ? `错误: ${String(input.error).slice(0, 300)}` : '',
         cfg.link ? `远程查看: ${cfg.link}` : '',
@@ -300,5 +304,5 @@ async function main() {
 }
 
 main().catch(() => {
-  process.stdout.write('{}');
+  process.stdout.write(JSON.stringify(fallback));
 });

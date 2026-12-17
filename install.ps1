@@ -4,6 +4,7 @@ param(
     [ValidateSet("core","full")][string]$Profile = "full",
     [switch]$SkipGemlatch,
     [switch]$SkipPlugins,
+    [switch]$SkipMailboxNotify,
     [switch]$InstallGlobalRuleTemplate
 )
 
@@ -58,18 +59,25 @@ if (-not $SkipPlugins) {
     $selected = if ($Plugins.Count -gt 0) { $Plugins -split "," } elseif ($Profile -eq "core") { @("token-guard") } else { $allPlugins }
 
     foreach ($name in $selected) {
+        if ($SkipMailboxNotify -and $name -eq "mailbox-notify") { continue }
         $src = Join-Path $pluginsSrc $name
         if (-not (Test-Path $src)) {
             Write-Warning "Unknown plugin: $name (skipped)"
             continue
         }
+        if (Test-Path -LiteralPath (Join-Path $src "scripts/mcp-server.mjs")) {
+            Copy-Item -LiteralPath (Join-Path $pluginsSrc "mcp-frames.mjs") -Destination $pluginsDst -Force
+        }
         $dst = Join-Path $pluginsDst $name
         New-Item -ItemType Directory -Force -Path $dst | Out-Null
         Get-ChildItem $src -Recurse -File | ForEach-Object {
             $rel = $_.FullName.Substring($src.Length + 1)
+            if ($rel -match '(^|[\\/])(notes|\.state|\.data|\.runtime)([\\/]|$)' -or
+                $_.Name -in @('config.json','skills-map.json') -or $_.Name -like '*.bak*') { return }
             $outFile = Join-Path $dst $rel
             New-Item -ItemType Directory -Force -Path (Split-Path $outFile) | Out-Null
-            Copy-Item $_.FullName $outFile -Force
+            if ($_.Name -eq "mcp_config.json" -and (Test-Path -LiteralPath $outFile)) { return }
+            Copy-Item -LiteralPath $_.FullName -Destination $outFile -Force
             if ($_.Name -eq "mcp_config.json") {
                 $txt = (Get-Content -Raw -Encoding UTF8 $outFile).Replace("__PLUGIN_ROOT__", ($dst -replace '\\', '/'))
                 [IO.File]::WriteAllText($outFile, $txt, [System.Text.UTF8Encoding]::new($false))

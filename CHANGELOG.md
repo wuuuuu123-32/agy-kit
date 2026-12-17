@@ -1,4 +1,14 @@
-# Changelog
+# 更新日志
+
+## v1.5.0 (2026-12-18)
+
+- 截图审批强制绑定扫描批次，拒绝删页错批、页数不符和疑似空白页。重置后旧批次失效，重新扫描后才能审批。
+- 五个 MCP 共用字节分帧。单独安装也要保留共享文件 `plugins/mcp-frames.mjs`。
+- 记忆同名保存保留两份，关键词搜索复用内存文本并监听目录变更。
+- 通知取消普通工具的全局后置钩子，轮末按日志统计工具请求，新增 -SkipMailboxNotify。
+- 桌面助手串行复用，空闲回收，超时后不重放操作。网页任务增加派单预算检查、退避探测和有限提取宽限。
+- 本版插件版本为 desktop-control、personal-memory、mailbox-notify 1.1.0，cover-pipeline 和 tandem-codex 1.0.1，open-artifacts 1.3.1。其余插件版本不变。
+- 安装器保留本地笔记、配置及已有的 mcp_config.json。详见 [接手指南](AGENTS.md) 与 [验收记录](ACCEPTANCE.md)。
 
 ## v1.4.0 (2026-12-17)
 

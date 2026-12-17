@@ -1,7 +1,6 @@
 # dsh-click native helper (Windows PowerShell 5.1).
 #
-# One request = one process: JSON request on stdin, JSON response on stdout
-# (exit code 0 even for handled failures; the error envelope is the response).
+# 每行一个 JSON 请求及响应，标准输入关闭后退出。
 # The harness drives this through ctx.subprocess; nothing here ever writes to
 # any other stream, and nothing here steals foreground focus unless the
 # `focusFallback` flag is explicitly true (config-gated, approval-gated).
@@ -1310,37 +1309,39 @@ function Invoke-OpMetrics {
 # ---------------------------------------------------------------------------
 # Entry point.
 # ---------------------------------------------------------------------------
-try {
-  $raw = [Console]::In.ReadToEnd()
-  $request = $raw | ConvertFrom-Json
-  $opArgs = if ($request.args -ne $null) { $request.args } else { @{} }
-  $result = $null
-  # Per-request focus-fallback verdict (set by Set-DshFocusFallback, consumed by
-  # Get-ActionOutcome); one helper process serves exactly one request.
-  $script:focusFallbackDetail = $null
-  # Per-request failure code; a plain `throw` still defaults to HELPER_ERROR,
-  # while the capture/scope guards set a precise code for the caller.
-  $script:ErrorCode = $null
-  switch ([string]$request.op) {
-    'windows' { $result = Invoke-OpWindows }
-    'metrics' { $result = Invoke-OpMetrics }
-    'apps' { $result = Invoke-OpApps }
-    'snapshot' { $result = Invoke-OpSnapshot $opArgs }
-    'shot' { $result = Invoke-OpShot $opArgs }
-    'tree' { $result = Invoke-OpTree $opArgs }
-    'click' { $result = Invoke-OpClick $opArgs }
-    'type' { $result = Invoke-OpType $opArgs }
-    'scroll' { $result = Invoke-OpScroll $opArgs }
-    'key' { $result = Invoke-OpKey $opArgs }
-    'launch' { $result = Invoke-OpLaunch $opArgs }
-    default { throw "unknown op '$($request.op)'" }
+while ($null -ne ($raw = [Console]::In.ReadLine())) {
+  try {
+    $request = $raw | ConvertFrom-Json
+    $opArgs = if ($request.args -ne $null) { $request.args } else { @{} }
+    $result = $null
+    # Per-request focus-fallback verdict (set by Set-DshFocusFallback, consumed by
+    # Get-ActionOutcome).
+    $script:focusFallbackDetail = $null
+    # Per-request failure code; a plain `throw` still defaults to HELPER_ERROR,
+    # while the capture/scope guards set a precise code for the caller.
+    $script:ErrorCode = $null
+    switch ([string]$request.op) {
+      'windows' { $result = Invoke-OpWindows }
+      'metrics' { $result = Invoke-OpMetrics }
+      'apps' { $result = Invoke-OpApps }
+      'snapshot' { $result = Invoke-OpSnapshot $opArgs }
+      'shot' { $result = Invoke-OpShot $opArgs }
+      'tree' { $result = Invoke-OpTree $opArgs }
+      'click' { $result = Invoke-OpClick $opArgs }
+      'type' { $result = Invoke-OpType $opArgs }
+      'scroll' { $result = Invoke-OpScroll $opArgs }
+      'key' { $result = Invoke-OpKey $opArgs }
+      'launch' { $result = Invoke-OpLaunch $opArgs }
+      default { throw "unknown op '$($request.op)'" }
+    }
+    Write-DshResponse @{ ok = $true; result = $result }
+  } catch {
+    $message = $_.Exception.Message
+    if ($message -eq $null -or $message.Length -eq 0) { $message = 'unknown helper failure' }
+    $code = if ($script:ErrorCode -ne $null -and [string]$script:ErrorCode -ne '') { [string]$script:ErrorCode } else { 'HELPER_ERROR' }
+    Write-DshError $code $message
   }
-  Write-DshResponse @{ ok = $true; result = $result }
-  exit 0
-} catch {
-  $message = $_.Exception.Message
-  if ($message -eq $null -or $message.Length -eq 0) { $message = 'unknown helper failure' }
-  $code = if ($script:ErrorCode -ne $null -and [string]$script:ErrorCode -ne '') { [string]$script:ErrorCode } else { 'HELPER_ERROR' }
-  Write-DshError $code $message
-  exit 0
+  $script:TreeNodes = @()
+  $result = $request = $opArgs = $null
+  $Error.Clear()
 }

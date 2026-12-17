@@ -15,7 +15,7 @@ try {
     $extractScript = 'extract'
     $cleanupScript = 'cleanup'
     $CdpPort = 9222
-    $KeepChat = $false
+    $KeepChat = ($case -eq 'grace')
     $isRecoverMode = ($case -eq 'recover')
     $beforeChatIds = if ($case -eq 'oldchat') { @('1111111111111111') } else { @() }
     $reportPath = "$PSScriptRoot\run_$case.json"
@@ -25,7 +25,7 @@ try {
         foreach ($k in $Extra.Keys) { $obj[$k] = $Extra[$k] }
         $obj | ConvertTo-Json -Compress
     }
-    function Get-RemainingSec([System.Diagnostics.Stopwatch]$Sw, [int]$BudgetSec) { [int][Math]::Floor($BudgetSec - $Sw.Elapsed.TotalSeconds) }
+    function Get-RemainingSec([System.Diagnostics.Stopwatch]$Sw, [int]$BudgetSec) { if ($case -eq "expired") { return -6 }; if ($case -eq "grace") { return 0 }; [int][Math]::Floor($BudgetSec - $Sw.Elapsed.TotalSeconds) }
     function node {
         $script:LASTEXITCODE = 0
         if ($args[0] -eq 'cleanup') {
@@ -33,8 +33,11 @@ try {
             return
         }
         if ($args[0] -eq 'extract') {
+            if ($case -eq 'expired') { throw "unexpected extraction" }
+            if ($case -eq 'grace' -and $args[-1] -ne 10000) { throw "unexpected grace" }
             if ($case -eq 'empty') { $script:LASTEXITCODE = 3; return }
             $text = switch ($case) {
+                'grace'     { 'chapter complete' }
                 'valid'     { 'chapter complete' }
                 'recover'   { 'chapter complete' }
                 'oldchat'   { 'chapter complete' }

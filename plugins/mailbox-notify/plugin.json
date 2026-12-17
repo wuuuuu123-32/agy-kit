@@ -1,6 +1,6 @@
 {
   "name": "mailbox-notify",
   "displayName": "任务邮件通知（手机提醒）",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "移植自 dsh-mailbox-notify：长任务完成、出错中断或提问/等待超时时自动发邮件到手机，并在发送前用 IMAP 清理收件箱里上一封旧通知，绝不刷屏。"
 }

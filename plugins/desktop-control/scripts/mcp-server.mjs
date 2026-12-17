@@ -3,14 +3,8 @@
  * 直接驱动随包 win32-helper.ps1（UIA 无障碍树 + PrintWindow 截图 + 不抢焦点后台操控）。
  * 暴露工具：app_list / app_launch / screen_read / screen_shot / click / type / scroll / key
  */
-import { spawn } from 'node:child_process';
+import { createHelper } from './helper-client.mjs';
 import { randomUUID } from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const HELPER_PATH = path.join(__dirname, 'win32-helper.ps1');
 const MAX_OBSERVATION_AGE_MS = 60_000;
 
 const origStdoutWrite = process.stdout.write.bind(process.stdout);
@@ -53,80 +47,10 @@ function saveObservation(snap, elements = []) {
   return { rec, shortElements };
 }
 
-function invokeHelper(op, opArgs = {}, timeoutMs = 30000) {
-  return new Promise((resolve, reject) => {
-    const psExe = fs.existsSync('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
-      ? 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
-      : 'powershell.exe';
+const helperClient = createHelper();
+const invokeHelper = helperClient.invoke;
+process.once('exit', helperClient.close);
 
-    const payload = {
-      protocol: 1,
-      pluginVersion: '1.0.0',
-      requestId: randomUUID(),
-      op,
-      args: opArgs,
-    };
-
-    const child = spawn(psExe, [
-      '-NoProfile',
-      '-NonInteractive',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
-      HELPER_PATH,
-    ], {
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    const outChunks = [];
-    const errChunks = [];
-    let settled = false;
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try { child.kill(); } catch {}
-      reject(new Error(`helper "${op}" timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-
-    child.stdout.on('data', (c) => outChunks.push(c));
-    child.stderr.on('data', (c) => errChunks.push(c));
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      const stdout = Buffer.concat(outChunks).toString('utf8').trim();
-      const stderr = Buffer.concat(errChunks).toString('utf8').trim();
-      if (code !== 0) {
-        reject(new Error(`helper "${op}" failed (exit ${code}): ${stderr.slice(-400)}`));
-        return;
-      }
-      let env;
-      try {
-        env = JSON.parse(stdout);
-      } catch {
-        reject(new Error(`helper "${op}" returned malformed JSON: ${stdout.slice(0, 300)}`));
-        return;
-      }
-      if (!env || env.ok !== true) {
-        const msg = env?.error?.message || JSON.stringify(env?.error || env);
-        reject(new Error(`[${env?.error?.code || 'HELPER_ERROR'}] ${msg}`));
-        return;
-      }
-      resolve(env.result);
-    });
-
-    child.stdin.write(JSON.stringify(payload), 'utf8');
-    child.stdin.end();
-  });
-}
 
 async function resolveBasedOn(basedOn, explicitWindowId, allowStale = false) {
   let obs = null;
@@ -408,7 +332,7 @@ async function handleMessage(raw) {
       result: {
         protocolVersion: params?.protocolVersion || '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'desktop-control-mcp', version: '1.0.0' },
+        serverInfo: { name: 'desktop-control-mcp', version: '1.1.0' },
       },
     });
     return;
@@ -432,27 +356,10 @@ async function handleMessage(raw) {
   send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
 }
 
-let buf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => {
-  buf += chunk;
-  while (buf.length > 0) {
-    if (buf.startsWith('Content-Length:')) {
-      const headerEnd = buf.indexOf('\r\n\r\n');
-      if (headerEnd === -1) return;
-      const m = buf.slice(0, headerEnd).match(/Content-Length:\s*(\d+)/i);
-      const len = m ? parseInt(m[1], 10) : 0;
-      const total = headerEnd + 4 + len;
-      if (Buffer.byteLength(buf, 'utf8') < total) return;
-      const body = buf.slice(headerEnd + 4, total);
-      buf = buf.slice(total);
-      handleMessage(body);
-    } else {
-      const nl = buf.indexOf('\n');
-      if (nl === -1) return;
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (line) handleMessage(line);
-    }
-  }
+import { readMessages } from '../../mcp-frames.mjs';
+// 完整工具调用串行化，避免另一条操作插入状态复核和实际动作之间。
+let queue = Promise.resolve();
+readMessages(process.stdin, raw => {
+  queue = queue.then(() => handleMessage(raw)).catch(err => console.error(err.message));
 });
+process.stdin.once('end', () => queue.then(() => helperClient.drain()));

@@ -2,10 +2,10 @@
 // Usage:
 //   node page-qa.mjs <dir> reset [--clear-cache]
 //   node page-qa.mjs <dir> scan [--expected N] [--rubric V]
-//   node page-qa.mjs <dir> approve [--scan ID] (<page_num|filename|digest>... | --all-pending)
+//   node page-qa.mjs <dir> approve --scan ID (<page_num|filename|digest>... | --all-pending)
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 const argv = process.argv.slice(2);
 const dir = argv[0];
@@ -27,6 +27,7 @@ function readCacheSafe(file) {
     const obj = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (obj && typeof obj === 'object') {
       return {
+        valid: obj.valid === true,
         scan_id: typeof obj.scan_id === 'string' ? obj.scan_id : '',
         rubric: typeof obj.rubric === 'string' ? obj.rubric : 'v1',
         pages: obj.pages && typeof obj.pages === 'object' ? obj.pages : {},
@@ -70,6 +71,10 @@ function hashImage(rubric, name, data) {
 
 if (cmd === 'reset') {
   const clearCache = rest.includes('--clear-cache');
+  // 保留增量摘要，但旧批次不能用于重置后的新一轮审批。
+  if (!clearCache && fs.existsSync(cacheFile)) {
+    writeCacheAtomic(cacheFile, { ...readCacheSafe(cacheFile), valid: false, scan_id: '' });
+  }
   const files = listImages(absDir);
   for (const f of files) {
     fs.unlinkSync(path.join(absDir, f));
@@ -89,7 +94,7 @@ const targets = [];
 
 for (let i = 0; i < rest.length; i++) {
   const a = rest[i];
-  if (a === '--expected' && rest[i + 1]) {
+  if (a === '--expected') {
     expectedCount = Number(rest[++i]);
   } else if (a === '--rubric' && rest[i + 1]) {
     rubric = String(rest[++i]);
@@ -102,6 +107,10 @@ for (let i = 0; i < rest.length; i++) {
   }
 }
 
+if (expectedCount !== null && (!Number.isSafeInteger(expectedCount) || expectedCount < 1)) {
+  console.log(JSON.stringify({ ok: false, reason: 'invalid_expected' }));
+  process.exit(2);
+}
 const previous = readCacheSafe(cacheFile);
 const activeRubric = rubric || previous.rubric || 'v1';
 const names = listImages(absDir);
@@ -133,7 +142,7 @@ names.forEach((name, idx) => {
 });
 
 if (cmd === 'scan') {
-  const scanId = createHash('sha256').update(JSON.stringify({ pages, activeRubric, t: Date.now() })).digest('hex').slice(0, 8);
+  const scanId = randomUUID();
   const removed = Object.keys(previous.pages).filter((n) => !pages[n]);
   const pending = names
     .map((n, idx) => ({ page: idx + 1, file: n }))
@@ -141,6 +150,7 @@ if (cmd === 'scan') {
   const expectedMismatch = expectedCount !== null && Number.isFinite(expectedCount) && names.length !== expectedCount;
 
   writeCacheAtomic(cacheFile, {
+    valid: !expectedMismatch,
     scan_id: scanId,
     rubric: activeRubric,
     pages,
@@ -169,7 +179,8 @@ if (!previous.scan_id) {
   console.log(JSON.stringify({ ok: false, reason: 'scan_required_before_approve' }));
   process.exit(1);
 }
-if (scanIdArg && scanIdArg !== previous.scan_id) {
+if ((expectedCount !== null && expectedCount !== names.length) || !previous.valid || !scanIdArg || scanIdArg !== previous.scan_id ||
+    Object.keys(previous.pages).length !== names.length) {
   console.log(JSON.stringify({ ok: false, reason: 'stale_scan', expected_scan_id: previous.scan_id, got: scanIdArg }));
   process.exit(1);
 }
@@ -194,8 +205,8 @@ if (allPending) {
   for (const tok of targets) {
     let matched = '';
     if (/^\d+$/.test(tok)) {
-      matched = pageMap[tok] || '';
-    } else if (pages[tok]) {
+      matched = previous.page_map[tok] || '';
+    } else if (Object.hasOwn(pages, tok)) {
       matched = tok;
     } else {
       matched = names.find((n) => pages[n] === tok) || '';
@@ -208,6 +219,11 @@ if (allPending) {
   }
 }
 
+const blocked = suspectBlank.filter(it => approveNames.includes(it.file));
+if (blocked.length) {
+  console.log(JSON.stringify({ ok: false, reason: 'suspect_blank', suspect_blank: blocked }));
+  process.exit(1);
+}
 for (const n of approveNames) {
   passed[n] = pages[n];
 }
@@ -217,10 +233,11 @@ const remainingPending = names
   .filter((it) => !passed[it.file]);
 
 writeCacheAtomic(cacheFile, {
+  valid: true,
   scan_id: previous.scan_id,
   rubric: activeRubric,
   pages,
-  page_map: pageMap,
+  page_map: previous.page_map,
   passed,
 });
 

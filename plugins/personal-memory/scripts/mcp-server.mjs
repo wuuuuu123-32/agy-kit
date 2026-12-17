@@ -3,6 +3,7 @@
  * 只读复用 ~/.mnemon (USER.md, MEMORY.md, documents/active/*.md)
  * 新增记忆写入 ~/.gemini/config/plugins/personal-memory/notes/
  */
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -42,11 +43,54 @@ function tokenizeQuery(q) {
   return [...new Set(raw.split(/[\s,，、/]+/).filter((t) => t.length >= 1))];
 }
 
+// 外部改动由目录事件标记，漏报或目录尚未建立时由下一次到期查询补查。
+const entries = new Map();
+const changed = new Set();
+const watchers = new Map();
+let refreshAt = 0;
+function cachedFiles() {
+  const now = Date.now();
+  const resync = now >= refreshAt;
+  if (!resync && !changed.size) return entries.values();
+  if (resync) {
+    for (const watcher of watchers.values()) watcher.close();
+    watchers.clear();
+    for (const dir of [path.join(MNEMON_ROOT,'runtime'), path.join(MNEMON_ROOT,'documents','active'), AGY_NOTES_DIR]) {
+      try {
+        const watcher = fs.watch(dir, {persistent:false}, (_, name) => {
+          if (name) changed.add(path.join(dir, name).toLowerCase());
+          else refreshAt = 0;
+        });
+        watcher.on('error', () => { refreshAt = 0; });
+        watchers.set(dir, watcher);
+      } catch { /* 目录可能尚未创建 */ }
+    }
+    refreshAt = now + 30000;
+  }
+  const files = listAllMemoryFiles();
+  const current = new Set(files.map(f => f.path));
+  for (const key of entries.keys()) if (!current.has(key)) entries.delete(key);
+  for (const f of files) {
+    const dirty = changed.has(f.path.toLowerCase());
+    const old = entries.get(f.path);
+    if (!resync && old && !dirty) continue;
+    try {
+      const st = fs.statSync(f.path);
+      const sig = [st.mtimeMs,st.ctimeMs,st.size].join(':');
+      if (old && !dirty && sig === old.sig) continue;
+      const text = fs.readFileSync(f.path,'utf8');
+      entries.set(f.path, {...f, sig, text, textLower:text.toLowerCase(),
+        nameLower:path.basename(f.path).toLowerCase()});
+    } catch { entries.delete(f.path); }
+  }
+  changed.clear();
+  return entries.values();
+}
+
 function searchMemories(query, limit = 8) {
   const tokens = tokenizeQuery(query);
-  const files = listAllMemoryFiles();
   if (!tokens.length) {
-    return files
+    return listAllMemoryFiles()
       .map((f) => ({ ...f, mtime: fs.statSync(f.path).mtimeMs }))
       .sort((a, b) => b.mtime - a.mtime)
       .slice(0, limit)
@@ -60,11 +104,8 @@ function searchMemories(query, limit = 8) {
   }
 
   const hits = [];
-  for (const f of files) {
-    const nameLower = path.basename(f.path).toLowerCase();
-    let text = '';
-    try { text = fs.readFileSync(f.path, 'utf8'); } catch { continue; }
-    const textLower = text.toLowerCase();
+  for (const f of cachedFiles()) {
+    const { nameLower, text, textLower } = f;
     let score = 0;
     let firstPos = -1;
     for (const tok of tokens) {
@@ -111,7 +152,7 @@ function saveMemory(title, content, tags = []) {
     .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 48) || 'note';
-  const filePath = path.join(AGY_NOTES_DIR, `${date}-${slug}.md`);
+  const filePath = path.join(AGY_NOTES_DIR, `${date}-${slug}-${randomUUID()}.md`);
   const body = [
     '---',
     `title: ${title}`,
@@ -124,7 +165,9 @@ function saveMemory(title, content, tags = []) {
     String(content || '').trim(),
     '',
   ].join('\n');
-  fs.writeFileSync(filePath, body, 'utf8');
+  fs.writeFileSync(filePath, body, {encoding:'utf8', flag:'wx'});
+  changed.add(filePath.toLowerCase());
+  if (!watchers.has(AGY_NOTES_DIR)) refreshAt = 0;
   return filePath;
 }
 
@@ -178,7 +221,7 @@ function handleMessage(raw) {
       result: {
         protocolVersion: params?.protocolVersion || '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'personal-memory-mcp', version: '1.0.0' },
+        serverInfo: { name: 'personal-memory-mcp', version: '1.1.0' },
       },
     });
     return;
@@ -212,27 +255,5 @@ function handleMessage(raw) {
   send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
 }
 
-let buf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => {
-  buf += chunk;
-  while (buf.length > 0) {
-    if (buf.startsWith('Content-Length:')) {
-      const headerEnd = buf.indexOf('\r\n\r\n');
-      if (headerEnd === -1) return;
-      const m = buf.slice(0, headerEnd).match(/Content-Length:\s*(\d+)/i);
-      const len = m ? parseInt(m[1], 10) : 0;
-      const total = headerEnd + 4 + len;
-      if (Buffer.byteLength(buf, 'utf8') < total) return;
-      const body = buf.slice(headerEnd + 4, total);
-      buf = buf.slice(total);
-      handleMessage(body);
-    } else {
-      const nl = buf.indexOf('\n');
-      if (nl === -1) return;
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (line) handleMessage(line);
-    }
-  }
-});
+import { readMessages } from '../../mcp-frames.mjs';
+readMessages(process.stdin, handleMessage);

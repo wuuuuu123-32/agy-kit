@@ -1,7 +1,7 @@
 {
   "name": "personal-memory",
   "displayName": "跨会话长期记忆（复用 ~/.mnemon）",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "按需检索型轻量长期记忆：直接索引你原有的 ~/.mnemon（USER.md、MEMORY.md 与数百篇 active 排坑文档）及 AGY 新增笔记，零默认上下文膨胀、不串台；配合 AGY 原生 /learn 与 GEMINI.md 使用。",
   "suggestedPrompts": [
     "回忆一下我以前关于 Vivado 或数字逻辑踩过哪些坑",

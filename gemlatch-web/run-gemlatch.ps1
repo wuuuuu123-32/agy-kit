@@ -219,9 +219,11 @@ try {
         if (-not $st.proxy_ok) {
             if ($proxyExe -and (Test-Path -LiteralPath $proxyExe)) {
                 Start-Process -FilePath $proxyExe | Out-Null
-                $proxyDeadline = [Math]::Min(12, [Math]::Max(3, (Get-RemainingSec -Sw $totalSw -BudgetSec $TimeoutSec) - 30))
+                $delayMs = 250
+                $proxyDeadline = $totalSw.Elapsed.TotalSeconds + [Math]::Min(12, [Math]::Max(3, (Get-RemainingSec -Sw $totalSw -BudgetSec $TimeoutSec) - 30))
                 while ($totalSw.Elapsed.TotalSeconds -lt $proxyDeadline) {
-                    Start-Sleep -Seconds 1
+                    Start-Sleep -Milliseconds $delayMs
+                    $delayMs = [Math]::Min(1000, $delayMs * 2)
                     $probe = Get-GemStatus -ProxyOnly -ProxyHost $proxyHost -ProxyPort $ProxyPort -Port $Port -CdpPort $CdpPort -NgrokUrl $ngrokUrl
                     $st.proxy_ok = $probe.proxy_ok
                     if ($st.proxy_ok) { break }
@@ -267,11 +269,13 @@ try {
             Start-Process -FilePath $chromeExe -ArgumentList $chromeArgStr | Out-Null
         }
 
+        $delayMs = 250
         $svcWaitEnd = $totalSw.Elapsed.TotalSeconds + [Math]::Min(15, [Math]::Max(3, (Get-RemainingSec -Sw $totalSw -BudgetSec $TimeoutSec) - 25))
         while ($totalSw.Elapsed.TotalSeconds -lt $svcWaitEnd) {
             $st = Get-GemStatus -ProxyHost $proxyHost -ProxyPort $ProxyPort -Port $Port -CdpPort $CdpPort -NgrokUrl $ngrokUrl
             if ($st.gateway_ok -and $st.ngrok_ok -and $st.cdp_ok) { break }
-            Start-Sleep -Seconds 1
+            Start-Sleep -Milliseconds $delayMs
+            $delayMs = [Math]::Min(1000, $delayMs * 2)
         }
         if (-not ($st.gateway_ok -and $st.ngrok_ok -and $st.cdp_ok)) {
             Write-Output (Write-ShortJson -Ok:$false -ExitCode 21 -Status "services_not_ready" -Extra @{ status_detail = $st })
@@ -329,7 +333,11 @@ try {
         [System.IO.File]::WriteAllText($metaPath, ($metaRecord | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
 
         $remForDel = Get-RemainingSec -Sw $totalSw -BudgetSec $TimeoutSec
-        $delBudgetSec = [Math]::Max(30, $remForDel - 25)
+        if ($remForDel -lt 55) {
+            Write-Output (Write-ShortJson -Ok:$false -ExitCode 124 -Status "budget_exceeded" -Extra @{ stage = "before_delegate"; duration_ms = [int]$totalSw.ElapsedMilliseconds })
+            exit 124
+        }
+        $delBudgetSec = $remForDel - 25
 
         $delArgs = [System.Collections.Generic.List[string]]::new()
         $delArgs.AddRange([string[]]@("delegate", "--task-file", $taskSpecFile, "--mention", $Mention, "--web-model", $WebModel, "--format", "json", "--port", "$Port", "--cdp-port", "$CdpPort", "--timeout-sec", "$delBudgetSec", "--report-path", $reportPath))
@@ -388,25 +396,29 @@ try {
                 $reason = 'extract_failed'
 
                 $remForExt = Get-RemainingSec -Sw $totalSw -BudgetSec $TimeoutSec
-                $extBudgetMs = if ($isRecoverMode) { 90000 } else { [Math]::Min(90000, [Math]::Max(15000, ($remForExt - 5) * 1000)) }
-                $ErrorActionPreference = "Continue"
-                $extRaw = (& node $extractScript $partial $chatUrl $CdpPort $tsTag --wait-done --timeout-ms $extBudgetMs 2>&1) -join "`n"
-                $extExit = $LASTEXITCODE
-                $ErrorActionPreference = "Stop"
+                $extBudgetMs = if ($isRecoverMode) { 90000 } else { [Math]::Min(90000, [Math]::Max(0, ($remForExt + 10) * 1000)) }
+                if ($extBudgetMs -lt 5000) {
+                    $reason = 'extract_budget_exhausted'
+                } else {
+                    $ErrorActionPreference = "Continue"
+                    $extRaw = (& node $extractScript $partial $chatUrl $CdpPort $tsTag --wait-done --timeout-ms $extBudgetMs 2>&1) -join "`n"
+                    $extExit = $LASTEXITCODE
+                    $ErrorActionPreference = "Stop"
 
-                if ($extExit -eq 0 -and (Test-Path -LiteralPath $partial -PathType Leaf)) {
-                    $body = [IO.File]::ReadAllText($partial, [System.Text.Encoding]::UTF8)
-                    $outChars = $body.Trim().Length
-                    $missing = @($RequiredSection | Where-Object { -not $body.Contains($_) })
-                    $reason = 'incomplete_document'
-                    if ($outChars -ge $MinChars -and $missing.Count -eq 0 -and ($body -notmatch '\[summary truncated\]')) {
-                        if ([IO.File]::Exists($absOutFile)) {
-                            [IO.File]::Replace($partial, $absOutFile, "$partial.bak")
-                        } else {
-                            [IO.File]::Move($partial, $absOutFile)
+                    if ($extExit -eq 0 -and (Test-Path -LiteralPath $partial -PathType Leaf)) {
+                        $body = [IO.File]::ReadAllText($partial, [System.Text.Encoding]::UTF8)
+                        $outChars = $body.Trim().Length
+                        $missing = @($RequiredSection | Where-Object { -not $body.Contains($_) })
+                        $reason = 'incomplete_document'
+                        if ($outChars -ge $MinChars -and $missing.Count -eq 0 -and ($body -notmatch '\[summary truncated\]')) {
+                            if ([IO.File]::Exists($absOutFile)) {
+                                [IO.File]::Replace($partial, $absOutFile, "$partial.bak")
+                            } else {
+                                [IO.File]::Move($partial, $absOutFile)
+                            }
+                            $verified = $true
+                            $method = 'clipboard_hook'
                         }
-                        $verified = $true
-                        $method = 'clipboard_hook'
                     }
                 }
             } else {

@@ -1,5 +1,5 @@
 /**
- * open-artifacts MCP App Server (v1.3.0 — 极速优化版)
+ * open-artifacts MCP App Server (v1.3.1 — 极速优化版)
  *
  * 性能优化：
  *   1. 长连接只读 SQLite（busy_timeout=1000）+ mtime/WAL 缓存，重复查询 < 1ms
@@ -636,7 +636,7 @@ function handleMessage(raw) {
       result: {
         protocolVersion: params?.protocolVersion || '2024-11-05',
         capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: 'open-artifacts-mcp', version: '1.3.0' },
+        serverInfo: { name: 'open-artifacts-mcp', version: '1.3.1' },
       },
     });
     return;
@@ -701,27 +701,5 @@ function handleMessage(raw) {
   send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
 }
 
-let buf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => {
-  buf += chunk;
-  while (buf.length > 0) {
-    if (buf.startsWith('Content-Length:')) {
-      const headerEnd = buf.indexOf('\r\n\r\n');
-      if (headerEnd === -1) return;
-      const m = buf.slice(0, headerEnd).match(/Content-Length:\s*(\d+)/i);
-      const len = m ? parseInt(m[1], 10) : 0;
-      const total = headerEnd + 4 + len;
-      if (Buffer.byteLength(buf, 'utf8') < total) return;
-      const body = buf.slice(headerEnd + 4, total);
-      buf = buf.slice(total);
-      handleMessage(body);
-    } else {
-      const nl = buf.indexOf('\n');
-      if (nl === -1) return;
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (line) handleMessage(line);
-    }
-  }
-});
+import { readMessages } from '../../mcp-frames.mjs';
+readMessages(process.stdin, handleMessage);

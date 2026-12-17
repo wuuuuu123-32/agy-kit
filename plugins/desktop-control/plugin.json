@@ -1,7 +1,7 @@
 {
   "name": "desktop-control",
   "displayName": "Windows 桌面操控（Computer Use）",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "基于本机 dsh-click 引擎的 Windows 原生 Computer Use 插件：提供无障碍树读屏、窗口截图（直传多模态图像）、不抢焦点后台点击/输入/滚动/按键与进程身份安全校验，补齐 Antigravity 原生 browser 子代理之外的桌面 GUI 操控能力。",
   "suggestedPrompts": [
     "用 app_list 看看当前桌面打开了哪些窗口",
