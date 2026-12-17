@@ -1,6 +1,6 @@
 {
   "name": "token-guard",
-  "displayName": "省额守卫（自动 RTK & 上下文预警）",
-  "version": "2.0.0",
-  "description": "部分开发命令自动使用 RTK，按增量 transcript 统计上下文与阶段累计缓存读取，提示 /compact。"
+  "displayName": "省额守卫（上下文预警）",
+  "version": "2.1.0",
+  "description": "按增量 transcript 统计上下文与阶段累计缓存读取，跨过阈值或大上下文长间隔恢复时注入 0-Token 提醒（已移除高开销的 PreToolUse 自动 RTK 改写，建议按需手动使用 rtk）。"
 }

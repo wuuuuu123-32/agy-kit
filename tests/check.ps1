@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
 $d = Join-Path $env:TEMP ('agy-check-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $d | Out-Null
@@ -12,6 +12,9 @@ foreach ($p in 'core', 'full') {
     }
     foreach ($sf in 'diagnose.ps1', 'page-qa.mjs', 'HANDOFF.md') {
         Assert-True (Test-Path "$d/$p/scripts/$sf") "missing script $sf in $p"
+    }
+    foreach ($bf in 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
+        Assert-True (Test-Path "$d/$p/scripts/bench/$bf") "missing bench script $bf in $p"
     }
     $expected = if ($p -eq 'core') { 1 } else { 8 }
     Assert-True (@(Get-ChildItem "$d/$p/plugins").Count -eq $expected) "plugin count mismatch for $p"
@@ -75,34 +78,27 @@ Assert-True ((Read-Guard $evtBig) -match '130K') '5MB cold start failed'
 $swBig.Stop()
 Assert-True ($swBig.ElapsedMilliseconds -lt 5000) '5MB cold start too slow'
 
-# RTK strict whitelist vs write flags
-$fakeRtkDir = "$d/.local/bin"
-New-Item -ItemType Directory -Force -Path $fakeRtkDir | Out-Null
-[IO.File]::WriteAllText("$fakeRtkDir/rtk.exe", "stub", [Text.UTF8Encoding]::new($false))
-$env:RTK_BIN = "$fakeRtkDir/rtk.exe"
-try {
-    function Test-Rtk($cmdLine) {
-        $payload = @{ hookEventName = 'PreToolUse'; toolCall = @{ name = 'run_command'; args = @{ CommandLine = $cmdLine } } } | ConvertTo-Json -Compress -Depth 5
-        $res = ($payload | node plugins/token-guard/scripts/hook.mjs) | ConvertFrom-Json
-        return $res.overwrite.CommandLine
-    }
-    Assert-True ((Test-Rtk 'git status -sb') -eq 'rtk git status -sb') 'readonly git status missed'
-    Assert-True ((Test-Rtk 'git branch --show-current') -eq 'rtk git branch --show-current') 'readonly git branch missed'
-    foreach ($unsafe in @(
-        'git branch -D feature',
-        'git branch -d feature',
-        'ruff check --fix .',
-        'eslint src -o out.json',
-        'tsc --noEmit -w',
-        'pytest --junitxml=r.xml',
-        'gh pr list --web'
-    )) {
-        Assert-True (-not (Test-Rtk $unsafe)) "unsafe command rewritten: $unsafe"
-    }
-} finally {
-    Remove-Item Env:RTK_BIN -ErrorAction SilentlyContinue
-}
-'PASS token-guard v2 (68KB, dedup, reset, 1M cache, head-hash, 5MB, RTK strict)'
+# hooks.json: PreInvocation only (no PreToolUse overhead) + PreToolUse pass-through + idle-gap alert
+$hooksCfg = Get-Content -Encoding UTF8 plugins/token-guard/hooks.json -Raw | ConvertFrom-Json
+Assert-True ($hooksCfg.'token-guard'.PreInvocation.Count -eq 1) 'PreInvocation hook registration missing'
+Assert-True (-not $hooksCfg.'token-guard'.PSObject.Properties['PreToolUse']) 'PreToolUse hook should be removed'
+
+$preToolPayload = @{ hookEventName = 'PreToolUse'; toolCall = @{ name = 'run_command'; args = @{ CommandLine = 'git status -sb' } } } | ConvertTo-Json -Compress -Depth 5
+$preToolRes = ($preToolPayload | node plugins/token-guard/scripts/hook.mjs) | ConvertFrom-Json
+Assert-True ($preToolRes.decision -eq 'allow' -and -not $preToolRes.PSObject.Properties['overwrite']) 'PreToolUse should pass through without overwrite'
+
+$idleLog = "$d/idle.jsonl"
+$idleConvId = 'test-idle-conv'
+$idleEvt = @{ hookEventName = 'PreInvocation'; invocationNum = 0; transcriptPath = $idleLog; artifactDirectoryPath = $d; conversationId = $idleConvId } | ConvertTo-Json -Compress
+$nowIso = [DateTime]::UtcNow.ToString('o')
+$oldIso = [DateTime]::UtcNow.AddMinutes(-15).ToString('o')
+[IO.File]::WriteAllText($idleLog, (@{ type = 'PLANNER_RESPONSE'; input_tokens = 125000; cache_read_tokens = 0; created_at = $nowIso } | ConvertTo-Json -Compress) + "`n", [Text.UTF8Encoding]::new($false))
+Assert-True ((Read-Guard $idleEvt) -match '125K') 'initial 120K alert missed for idle test'
+[IO.File]::AppendAllText($idleLog, (@{ type = 'PLANNER_RESPONSE'; input_tokens = 135000; cache_read_tokens = 0; created_at = $oldIso } | ConvertTo-Json -Compress) + "`n", [Text.UTF8Encoding]::new($false))
+$idleAlertRes = Read-Guard $idleEvt
+Assert-True ($idleAlertRes -match '静默较久') "idle-gap alert missed: got $idleAlertRes"
+Assert-True ((Read-Guard $idleEvt) -eq '{}') 'duplicate idle-gap alert not suppressed'
+'PASS token-guard v2.1 (68KB, dedup, reset, 1M cache, head-hash, 5MB, no PreToolUse, idle-gap)'
 
 # 3) page-qa.mjs (reset, scan --expected, page-number approve, suspect_blank, stale_scan, changed-page rescan)
 $dir = "$d/pages"
@@ -169,3 +165,14 @@ $cnLog = "$d/cn_app.log"
 $diag = (& ./scripts/diagnose.ps1 -Hours 1 -LogFile $cnLog) | ConvertFrom-Json
 Assert-True ($diag.logStatus -eq 'ok' -and $diag.log[0] -match '中文编码') 'diagnose.ps1 UTF-8 Chinese log failed'
 'PASS diagnose.ps1 (PS5.1 + UTF-8 log)'
+
+# 7) bench scripts syntax & hook micro-bench
+foreach ($bf in 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
+    node --check "scripts/bench/$bf"
+    if ($LASTEXITCODE) { throw "syntax check failed for $bf" }
+}
+$benchOut = node scripts/bench/agy-hook-bench.cjs --hook plugins/token-guard/scripts/hook.mjs
+if ($LASTEXITCODE) { throw 'agy-hook-bench.cjs failed' }
+$benchJson = $benchOut | ConvertFrom-Json
+Assert-True ($benchJson.ok -and $benchJson.idleAlertVerified) 'agy-hook-bench.cjs assertion failed'
+'PASS bench scripts (syntax + agy-hook-bench)'

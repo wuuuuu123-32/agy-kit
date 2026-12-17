@@ -8,13 +8,17 @@
 
 ## 一、核心模块一览
 
-### 1. v1.3.0 使用说明
+### 1. v1.4.0 使用说明
 
-- **安装档位**：默认全量安装（8 个插件 + `gemlatch-web` 技能 + `~/.gemini/config/scripts/` 辅助脚本）；轻量安装用 `& .\install.ps1 -Profile core` 仅装 `token-guard` 与网页技能。已有 `GEMINI.md` 不会被覆盖，请手工合并 [全局规则模板](rules/GEMINI.example.md)。
+- **安装档位**：默认全量安装（8 个插件 + `gemlatch-web` 技能 + `~/.gemini/config/scripts/` 辅助脚本与 `scripts/bench/` 审计脚本）；轻量安装用 `& .\install.ps1 -Profile core` 仅装 `token-guard`、`scripts/` 与网页技能。已有 `GEMINI.md` 不会被覆盖，请手工合并 [全局规则模板](rules/GEMINI.example.md)。
 - **GemLatch 网页派单**：详见 [调用手册](gemlatch-web/skill/SKILL.md)。请在当前 PowerShell 进程中以 `&` 调用并传数组（勿通过 `powershell -File` 跨进程传数组）。首次验证加 `-KeepChat`；正文默认需达 `-MinChars 1000` 并校验本轮 `AGY_END` 标识。失败或提取失败（退出码 `22`）时保留原文件与网页会话，可用 `-RecoverFromReport <report_json>` 仅重提取不重派；仅报告模式（无 `-OutFile`）不清理会话；覆盖已有文件会保留 `.bak` 备份。
 - **增量截图 QA**：先执行 `node scripts/page-qa.mjs build/pages reset`（清空旧截图），渲染后运行 `node scripts/page-qa.mjs build/pages scan --expected <页数>`。只将 `pending` 页交给 Flash 检查，Flash 只需回传通过的页码，随后运行 `node scripts/page-qa.mjs build/pages approve <页码...>`（或 `--scan <scan_id> <页码...>`）。文件变更、空图或疑似空白页（`<4KB`）都会保持未通过；切换验收标准可用 `--rubric <版本>`。
 - **Windows 初诊与交接**：初诊运行 `powershell -ExecutionPolicy Bypass -File .\scripts\diagnose.ps1 -Hours 6`（可选 `-LogFile` 读取尾部错误摘要，分享前留意脱敏）；长任务阶段切换参考 [HANDOFF 模板](scripts/HANDOFF.md)。
-- **`token-guard` v2**：仅提醒（`120K / 160K / 220K` 与阶段累计缓存 `≥1M`），不自动执行 `/compact`；当单轮上下文相对阶段峰值大幅回落（典型 `/compact` 或连续回落）时自动重置阶段统计；首次扫描超大日志直接截取尾部 4 MiB、跳过 >8 MiB 单行；RTK 白名单仅覆盖部分单行无害只读命令。
+- **离线省额/速度审计与微基准（`scripts/bench/`，Node 24+）**：
+  - 省额与冷重算审计：`node scripts/bench/agy-audit.cjs [from] [until] [--since <YYYY-MM-DD|ISO>]`
+  - 端到端速度复核：`node scripts/bench/agy-speed.cjs [start] [until] [--since <YYYY-MM-DD|ISO>]`（仅在 `qc.mismatch == 0` 时采信）
+  - 钩子耗时与行为验证：`node scripts/bench/agy-hook-bench.cjs [--hook <path>]`
+- **`token-guard` v2.1**：仅注册 `PreInvocation`（不再注册 `PreToolUse` 自动改写，消除约 91ms/次冷启动税并避免与多命令合并冲突）。仅做 0-Token 提醒：`120K / 160K / 220K`、阶段累计缓存 `≥1M`，以及上下文 `≥120K` 且静默 `≥10 分钟` 时的缓存失效预警；压缩回落自动重置阶段统计；首次扫描超大日志截取尾部 4 MiB、跳过 >8 MiB 单行。
 - **回归测试**：在 Windows PowerShell 5.1 或 PowerShell 7 下运行 `powershell -NoProfile -ExecutionPolicy Bypass -File tests/check.ps1`。
 
 ### 2. 本地省 Token 工具栈与按需调度（`v1.1.0` 起）
@@ -25,14 +29,15 @@
 |---|---|---|
 | **`context-mode` MCP** | `ctx_execute` / `ctx_batch` / `ctx_index` / `ctx_search`：将大输出（>200 行或 >10KB）的脚本、日志和网页锁在本地沙箱与 SQLite FTS5 索引中，按需切片返回 | `npm i -g context-mode` + `mcp_config.json`（`install-token-tools.ps1` 自动配置） |
 | **`CodeGraph` MCP** | `codegraph_explore`：AST/调用链图索引，快速定位符号与影响面，减少整文件盲读 | `npm i -g @colbymchenry/codegraph` + `mcp_config.json` |
-| **`RTK` (`rtk-ai/rtk`)** | 压缩部分只读 `git status/diff/log/show/branch`、`pytest`、`cargo`、`tsc --noEmit`、`eslint`、`gh` 等命令输出 | 下载 `rtk.exe` 至 `~/.local/bin/rtk.exe` 并加入 `PATH` |
-| **`token-guard` 插件** | `PreToolUse` 白名单自动前置 `rtk`（严格排除写/修改参数）；`PreInvocation` 增量扫描 `transcript.jsonl` 并在跨过阈值时注入 0-Token `/compact` 预警 | 随 `install.ps1` 自动安装至 `~/.gemini/config/plugins/token-guard/` |
+| **`RTK` (`rtk-ai/rtk`)** | 压缩只读 `git`、`pytest`、`cargo`、`tsc`、`eslint`、`gh`、`grep`、`log` 等输出（建议在复杂只读命令中按需手动前置 `rtk`） | 下载 `rtk.exe` 至 `~/.local/bin/rtk.exe` 并加入 `PATH` |
+| **`token-guard` 插件** | `PreInvocation` 增量扫描 `transcript.jsonl`，在跨过阈值或大上下文长间隔静默恢复时注入 0-Token `/compact` 预警 | 随 `install.ps1` 自动安装至 `~/.gemini/config/plugins/token-guard/` |
+| **`scripts/bench/`** | 离线只读审计本机日志的 Token/冷重算、端到端模型/工具耗时及 hook 微基准 | 随 `install.ps1` 安装至 `~/.gemini/config/scripts/bench/` |
 
 ### 3. `plugins/` — 8 个 Antigravity 适配插件
 
 | 插件 | 类型 | 说明 | 原仓库 / `agy` 分支 |
 |---|---|---|---|
-| `token-guard` | Hooks | 严格白名单只读命令前置 `rtk` + 基于 `transcript.jsonl` 增量统计的 0-Token `120K/160K/220K` `/compact` 预警 | 本仓库原生 |
+| `token-guard` | Hooks | 基于 `transcript.jsonl` 增量统计的 0-Token `120K/160K/220K`、阶段 `≥1M` 缓存与长间隔静默 `/compact` 预警 | 本仓库原生 |
 | `open-artifacts` | MCP App + Hook + Rule | 产物文件夹侧边栏可视化面板 + 写入追踪 + 一键资源管理器打开（支持中文路径与 Blender 独立目录） | [dsh-open-artifacts (`agy`)](https://github.com/wuuuuu123-32/dsh-open-artifacts/tree/agy) |
 | `mailbox-notify` | Hooks + Worker | 任务完成 / 出错 / 长时间等待回答自动发邮件或 ntfy 提醒，独立后台 worker 不卡主进程 | [dsh-mailbox-notify (`agy`)](https://github.com/wuuuuu123-32/dsh-mailbox-notify/tree/agy) |
 | `tandem-codex` | MCP + Skill | 按需桥接 `dsh-tandem`（Codex 并发派单、GPT 盲审会审、机械验收闭环） | [dsh-tandem (`agy`)](https://github.com/wuuuuu123-32/dsh-tandem/tree/agy) |

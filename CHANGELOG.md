@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.4.0 (2026-12-17)
+
+### 新增
+- **离线省额与速度审计套件（`scripts/bench/`）**：
+  - `agy-audit.cjs`：只读统计本机 `transcript_full.jsonl` 的上下文分布、大上下文零缓存冷重算与工具输出长度（支持 `[from] [until]` 与 `--since` 参数，默认最近 7 天）。
+  - `agy-speed.cjs`：关联 SQLite `steps.metadata` 核算模型与工具耗时占比及连续短命令分布（支持 `[start] [until]` 与 `--since`，内建 `qc` 一致性校验）。
+  - `agy-hook-bench.cjs`：针对 `token-guard` 的纯临时目录合成基准与行为回归验证（支持 `--hook`，自动清理临时文件）。
+- **`token-guard` 大上下文长间隔提醒**：当上下文 `≥120K` 且距上次有效模型响应已静默 `≥10 分钟` 时，在 `PreInvocation` 注入 0-Token 缓存失效预警（单次去重，阶段重置后恢复）。
+
+### 改进
+- **`token-guard` v2.1.0（`plugins/token-guard/`）**：从 `hooks.json` 移除高冷启动开销（~91ms/次）且与合并命令流互斥的 `PreToolUse` 自动 `rtk` 改写，仅保留 `PreInvocation` 统计与提醒（`hook.mjs` 对意外传入的 `PreToolUse` 保持直接 `allow` 兼容）。
+- **安装器与回归测试（`install.ps1`、`tests/check.ps1`）**：同步安装并校验 `scripts/bench/` 3 个脚本；`check.ps1` 更新为验证无 `PreToolUse` 注册、长间隔提醒及 `bench` 语法/微基准闭环。
+
+### 规则与文档
+- **全局规则模板与文档（`rules/GEMINI.example.md`、`README.md`）**：融合日常提速 5 条规则（合并独立读取/检查、复用 Plan 结论、进度更新随实质操作同发、禁用 `Start-Sleep` 轮询、按风险合批验收）与 P0 省额卫生（先定位再分段读、阶段切换/长间隔恢复更新 `HANDOFF.md` 后 `/compact` 或开新会话、按需手动使用 `rtk`）。
+
 ## v1.3.0 (2026-12-16)
 
 ### 新增

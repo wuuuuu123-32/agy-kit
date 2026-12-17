@@ -1,27 +1,15 @@
-// Windows command compression and incremental planner statistics (token-guard v2).
+// Incremental planner context and idle-gap alerts (token-guard v2.1).
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
-const RTK_BIN =
-  process.env.RTK_BIN ||
-  path.join(os.homedir(), '.local', 'bin', process.platform === 'win32' ? 'rtk.exe' : 'rtk');
-
-const UNSAFE_SHELL_CHARS = /[;|&><$`\r\n]/;
-const READONLY_DEV_PATTERNS = [
-  /^git\s+(?:(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)?)(?:status|diff|log|show)(?:\s|$)/,
-  /^git\s+(?:(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)?)branch(?:\s+(?:--list|--show-current|--merged|--no-merged|-[arv]+))*\s*$/,
-  /^(?:pytest|ruff\s+check|tsc\s+--noEmit|eslint|cargo\s+(?:check|test|clippy))(?:\s|$)/,
-  /^gh\s+(?:pr|issue|run)\s+(?:list|view|status|checks|diff)(?:\s|$)/,
-];
-const DISALLOWED_WRITE_FLAGS =
-  /(?:^|\s)(?:--fix(?:-dry-run)?|--add-noqa|--output(?:-file)?(?:=|\s)|--write|--update-snapshots|--snapshot-update|--junitxml(?:=|\s)|--cache|--init|--watch|--web|--tsBuildInfoFile(?:=|\s)|-(?:o|w|d|D|m|M|f)(?:\s|$))/i;
 
 const THRESHOLDS = [120000, 160000, 220000];
+const IDLE_ALERT_MIN_CTX = 120000;
+const IDLE_ALERT_MS = 10 * 60 * 1000;
 const TAIL_READ_BYTES = 65536;
 const COLD_START_MAX_BYTES = 4 * 1024 * 1024;
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
@@ -69,48 +57,42 @@ function writeJsonAtomic(file, obj) {
   }
 }
 
-function handlePreToolUse(input) {
-  if (input?.toolCall?.name !== 'run_command') return { decision: 'allow' };
-  const raw = input?.toolCall?.args?.CommandLine;
-  if (typeof raw !== 'string') return { decision: 'allow' };
-  const trimmed = raw.trim();
-  if (!trimmed) return { decision: 'allow' };
-  if (/^rtk(?:\s|$)/i.test(trimmed)) return { decision: 'allow' };
-  if (UNSAFE_SHELL_CHARS.test(trimmed)) return { decision: 'allow' };
-  if (DISALLOWED_WRITE_FLAGS.test(trimmed)) return { decision: 'allow' };
-  if (!fs.existsSync(RTK_BIN)) return { decision: 'allow' };
-
-  const matched = READONLY_DEV_PATTERNS.some((re) => re.test(trimmed));
-  if (!matched) return { decision: 'allow' };
-
-  return {
-    decision: 'allow',
-    overwrite: {
-      CommandLine: `rtk ${trimmed}`,
-    },
-  };
+function hashHead(fd, len) {
+  const buf = Buffer.allocUnsafe(len);
+  if (len > 0) fs.readSync(fd, buf, 0, len, 0);
+  return createHash('sha256').update(buf).digest('hex').slice(0, 12);
 }
 
-function getFileIdentity(file, stat) {
+function syncFileIdentity(file, stat, state) {
+  const birth = Math.trunc(stat.birthtimeMs || 0);
+  const fullLen = Math.min(256, stat.size);
   const fd = fs.openSync(file, 'r');
   try {
-    const sampleLen = Math.min(256, stat.size);
-    const headBuf = Buffer.allocUnsafe(sampleLen);
-    if (sampleLen > 0) fs.readSync(fd, headBuf, 0, sampleLen, 0);
-    const headHash = createHash('sha256').update(headBuf).digest('hex').slice(0, 12);
-    return `${file}:${Math.trunc(stat.birthtimeMs || 0)}:${headHash}`;
-  } finally {
-    fs.closeSync(fd);
-  }
-}
+    const prevLen = Number(state.headBytes) || 0;
+    const matched =
+      state.file === file &&
+      state.birth === birth &&
+      stat.size >= (state.offset || 0) &&
+      prevLen > 0 &&
+      stat.size >= prevLen &&
+      typeof state.headHex === 'string' &&
+      hashHead(fd, prevLen) === state.headHex;
 
-// Consume only complete JSONL records. Skip huge tool payloads without buffering them.
-function update(file, state) {
-  const stat = fs.statSync(file);
-  const key = getFileIdentity(file, stat);
-  if (key !== state.key || stat.size < (state.offset || 0)) {
-    state = {
-      key,
+    if (matched) {
+      if (prevLen < fullLen) {
+        state.headBytes = fullLen;
+        state.headHex = hashHead(fd, fullLen);
+      }
+      state.lastTs = Number(state.lastTs) || 0;
+      state.lastIdleAlertTs = Number(state.lastIdleAlertTs) || 0;
+      return state;
+    }
+
+    const next = {
+      file,
+      birth,
+      headBytes: fullLen,
+      headHex: hashHead(fd, fullLen),
       offset: 0,
       total: 0,
       peak: 0,
@@ -119,12 +101,23 @@ function update(file, state) {
       cache: 0,
       calls: 0,
       skippedHugeLines: 0,
+      lastTs: 0,
+      lastIdleAlertTs: 0,
     };
     if (stat.size > COLD_START_MAX_BYTES) {
-      state.offset = stat.size - COLD_START_MAX_BYTES;
-      state.skipPartialFirstLine = true;
+      next.offset = stat.size - COLD_START_MAX_BYTES;
+      next.skipPartialFirstLine = true;
     }
+    return next;
+  } finally {
+    fs.closeSync(fd);
   }
+}
+
+// Consume only complete JSONL records. Skip huge tool payloads without buffering them.
+function update(file, state) {
+  const stat = fs.statSync(file);
+  state = syncFileIdentity(file, stat, state || {});
 
   const fd = fs.openSync(file, 'r');
   let pos = state.offset || 0;
@@ -191,10 +184,13 @@ function update(file, state) {
           state.calls = 0;
           state.peak = total;
           state.dropStreak = 0;
+          state.lastIdleAlertTs = 0;
         } else {
           state.peak = Math.max(peak, total);
         }
 
+        const ts = Date.parse(row.created_at);
+        if (Number.isFinite(ts) && ts > 0) state.lastTs = ts;
         state.total = total;
         state.cache += cache;
         state.calls += 1;
@@ -224,15 +220,31 @@ function handlePreInvocation(input) {
   if (state.total >= 80000 && state.cache >= 1000000) crossed.push('cache');
   const notify = crossed.some((t) => !state.alerts.includes(t));
   state.alerts = [...new Set([...state.alerts, ...crossed])];
-  writeJsonAtomic(file, state);
 
-  if (!notify) return {};
   const k = (n) => Math.round(n / 1000) + 'K';
-  const msg =
-    `> **AGY** 当前 ${k(state.total)}，阶段缓存读取 ${k(state.cache)}（${state.calls} 次）。` +
-    (state.total >= 220000 ? '建议在安全停顿点压缩。' : '若还有大量调用，建议阶段交接时压缩。') +
-    ' 即将结束可跳过 `/compact`';
-  return { injectSteps: [{ systemMessage: { systemMessage: '', metadata: { user_markdown: msg } } }] };
+  if (notify) {
+    writeJsonAtomic(file, state);
+    const msg =
+      `> **AGY** 当前 ${k(state.total)}，阶段缓存读取 ${k(state.cache)}（${state.calls} 次）。` +
+      (state.total >= 220000 ? '建议在安全停顿点压缩。' : '若还有大量调用，建议阶段交接时压缩。') +
+      ' 即将结束可跳过 `/compact`';
+    return { injectSteps: [{ systemMessage: { systemMessage: '', metadata: { user_markdown: msg } } }] };
+  }
+
+  const idleDue =
+    state.total >= IDLE_ALERT_MIN_CTX &&
+    state.lastTs > 0 &&
+    (state.lastIdleAlertTs || 0) !== state.lastTs &&
+    Date.now() - state.lastTs >= IDLE_ALERT_MS;
+  if (idleDue) {
+    state.lastIdleAlertTs = state.lastTs;
+    writeJsonAtomic(file, state);
+    const msg = `> **AGY** 当前上下文 ${k(state.total)} 且已静默较久，历史缓存可能已失效；若开启新阶段建议更新 HANDOFF 后 \`/compact\` 或开新会话。`;
+    return { injectSteps: [{ systemMessage: { systemMessage: '', metadata: { user_markdown: msg } } }] };
+  }
+
+  writeJsonAtomic(file, state);
+  return {};
 }
 
 async function main() {
@@ -249,7 +261,7 @@ async function main() {
 
     let out = {};
     if (event === 'PreToolUse') {
-      out = handlePreToolUse(input);
+      out = { decision: 'allow' };
     } else if (event === 'PreInvocation') {
       out = handlePreInvocation(input);
     }

@@ -17,12 +17,19 @@ if (-not $TargetRoot) {
 $pluginsDst = Join-Path $TargetRoot "plugins"
 $skillsDst = Join-Path $TargetRoot "skills"
 $scriptsDst = Join-Path $TargetRoot "scripts"
-New-Item -ItemType Directory -Force -Path $pluginsDst, $skillsDst, $scriptsDst | Out-Null
+$benchDst = Join-Path $scriptsDst "bench"
+New-Item -ItemType Directory -Force -Path $pluginsDst, $skillsDst, $scriptsDst, $benchDst | Out-Null
 
 foreach ($sf in @("diagnose.ps1", "page-qa.mjs", "HANDOFF.md")) {
     $srcScript = Join-Path $repoRoot ("scripts\" + $sf)
     if (Test-Path -LiteralPath $srcScript) {
         Copy-Item -LiteralPath $srcScript -Destination (Join-Path $scriptsDst $sf) -Force
+    }
+}
+foreach ($bf in @("agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
+    $srcBench = Join-Path $repoRoot ("scripts\bench\" + $bf)
+    if (Test-Path -LiteralPath $srcBench) {
+        Copy-Item -LiteralPath $srcBench -Destination (Join-Path $benchDst $bf) -Force
     }
 }
 
@@ -86,6 +93,9 @@ if ($InstallGlobalRuleTemplate) {
 $requiredChecks = New-Object System.Collections.Generic.List[string]
 foreach ($sf in @("diagnose.ps1", "page-qa.mjs", "HANDOFF.md")) {
     $requiredChecks.Add((Join-Path $scriptsDst $sf))
+}
+foreach ($bf in @("agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
+    $requiredChecks.Add((Join-Path $benchDst $bf))
 }
 if (-not $SkipGemlatch) {
     foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
