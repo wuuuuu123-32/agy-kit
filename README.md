@@ -1,5 +1,7 @@
 # agy-kit — Antigravity 自动化套件与个人插件合集
 
+v1.6.0 演进中（P0–P3 已完成并验证，P4–P5 待评估），见 [GemLatch 0.7.2 升级方案](UPDATE-PLAN-v1.6.0.md) 与 [分阶段验收](ACCEPTANCE-v1.6.0.md)。已支持只读双路并发派单（`plan-swarm.mjs` + `run-swarm.ps1`）。
+
 围绕 **默认 High 主导 + 本地确定性脚本优先 + 按需调用 Flash / GemLatch 网页端** 的 Antigravity（AGY）省额配置与 8 个高频 Windows 插件整合库。
 
 > 所有本机路径、代理端口、静态隧道域名与邮箱凭据均已脱敏并改为 `config.json` / 环境变量配置，不含私钥、Token 或运行日志。

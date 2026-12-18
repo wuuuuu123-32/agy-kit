@@ -1,4 +1,4 @@
-# dsh-click native helper (Windows PowerShell 5.1).
+﻿# dsh-click native helper (Windows PowerShell 5.1).
 #
 # 每行一个 JSON 请求及响应，标准输入关闭后退出。
 # The harness drives this through ctx.subprocess; nothing here ever writes to
@@ -345,6 +345,18 @@ function ConvertTo-Hwnd($value) {
   if ($value -is [int]) { return [IntPtr][int64]$value }
   if ($value -is [int64]) { return [IntPtr]$value }
   if ($value -is [double]) { return [IntPtr][int64]$value }
+  if ($value -is [string]) {
+    $s = $value.Trim()
+    if ($s -match '^\d+$') {
+      $parsed = [int64]0
+      if ([int64]::TryParse($s, [ref]$parsed) -and $parsed -gt 0) { return [IntPtr]$parsed }
+    } elseif ($s -match '^0x([0-9a-fA-F]+)$') {
+      try {
+        $parsed = [Convert]::ToInt64($Matches[1], 16)
+        if ($parsed -gt 0) { return [IntPtr]$parsed }
+      } catch {}
+    }
+  }
   return [IntPtr]::Zero
 }
 
@@ -369,14 +381,37 @@ function Resolve-Window($target) {
     throw "no visible window matches title '$title'"
   }
   $processId = $target.processId
-  if ($processId -ne $null -and $processId -is [int] -and $processId -gt 0) {
+  $pidInt = 0
+  if ($processId -ne $null -and [int]::TryParse([string]$processId, [ref]$pidInt) -and $pidInt -gt 0) {
     foreach ($candidate in [DshClickWin32]::EnumVisibleWindows()) {
       $pidValue = 0
       [void][DshClickWin32]::GetWindowThreadProcessId($candidate, [ref]$pidValue)
-      if ([int]$pidValue -eq [int]$processId) { return $candidate }
+      if ([int]$pidValue -eq $pidInt) { return $candidate }
     }
     $script:ErrorCode = 'WINDOW_NOT_FOUND'
-    throw "no visible window owned by process $processId"
+    throw "no visible window owned by process $pidInt"
+  }
+  $procName = $target.processName
+  if ($procName -ne $null -and $procName -is [string] -and $procName.Trim().Length -gt 0) {
+    $wantName = $procName.Trim() -replace '\.exe$',''
+    $nameCache = @{}
+    foreach ($candidate in [DshClickWin32]::EnumVisibleWindows()) {
+      $pidValue = 0
+      [void][DshClickWin32]::GetWindowThreadProcessId($candidate, [ref]$pidValue)
+      $candPid = [int]$pidValue
+      if ($candPid -le 0) { continue }
+      if (-not $nameCache.ContainsKey($candPid)) {
+        $candName = ''
+        try {
+          $proc = Get-Process -Id $candPid -ErrorAction Stop
+          $candName = [string]$proc.ProcessName
+        } catch {}
+        $nameCache[$candPid] = $candName
+      }
+      if ($nameCache[$candPid] -and ($nameCache[$candPid] -ieq $wantName)) { return $candidate }
+    }
+    $script:ErrorCode = 'WINDOW_NOT_FOUND'
+    throw "no visible window owned by processName '$procName'"
   }
   $foreground = [DshClickWin32]::GetForegroundWindow()
   if ($foreground -eq [IntPtr]::Zero) {
@@ -398,16 +433,19 @@ function Resolve-OpTarget($opArgs) {
     $candidate = $opArgs.target
     if ($candidate.windowId -ne $null) { $target.windowId = $candidate.windowId }
     if ($candidate.windowTitle -ne $null) { $target.windowTitle = $candidate.windowTitle }
+    elseif ($candidate.title -ne $null) { $target.windowTitle = $candidate.title }
     if ($candidate.processId -ne $null) { $target.processId = $candidate.processId }
+    elseif ($candidate.pid -ne $null) { $target.processId = $candidate.pid }
+    if ($candidate.processName -ne $null) { $target.processName = $candidate.processName }
   }
-  if ($target.windowId -eq $null -and $target.windowTitle -eq $null -and $target.processId -eq $null) {
+  if ($target.windowId -eq $null -and $target.windowTitle -eq $null -and $target.processId -eq $null -and $target.processName -eq $null) {
     if ($opArgs.windowId -ne $null) { $target.windowId = $opArgs.windowId }
   }
   return $target
 }
 
 function Test-TargetPresent($target) {
-  return ($target.windowId -ne $null) -or ($target.windowTitle -ne $null) -or ($target.processId -ne $null)
+  return ($target.windowId -ne $null) -or ($target.windowTitle -ne $null) -or ($target.processId -ne $null) -or ($target.processName -ne $null)
 }
 
 # ---------------------------------------------------------------------------

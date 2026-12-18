@@ -5,7 +5,46 @@
  */
 import { createHelper } from './helper-client.mjs';
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 const MAX_OBSERVATION_AGE_MS = 60_000;
+
+export function normalizeWindowId(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  }
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (!s) return undefined;
+    if (/^\d+$/.test(s)) {
+      const n = Number(s);
+      return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+    }
+    if (/^0x[0-9a-f]+$/i.test(s)) {
+      const n = Number.parseInt(s.slice(2), 16);
+      return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+    }
+  }
+  return undefined;
+}
+
+export function normalizeTarget(target) {
+  if (!target || typeof target !== 'object') return {};
+  const out = {};
+  const wid = normalizeWindowId(target.windowId);
+  if (wid !== undefined) out.windowId = wid;
+  const title = target.windowTitle ?? target.title;
+  if (typeof title === 'string' && title.length > 0) out.windowTitle = title;
+  const rawPid = target.processId ?? target.pid;
+  if (rawPid !== undefined && rawPid !== null && rawPid !== '') {
+    const pidNum = Number(rawPid);
+    if (Number.isSafeInteger(pidNum) && pidNum > 0) out.processId = pidNum;
+  }
+  if (typeof target.processName === 'string' && target.processName.trim().length > 0) {
+    out.processName = target.processName.trim();
+  }
+  return out;
+}
 
 const origStdoutWrite = process.stdout.write.bind(process.stdout);
 console.log = (...a) => console.error(...a);
@@ -15,16 +54,16 @@ console.warn = (...a) => console.error(...a);
 // 观察缓存：observationId -> { id, createdAt, windowId, pid, processName, title, pixelHash, treeHash, runtimeIdByShortId }
 const observations = new Map();
 
-function saveObservation(snap, elements = []) {
+export function saveObservation(snap, elements = []) {
   const id = `obs-${randomUUID().slice(0, 12)}`;
   const runtimeIdByShortId = new Map();
   const shortElements = [];
   if (Array.isArray(elements)) {
     elements.forEach((el, idx) => {
       const shortId = el.id || `e${idx + 1}`;
-      const rid = el.runtimeId || el.id;
+      const rid = el.runtimeId || el.elementId || el.id;
       if (rid) runtimeIdByShortId.set(shortId, rid);
-      shortElements.push({ ...el, id: shortId });
+      shortElements.push({ ...el, id: shortId, elementId: shortId });
     });
   }
   const win = snap?.window || snap || {};
@@ -63,8 +102,8 @@ async function resolveBasedOn(basedOn, explicitWindowId, allowStale = false) {
       throw new Error(`observationId "${basedOn}" 已超过 60 秒，请重新观察后再操作。`);
     }
   }
-  const windowId = explicitWindowId ?? obs?.windowId;
-  if (windowId === undefined || windowId === null || windowId === '') {
+  const windowId = normalizeWindowId(explicitWindowId ?? obs?.windowId);
+  if (windowId === undefined) {
     throw new Error('缺少目标窗口：请提供 basedOn（来自 screen_read / screen_shot）或 windowId（来自 app_list）。');
   }
   if (obs && !allowStale && obs.pid) {
@@ -81,7 +120,7 @@ async function resolveBasedOn(basedOn, explicitWindowId, allowStale = false) {
   return { obs, windowId };
 }
 
-function mapElementId(obs, elementId) {
+export function mapElementId(obs, elementId) {
   if (!elementId) return undefined;
   if (obs && obs.runtimeIdByShortId.has(elementId)) {
     return obs.runtimeIdByShortId.get(elementId);
@@ -228,7 +267,7 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'screen_read') {
     const res = await invokeHelper('tree', {
-      target: args.target || {},
+      target: normalizeTarget(args.target),
       maxElements: args.maxElements ?? 300,
       maxDepth: args.maxDepth ?? 24,
       includePixels: args.includePixels ?? true,
@@ -246,7 +285,7 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'screen_shot') {
     const res = await invokeHelper('shot', {
-      target: args.target || {},
+      target: normalizeTarget(args.target),
       scope: args.scope || 'primary',
       maxSide: args.maxSide ?? 1600,
     });
@@ -358,8 +397,10 @@ async function handleMessage(raw) {
 
 import { readMessages } from '../../mcp-frames.mjs';
 // 完整工具调用串行化，避免另一条操作插入状态复核和实际动作之间。
-let queue = Promise.resolve();
-readMessages(process.stdin, raw => {
-  queue = queue.then(() => handleMessage(raw)).catch(err => console.error(err.message));
-});
-process.stdin.once('end', () => queue.then(() => helperClient.drain()));
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  let queue = Promise.resolve();
+  readMessages(process.stdin, raw => {
+    queue = queue.then(() => handleMessage(raw)).catch(err => console.error(err.message));
+  });
+  process.stdin.once('end', () => queue.then(() => helperClient.drain()));
+}

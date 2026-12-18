@@ -186,3 +186,32 @@ test('桌面助手超时不重放，后续请求重建并串行执行',async t=>
   assert.deepEqual(await Promise.all([h.invoke('甲'),h.invoke('乙')]),['甲','乙']);
   assert.equal(starts,2);
 });
+
+test('桌面控制映射短元素 ID 并归一化窗口 target',async()=>{
+  const {saveObservation,mapElementId,normalizeTarget,normalizeWindowId}=await import('../plugins/desktop-control/scripts/mcp-server.mjs');
+  const {rec,shortElements}=saveObservation({window:{windowId:920072,processId:1234,title:'Chrome'}},[
+    {elementId:'42.3413158.4.49',controlType:'Button',name:'Allow'},
+    {runtimeId:'42.999.1',controlType:'Edit',name:'Search'},
+  ]);
+  assert.equal(shortElements[0].id,'e1');
+  assert.equal(shortElements[0].elementId,'e1');
+  assert.equal(mapElementId(rec,'e1'),'42.3413158.4.49');
+  assert.equal(mapElementId(rec,'e2'),'42.999.1');
+  assert.equal(mapElementId(rec,'42.3413158.4.49'),'42.3413158.4.49');
+  assert.equal(normalizeWindowId('920072'),920072);
+  assert.equal(normalizeWindowId('0xE0A48'),920136);
+  assert.equal(normalizeWindowId('invalid'),undefined);
+  assert.deepEqual(normalizeTarget({windowId:'920072',pid:33176,title:'Gemini',processName:'chrome'}),{
+    windowId:920072,
+    windowTitle:'Gemini',
+    processId:33176,
+    processName:'chrome',
+  });
+});
+
+test('win32-helper 识别字符串 windowId 且不误退回前台窗口',async t=>{
+  const {createHelper}=await import('../plugins/desktop-control/scripts/helper-client.mjs');
+  const h=createHelper(undefined,5000);
+  t.after(h.close);
+  await assert.rejects(h.invoke('snapshot',{target:{windowId:'999999999'}}),/WINDOW_NOT_FOUND|not found/);
+});

@@ -1,5 +1,7 @@
 # agy-kit 新接手 Agent 研发指南
 
+v1.6.0 开发中（P0–P3 已验证并本机部署，P4–P5 待评估），见 [GemLatch 0.7.2 升级方案](UPDATE-PLAN-v1.6.0.md) 与 [分阶段验收](ACCEPTANCE-v1.6.0.md)。只读 Swarm 已支持 `plan-swarm.mjs` 清单生成与 `run-swarm.ps1` 双路并发派单（共享 `runner.lock` 与 `>=0.7.2 / tools>=14` 版本守卫）。
+
 > 适用对象：新接手或首次参与 agy-kit 研发、调试、性能优化或问题排查的 AI Agent 与开发者。
 > 当前版本：`v1.5.0`（基于 `v1.4.0 / 29b9889`）｜运行平台：Windows + Node.js 24+ + PowerShell 5.1 / 7+｜官方仓库：`https://github.com/wuuuuu123-32/agy-kit`
 
@@ -71,7 +73,8 @@
 
 ### 2. `gemlatch-web/` — Gemini 网页端自动化派单模块
 
-- `run-gemlatch.ps1`：主调度脚本（参数校验 -> 代理与服务就绪 -> 切工作区 -> `prepare-web.mjs` -> 调 `gemlatch delegate` -> `extract-last-reply.mjs` -> `cleanup-chat.mjs` -> 输出单行短 JSON）。支持 `-RecoverFromReport` 断点抢救。
+- `run-gemlatch.ps1`：单任务长稿主调度脚本（参数校验 -> 代理与服务就绪 -> 切工作区 -> `prepare-web.mjs` -> 调 `gemlatch delegate` -> `extract-last-reply.mjs` -> `cleanup-chat.mjs` -> 输出单行短 JSON）。支持 `-RecoverFromReport` 断点抢救，并与 `run-swarm.ps1` 共享 `runner.lock`。
+- `plan-swarm.mjs` & `run-swarm.ps1`：只读 Swarm 并发调度链路。`plan-swarm.mjs` 生成带 `review`/`recon` 模板、依赖与安全相对 `context_files` 的批次清单；`run-swarm.ps1` 获取共享 `runner.lock`、校验网关 `>=0.7.2` 且 `tools>=14`、按需切换并在 `finally` 还原工作根、调用 `gemlatch delegate-batch`（支持 `-Resume` 并拦截已取消批次）、输出脱敏摘要（仅记 `summary_chars`，不含正文与提示词）。
 - `prepare-web.mjs` / `extract-last-reply.mjs` / `cleanup-chat.mjs`：通过 Chrome CDP 操控已登录的 Gemini 网页页签。提取优先通过拦截剪贴板/Markdown 源码保证公式与长文不截断。
 - `ensure-gemlatch.ps1` / `start-gemlatch-proxy.ps1` / `config.example.json`：本机服务与 ngrok 隧道拉起（所有真实路径/端口/域名存于未追踪的 `config.json`）。
 - `skill/SKILL.md`：安装到 `~/.gemini/config/skills/gemlatch-web/SKILL.md`，向模型约束调用语法。
@@ -167,7 +170,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/check.ps1
 pwsh -NoProfile -ExecutionPolicy Bypass -File tests/check.ps1
 ```
 
-当前测试套覆盖 8 组：
+当前测试套覆盖 10 组：
 1. `install.ps1 -Profile core`、full 和指定插件的独立临时目录安装完整性。
 2. `token-guard` v2.1 全状态机（`68KB`、`120K/160K/220K` 去重、压缩回落重置、`1M` 阶段缓存、小文件头哈希防伪增量、超大日志截尾、`PreToolUse` 空输出、`>=120K & >=10m` 静默告警）。
 3. `page-qa.mjs`（`reset`、`scan --expected`、页码 `approve`、`stale_scan`、增量重扫、`suspect_blank`）。
@@ -175,7 +178,9 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File tests/check.ps1
 5. `tests/extract.mjs` 离线 CDP mock 测试。
 6. `scripts/diagnose.ps1` PS 5.1 UTF-8 中文日志输出。
 7. `scripts/bench/*.cjs` 语法检查与 `agy-hook-bench.cjs` 微基准校验。
-8. `tests/update.mjs` 覆盖截图、五个 MCP、记忆、通知与桌面助手。
+8. `tests/update.mjs`（14 项）：覆盖截图、五个 MCP、记忆、通知与桌面助手（含短 `elementId` 映射与字符串 `windowId` / `target` 归一化）。
+9. `tests/swarm.mjs`（9 项离线场景）：覆盖 `plan-swarm.mjs`（`recon` / `context_files` / 防越界）、`0.6.4` 版本错配拒单、跨入口 `runner.lock` 锁争用、非法清单、正常双路与工作根还原、`stop_on_error`、`needs_human`（4）、限流（15）、取消禁续跑与 `--resume`。
+10. `tests/gemlatch-local.mjs`：真实 `0.7.2` 二进制 14 项工具与本地任务生命周期校验。
 
 ### 2. 离线性能基准与日志审计（Node 24+）
 

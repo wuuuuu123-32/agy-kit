@@ -7,7 +7,7 @@ function Assert-True($v, $why) { if (-not $v) { throw $why } }
 # 1) Install core & full (including scripts/ and integrity verification)
 foreach ($p in 'core', 'full') {
     & ./install.ps1 -TargetRoot "$d/$p" -Profile $p -InstallGlobalRuleTemplate 6>$null
-    foreach ($f in 'run-gemlatch.ps1', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
+    foreach ($f in 'run-gemlatch.ps1', 'run-swarm.ps1', 'plan-swarm.mjs', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
         Assert-True (Test-Path "$d/$p/skills/gemlatch-web/scripts/$f") "missing gemlatch $f in $p"
     }
     foreach ($sf in 'diagnose.ps1', 'page-qa.mjs', 'HANDOFF.md') {
@@ -205,3 +205,6 @@ Assert-True ($benchJson.ok -and $benchJson.idleAlertVerified) 'agy-hook-bench.cj
 
 node --test tests/update.mjs
 if ($LASTEXITCODE) { throw 'update tests failed' }
+
+node tests/swarm.mjs
+if ($LASTEXITCODE) { throw 'swarm manifest tests failed' }

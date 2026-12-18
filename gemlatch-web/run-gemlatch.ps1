@@ -61,7 +61,7 @@ function Get-RemainingSec {
 
 function Get-GemStatus {
     param([switch]$ProxyOnly, [string]$ProxyHost, [int]$ProxyPort, [int]$Port, [int]$CdpPort, [string]$NgrokUrl)
-    $proxyOk = $false; $gwOk = $false; $gwRoot = ""; $ngrokOk = $false; $cdpOk = $false
+    $proxyOk = $false; $gwOk = $false; $gwRoot = ""; $gwVer = ""; $gwTools = 0; $ngrokOk = $false; $cdpOk = $false
     try {
         $tcp = New-Object System.Net.Sockets.TcpClient
         $ar = $tcp.BeginConnect($ProxyHost, $ProxyPort, $null, $null)
@@ -72,7 +72,12 @@ function Get-GemStatus {
     try {
         $resp = Invoke-WebRequest "http://127.0.0.1:$Port/health" -UseBasicParsing -TimeoutSec 2
         $h = [System.Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray()) | ConvertFrom-Json
-        if ($h.status -eq "ok" -and $h.delegate) { $gwOk = $true; $gwRoot = [string]$h.root }
+        if ($h.status -eq "ok" -and $h.delegate) {
+            $gwOk = $true
+            $gwRoot = [string]$h.root
+            if ($h.version) { $gwVer = [string]$h.version }
+            if ($null -ne $h.tools) { $gwTools = [int]$h.tools }
+        }
     } catch {}
     try {
         $t = Invoke-RestMethod "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 2
@@ -82,7 +87,7 @@ function Get-GemStatus {
         $v = Invoke-RestMethod "http://127.0.0.1:$CdpPort/json/version" -TimeoutSec 2
         if ($v.Browser) { $cdpOk = $true }
     } catch {}
-    return [PSCustomObject]@{ proxy_ok = $proxyOk; gateway_ok = $gwOk; ngrok_ok = $ngrokOk; cdp_ok = $cdpOk; root = $gwRoot }
+    return [PSCustomObject]@{ proxy_ok = $proxyOk; gateway_ok = $gwOk; ngrok_ok = $ngrokOk; cdp_ok = $cdpOk; root = $gwRoot; version = $gwVer; tools = $gwTools }
 }
 
 function Get-CdpChatIds {
@@ -143,7 +148,13 @@ try {
     $cleanupScript = Join-Path $scriptDir "cleanup-chat.mjs"
 
     New-Item -ItemType Directory -Force -Path $reportsDir | Out-Null
-    $lock = [IO.File]::Open((Join-Path $runtimeDir 'runner.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    $lockPath = Join-Path $runtimeDir 'runner.lock'
+    try {
+        $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+    } catch [System.IO.IOException] {
+        Write-Output (Write-ShortJson -Ok:$false -ExitCode 16 -Status "runner_locked" -Extra @{ lock = $lockPath })
+        exit 16
+    }
 
     $isRecoverMode = [bool]$RecoverFromReport
     $tsTag = [guid]::NewGuid().ToString('N')
