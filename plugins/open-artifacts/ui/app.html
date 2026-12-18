@@ -47,10 +47,14 @@
     padding: 5px 10px;
     font-size: 12px;
     font-family: inherit;
-    transition: background 0.15s, border-color 0.15s;
+    transition: background 0.15s, border-color 0.15s, opacity 0.15s;
   }
-  button:hover {
+  button:hover:not(:disabled) {
     background: var(--color-background-tertiary, rgba(255,255,255,0.12));
+  }
+  button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
   button.primary {
     background: #2563eb;
@@ -58,8 +62,17 @@
     color: #fff;
     font-weight: 500;
   }
-  button.primary:hover {
+  button.primary:hover:not(:disabled) {
     background: #1d4ed8;
+  }
+  button.warn {
+    background: rgba(245, 158, 11, 0.2);
+    border-color: rgba(245, 158, 11, 0.45);
+    color: #fcd34d;
+  }
+  button.icon-btn {
+    padding: 6px 9px;
+    flex-shrink: 0;
   }
   select, input[type="text"] {
     width: 100%;
@@ -85,6 +98,15 @@
     background: var(--color-background-secondary, rgba(255,255,255,0.04));
     border: 1px solid var(--color-border-secondary, rgba(255,255,255,0.08));
   }
+  .select-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .select-row select {
+    flex: 1;
+    min-width: 0;
+  }
   .toolbar-row {
     display: flex;
     align-items: center;
@@ -100,6 +122,55 @@
     color: var(--color-text-secondary, #a8b0be);
     cursor: pointer;
     user-select: none;
+  }
+  .title-alert {
+    display: none;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.32);
+    font-size: 12px;
+    gap: 6px;
+    flex-direction: column;
+  }
+  .title-alert.show {
+    display: flex;
+  }
+  .title-alert-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .title-alert-meta {
+    font-size: 11px;
+    color: var(--color-text-secondary, #cbd5e1);
+    word-break: break-all;
+  }
+  .title-editor {
+    display: none;
+    padding: 9px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--color-border-primary, rgba(255,255,255,0.12));
+    flex-direction: column;
+    gap: 7px;
+  }
+  .title-editor.open {
+    display: flex;
+  }
+  .title-editor-meta {
+    font-size: 11px;
+    color: var(--color-text-secondary, #9aa4b2);
+    word-break: break-word;
+  }
+  .title-editor-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    flex-wrap: wrap;
   }
   .status {
     padding: 8px 10px;
@@ -226,7 +297,19 @@
   </div>
 
   <div class="toolbar">
-    <select id="conv-select" title="切换要查看产物目录的对话"></select>
+    <div class="select-row">
+      <select id="conv-select" title="切换要查看产物目录的对话"></select>
+      <button id="btn-edit-title" class="icon-btn" title="管理对话名称与锁定">✎</button>
+    </div>
+
+    <div id="title-alert" class="title-alert"></div>
+
+    <div id="title-editor" class="title-editor">
+      <input type="text" id="title-input" maxlength="64" placeholder="输入固定的对话名称（1–64 字）" />
+      <div id="title-editor-meta" class="title-editor-meta"></div>
+      <div id="title-editor-actions" class="title-editor-actions"></div>
+    </div>
+
     <div class="toolbar-row">
       <label class="toggle">
         <input type="checkbox" id="chk-auto-open" checked />
@@ -256,6 +339,19 @@
   const pending = new Map();
   let currentData = null;
   let autoOpenedKey = '';
+  let lastRefreshAt = Date.now();
+  let lastSelectSig = '';
+  let refreshSeq = 0;
+  let pendingRefresh = false;
+  let tailTimer = null;
+  let editorOpen = false;
+  let editorConvId = '';
+  let editorRevision = 0;
+  let editorTitleState = null;
+  let isMutating = false;
+  let rpcReady = false;
+
+  const AUTO_REFRESH_THROTTLE_MS = 2500;
 
   function postRpc(msg) {
     window.parent.postMessage(msg, '*');
@@ -292,10 +388,10 @@
   }
 
   window.addEventListener('message', (ev) => {
+    if (ev.source !== window.parent) return;
     const msg = ev.data;
     if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
 
-    // 响应来自 host 的 ping 等请求
     if (msg.method && msg.id !== undefined) {
       if (msg.method === 'ping') {
         postRpc({ jsonrpc: '2.0', id: msg.id, result: {} });
@@ -303,7 +399,6 @@
       return;
     }
 
-    // 处理我们发出的请求响应
     if (msg.id !== undefined && pending.has(msg.id)) {
       const { resolve, reject } = pending.get(msg.id);
       pending.delete(msg.id);
@@ -312,12 +407,13 @@
       return;
     }
 
-    // 处理 host 推送通知
     if (msg.method === 'ui/notifications/host-context-changed') {
       applyHostContext(msg.params);
     } else if (msg.method === 'ui/notifications/tool-result') {
       const sc = msg.params && msg.params.structuredContent;
-      if (sc) renderState(sc, true);
+      if (sc && typeof sc === 'object' && Array.isArray(sc.dirs)) {
+        renderState(sc, { reason: 'tool-result', allowAutoOpen: true });
+      }
     } else if (msg.method === 'ui/notifications/tool-input') {
       setStatus('正在扫描产物目录…', 'ok');
     }
@@ -328,6 +424,16 @@
     if (!text) { el.className = 'status'; el.textContent = ''; return; }
     el.className = `status show ${type}`;
     el.textContent = text;
+  }
+
+  function setActionButtonsDisabled(disabled) {
+    for (const id of ['btn-edit-title', 'btn-create', 'btn-open-all']) {
+      const el = document.getElementById(id);
+      if (el) el.disabled = disabled;
+    }
+    document.querySelectorAll('#title-alert button, #title-editor button').forEach((b) => {
+      b.disabled = disabled;
+    });
   }
 
   async function callAppTool(name, args = {}) {
@@ -359,8 +465,177 @@
     return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
-  function renderState(data, allowAutoOpen = false) {
+  function prefixForState(titleState) {
+    if (titleState === 'locked') return '🔒 ';
+    if (titleState === 'missing' || titleState === 'conflict') return '⚠ ';
+    return '';
+  }
+
+  function closeEditor() {
+    editorOpen = false;
+    editorConvId = '';
+    editorRevision = 0;
+    editorTitleState = null;
+    document.getElementById('title-editor').classList.remove('open');
+  }
+
+  function renderTitleAlert(data) {
+    const box = document.getElementById('title-alert');
+    box.innerHTML = '';
+    box.classList.remove('show');
+    if (!data || !data.conversationId) return;
+
+    if (data.lockError) {
+      box.classList.add('show');
+      box.innerHTML = `<div class="title-alert-head"><span>⚠ 锁库读取异常，已保留原状态</span></div><div class="title-alert-meta">${escapeHtml(data.lockError)}</div>`;
+      return;
+    }
+
+    if (data.titleState === 'missing') {
+      box.classList.add('show');
+      const head = document.createElement('div');
+      head.className = 'title-alert-head';
+      head.innerHTML = `<span>⚠ 锁定标题已丢失：${escapeHtml(data.lockedTitle || data.fullTitle || '')}</span>`;
+      const btn = document.createElement('button');
+      btn.className = 'warn';
+      btn.textContent = '一键恢复';
+      btn.addEventListener('click', () => runTitleAction('restore', { expectedRevision: data.titleRevision || 0 }));
+      head.appendChild(btn);
+      box.appendChild(head);
+      return;
+    }
+
+    if (data.titleState === 'conflict') {
+      box.classList.add('show');
+      const head = document.createElement('div');
+      head.className = 'title-alert-head';
+      head.innerHTML = '<span>⚠ 当前标题与锁定记录不一致</span>';
+      const meta = document.createElement('div');
+      meta.className = 'title-alert-meta';
+      meta.innerHTML = `当前：${escapeHtml(data.dbTitle || '(空)')}<br/>锁定：${escapeHtml(data.lockedTitle || '')}`;
+      const row = document.createElement('div');
+      row.className = 'title-editor-actions';
+      const btnAdopt = document.createElement('button');
+      btnAdopt.textContent = '采用当前标题';
+      btnAdopt.addEventListener('click', () => runTitleAction('adopt_remote', { expectedRevision: data.titleRevision || 0 }));
+      const btnRestore = document.createElement('button');
+      btnRestore.className = 'warn';
+      btnRestore.textContent = '恢复锁定标题';
+      btnRestore.addEventListener('click', () => runTitleAction('restore', { expectedRevision: data.titleRevision || 0 }));
+      row.append(btnAdopt, btnRestore);
+      box.append(head, meta, row);
+    }
+  }
+
+  function renderTitleEditor(data, probeState = null) {
+    const editor = document.getElementById('title-editor');
+    const input = document.getElementById('title-input');
+    const meta = document.getElementById('title-editor-meta');
+    const actions = document.getElementById('title-editor-actions');
+    if (!editorOpen || !data || editorConvId !== data.conversationId) {
+      editor.classList.remove('open');
+      return;
+    }
+    editor.classList.add('open');
+
+    const st = probeState || editorTitleState;
+    const stateCode = st?.state || data.titleState || 'unlocked';
+    const canUpdate = st ? Boolean(st.canUpdate) : Boolean(data.titleCapabilities?.canUpdateRemote);
+    const rev = st?.revision ?? data.titleRevision ?? 0;
+    editorRevision = rev;
+
+    if (!probeState && document.activeElement !== input && !input.dataset.dirty) {
+      input.value = data.fullTitle || data.conversationTitle || '';
+    } else if (probeState && document.activeElement !== input && !input.dataset.dirty) {
+      input.value = probeState.lockedTitle || probeState.remoteTitle || probeState.displayTitle || input.value;
+    }
+
+    const stateText = {
+      locked: '🔒 已锁定 · 与当前标题一致',
+      missing: '⚠ 远端标题为空 · 可一键恢复',
+      conflict: '⚠ 远端与锁定记录不一致',
+      unlocked: '○ 未锁定',
+    }[stateCode] || stateCode;
+
+    let extra = '';
+    if (!canUpdate) {
+      const cliHint = `node C:\\Users\\123\\.gemini\\config\\scripts\\set-conv-title.mjs "<标题>" --force --id ${data.conversationId}`;
+      extra = `<br/>当前 MCP 未继承服务鉴权（只读远端），改名请用命令：<code>${escapeHtml(cliHint)}</code>`;
+    } else if (st?.serviceError) {
+      extra = `<br/>服务提示：${escapeHtml(st.serviceError)}`;
+    }
+    meta.innerHTML = `${stateText}${extra}`;
+
+    actions.innerHTML = '';
+    const btnCancel = document.createElement('button');
+    btnCancel.textContent = '取消';
+    btnCancel.addEventListener('click', () => closeEditor());
+    actions.appendChild(btnCancel);
+
+    if (stateCode !== 'unlocked') {
+      const btnUnlock = document.createElement('button');
+      btnUnlock.textContent = '解锁';
+      btnUnlock.addEventListener('click', () => runTitleAction('unlock', { expectedRevision: rev }));
+      actions.appendChild(btnUnlock);
+    } else {
+      const btnLock = document.createElement('button');
+      btnLock.textContent = '锁定当前';
+      btnLock.disabled = !canUpdate;
+      btnLock.addEventListener('click', () => runTitleAction('lock', { expectedRevision: rev }));
+      actions.appendChild(btnLock);
+    }
+
+    const btnSave = document.createElement('button');
+    btnSave.className = 'primary';
+    btnSave.textContent = '保存并锁定';
+    btnSave.disabled = !canUpdate;
+    btnSave.addEventListener('click', () => runTitleAction('rename', { title: input.value, expectedRevision: rev }));
+    actions.appendChild(btnSave);
+  }
+
+  async function runTitleAction(action, extra = {}) {
+    if (!currentData?.conversationId || isMutating) return;
+    const convId = editorOpen && editorConvId ? editorConvId : currentData.conversationId;
+    if (convId !== currentData.conversationId) {
+      setStatus('当前会话已切换，已取消旧标题操作', 'err');
+      closeEditor();
+      return;
+    }
+
+    isMutating = true;
+    setActionButtonsDisabled(true);
+    try {
+      const args = {
+        conversationId: convId,
+        action,
+        workspace: currentData.cwd || '',
+        ...(extra.title !== undefined ? { title: extra.title } : {}),
+        ...(extra.expectedRevision !== undefined ? { expectedRevision: extra.expectedRevision } : {}),
+      };
+      const res = await callAppTool('app_manage_title', args);
+      const sc = res?.structuredContent;
+      const msg = (res?.content && res.content[0] && res.content[0].text) || '标题已更新';
+      if (sc?.panelState) {
+        if (action === 'rename' || action === 'unlock' || action === 'lock' || action === 'adopt_remote') {
+          closeEditor();
+        }
+        renderState(sc.panelState, { reason: 'mutation', allowAutoOpen: false });
+      }
+      setStatus(msg, sc?.ok === false ? 'err' : 'ok');
+    } catch (err) {
+      setStatus(`❌ ${err.message}`, 'err');
+    } finally {
+      isMutating = false;
+      setActionButtonsDisabled(false);
+    }
+  }
+
+  function renderState(data, options = {}) {
+    const reason = typeof options === 'string' ? options : (options.reason || 'manual');
+    const allowAutoOpen = typeof options === 'boolean' ? options : Boolean(options.allowAutoOpen);
+
     currentData = data;
+    lastRefreshAt = Date.now();
     const select = document.getElementById('conv-select');
     const chk = document.getElementById('chk-auto-open');
     const btnAll = document.getElementById('btn-open-all');
@@ -369,25 +644,53 @@
 
     chk.checked = data.prefs?.autoOpenSingle !== false;
 
-    const convs = Array.isArray(data.conversations) ? data.conversations : [];
-    // 按项目分组（<optgroup>），与左侧边栏一一对应
-    const byProject = new Map();
-    for (const c of convs) {
-      const p = c.projectName || '其他';
-      if (!byProject.has(p)) byProject.set(p, []);
-      byProject.get(p).push(c);
+    let convs = Array.isArray(data.conversations) ? data.conversations.slice() : [];
+    if (data.conversationId && !convs.some((c) => c.id === data.conversationId)) {
+      convs.push({
+        id: data.conversationId,
+        title: data.conversationTitle || data.fullTitle || data.conversationId.slice(0, 8),
+        fullTitle: data.fullTitle || data.conversationTitle || '',
+        titleState: data.titleState || 'unlocked',
+        projectName: data.projectName || '其他',
+        workspace: data.cwd || '',
+        timeText: '',
+      });
     }
-    let optsHtml = '';
-    for (const [proj, list] of byProject.entries()) {
-      optsHtml += `<optgroup label="📂 ${escapeHtml(proj)}">`;
-      for (const c of list) {
-        const selected = c.id === data.conversationId ? 'selected' : '';
-        const t = c.timeText ? ` · ${c.timeText}` : '';
-        optsHtml += `<option value="${escapeHtml(c.id)}" ${selected}>${escapeHtml(c.title)}${escapeHtml(t)}</option>`;
+
+    const selectSig = JSON.stringify(
+      convs.map((c) => [c.id, c.projectName, c.title, c.timeText, c.titleState])
+    );
+    if (selectSig !== lastSelectSig) {
+      const byProject = new Map();
+      for (const c of convs) {
+        const p = c.projectName || '其他';
+        if (!byProject.has(p)) byProject.set(p, []);
+        byProject.get(p).push(c);
       }
-      optsHtml += `</optgroup>`;
+      let optsHtml = '';
+      for (const [proj, list] of byProject.entries()) {
+        optsHtml += `<optgroup label="📂 ${escapeHtml(proj)}">`;
+        for (const c of list) {
+          const t = c.timeText ? ` · ${c.timeText}` : '';
+          const prefix = prefixForState(c.titleState);
+          optsHtml += `<option value="${escapeHtml(c.id)}">${escapeHtml(prefix + c.title + t)}</option>`;
+        }
+        optsHtml += `</optgroup>`;
+      }
+      select.innerHTML = optsHtml || `<option value="">${escapeHtml(data.conversationTitle || data.conversationId || '当前会话')}</option>`;
+      lastSelectSig = selectSig;
     }
-    select.innerHTML = optsHtml || `<option value="">${escapeHtml(data.conversationTitle || data.conversationId || '当前会话')}</option>`;
+    if (data.conversationId && select.value !== data.conversationId) {
+      select.value = data.conversationId;
+    }
+
+    document.getElementById('btn-edit-title').disabled = !data.conversationId;
+    renderTitleAlert(data);
+    if (editorOpen && editorConvId !== data.conversationId) {
+      closeEditor();
+    } else if (editorOpen) {
+      renderTitleEditor(data);
+    }
 
     const dirs = Array.isArray(data.dirs) ? data.dirs : [];
     const wsDirs = dirs.filter((d) => d.kind === 'workspace-sub' || d.kind === 'blender-inferred');
@@ -434,7 +737,6 @@
       });
     }
 
-    // 快捷兜底按钮
     const quickButtons = [];
     if (data.cwd) quickButtons.push({ label: '打开工作区根目录', path: data.cwd });
     if (data.brainDir) quickButtons.push({ label: '打开 AGY 对话产物 (brain)', path: data.brainDir });
@@ -447,8 +749,7 @@
       quick.appendChild(b);
     }
 
-    // 核心特性：只有 1 个主产物目录 + 开启自动打开 → 立即弹出资源管理器（同一目录不重复弹）
-    if (allowAutoOpen && chk.checked && primaryDirs.length === 1) {
+    if (reason === 'tool-result' && allowAutoOpen && chk.checked && primaryDirs.length === 1) {
       const only = primaryDirs[0];
       const key = `${data.conversationId}:${only.dir}`;
       if (autoOpenedKey !== key) {
@@ -458,27 +759,117 @@
     }
   }
 
-  async function refresh(convId = '', allowAutoOpen = false) {
-    try {
+  async function refresh(convId = '', options = {}) {
+    const reason = options.reason || 'manual';
+    const allowAutoOpen = Boolean(options.allowAutoOpen);
+    const seq = ++refreshSeq;
+    if (reason === 'selection') {
+      setActionButtonsDisabled(true);
+    }
+    if (reason !== 'auto') {
       setStatus('');
+    }
+    try {
       const res = await callAppTool('app_get_state', convId ? { conversationId: convId } : {});
-      if (res && res.structuredContent) {
-        renderState(res.structuredContent, allowAutoOpen);
+      if (seq !== refreshSeq) return;
+      const data = res?.structuredContent;
+      if (!data || typeof data !== 'object' || !Array.isArray(data.dirs)) return;
+      if (convId && data.conversationId !== convId) {
+        throw new Error('返回的会话与选择不一致');
       }
+      renderState(data, { reason, allowAutoOpen });
     } catch (e) {
-      setStatus(`❌ 刷新失败：${e.message}`, 'err');
+      if (seq === refreshSeq && reason !== 'auto') {
+        setStatus(`❌ 刷新失败：${e.message}`, 'err');
+      }
+    } finally {
+      if (seq === refreshSeq && reason === 'selection' && !isMutating) {
+        setActionButtonsDisabled(false);
+      }
     }
   }
+
+  function maybeAutoRefresh() {
+    if (!rpcReady || document.hidden || isMutating) return;
+    if (document.activeElement === document.getElementById('conv-select')) {
+      pendingRefresh = true;
+      return;
+    }
+    const elapsed = Date.now() - lastRefreshAt;
+    if (elapsed < AUTO_REFRESH_THROTTLE_MS) {
+      if (!tailTimer) {
+        tailTimer = setTimeout(() => {
+          tailTimer = null;
+          maybeAutoRefresh();
+        }, AUTO_REFRESH_THROTTLE_MS - elapsed + 50);
+      }
+      return;
+    }
+    refresh(currentData?.conversationId || '', { reason: 'auto', allowAutoOpen: false });
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) maybeAutoRefresh();
+  });
+  window.addEventListener('focus', () => maybeAutoRefresh());
+  document.body.addEventListener('pointerenter', () => maybeAutoRefresh());
+
+  document.getElementById('conv-select').addEventListener('blur', () => {
+    if (pendingRefresh) {
+      pendingRefresh = false;
+      maybeAutoRefresh();
+    }
+  });
 
   document.getElementById('btn-refresh').addEventListener('click', () => {
     const sel = document.getElementById('conv-select').value;
     autoOpenedKey = '';
-    refresh(sel, false);
+    refresh(sel, { reason: 'manual', allowAutoOpen: false });
   });
 
   document.getElementById('conv-select').addEventListener('change', (e) => {
     autoOpenedKey = '';
-    refresh(e.target.value, false);
+    closeEditor();
+    refresh(e.target.value, { reason: 'selection', allowAutoOpen: false });
+  });
+
+  document.getElementById('btn-edit-title').addEventListener('click', async () => {
+    if (!currentData?.conversationId) return;
+    if (editorOpen && editorConvId === currentData.conversationId) {
+      closeEditor();
+      return;
+    }
+    const targetId = currentData.conversationId;
+    editorOpen = true;
+    editorConvId = targetId;
+    editorTitleState = null;
+    const input = document.getElementById('title-input');
+    delete input.dataset.dirty;
+    input.value = currentData.fullTitle || currentData.conversationTitle || '';
+    renderTitleEditor(currentData);
+    input.focus();
+    input.select();
+
+    try {
+      const res = await callAppTool('app_get_title_state', { conversationId: targetId });
+      if (!editorOpen || editorConvId !== targetId) return;
+      editorTitleState = res?.structuredContent || null;
+      renderTitleEditor(currentData, editorTitleState);
+    } catch {}
+  });
+
+  document.getElementById('title-input').addEventListener('input', (e) => {
+    e.target.dataset.dirty = '1';
+  });
+
+  document.getElementById('title-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runTitleAction('rename', { title: e.target.value, expectedRevision: editorRevision });
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeEditor();
+    }
   });
 
   document.getElementById('btn-open-all').addEventListener('click', async () => {
@@ -515,8 +906,6 @@
     }
   });
 
-  let rpcReady = false;
-
   function notifySize() {
     try {
       postRpc({
@@ -530,20 +919,18 @@
     } catch {}
   }
 
-  // 1) 首帧 0ms 瞬出：直接渲染 resources/read 内联的 __INITIAL_DATA__，无需等待任何二次 RPC 往返
   if (window.__INITIAL_DATA__) {
-    renderState(window.__INITIAL_DATA__, false);
+    renderState(window.__INITIAL_DATA__, { reason: 'bootstrap', allowAutoOpen: false });
     const pt = document.getElementById('perf-tag');
     if (pt && typeof window.__INITIAL_DATA__.serverMs === 'number') {
       pt.textContent = `⚡ 后端耗时 ${window.__INITIAL_DATA__.serverMs} ms`;
     }
   }
 
-  // 2) 并行完成 SEP-1865 握手 + 上报尺寸，握手就绪后立即执行单目录自动打开（如有）
   (async () => {
     try {
       const initRes = await sendRequest('ui/initialize', {
-        appInfo: { name: 'open-artifacts', version: '1.3.1' },
+        appInfo: { name: 'open-artifacts', version: '1.4.0' },
         appCapabilities: {},
         protocolVersion: '2026-01-26',
       });
@@ -552,22 +939,8 @@
       postRpc({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
       notifySize();
 
-      if (window.__INITIAL_DATA__) {
-        // 握手就绪后，如果开启了“仅 1 个目录自动打开”，立刻触发打开
-        const d = window.__INITIAL_DATA__;
-        const wsDirs = (d.dirs || []).filter((x) => x.kind === 'workspace-sub' || x.kind === 'blender-inferred');
-        const extDirs = (d.dirs || []).filter((x) => x.kind === 'workspace-root' || x.kind === 'external');
-        const primary = wsDirs.length ? wsDirs : extDirs;
-        if (d.prefs?.autoOpenSingle !== false && primary.length === 1) {
-          const only = primary[0];
-          const key = `${d.conversationId}:${only.dir}`;
-          if (autoOpenedKey !== key) {
-            autoOpenedKey = key;
-            openDir(only.dir);
-          }
-        }
-      } else {
-        refresh('', true);
+      if (!window.__INITIAL_DATA__) {
+        refresh('', { reason: 'manual', allowAutoOpen: false });
       }
     } catch (e) {
       if (!currentData) setStatus(`初始化连接失败：${e.message}`, 'err');

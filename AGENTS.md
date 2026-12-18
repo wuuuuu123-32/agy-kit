@@ -64,7 +64,7 @@ v1.6.0 开发中（P0–P3 已验证并本机部署，P4–P5 待评估），见
 |---|---|---|---|---|
 | `token-guard` | Hook | `hooks.json` (`PreInvocation`) -> `scripts/hook.mjs` | 低（仅每轮 `PreInvocation` 增量读 transcript 尾部） | `PLUGIN_DATA` |
 | `mailbox-notify` | Hook + Worker | `hooks.json` (`PreInvocation`, `PreToolUse[ask_question]`, `PostToolUse[ask_question]`, `Stop`) -> `scripts/hook.mjs`, `scripts/worker.mjs` | 按轮结算，普通工具不启动通知钩子 | `AGY_MAILBOX_NOTIFY_DIR`, `AGY_MAILBOX_NOTIFY_CONFIG`, `AGY_NOTIFY_KEEP_DSH_TAG`, `AGY_NOTIFY_DRYRUN`, `PLUGIN_DATA` |
-| `open-artifacts` | MCP App + Hook + Rule | `scripts/mcp-server.mjs`, `ui/app.html`, `hooks.json` (`PostToolUse[write_file\|edit_file]`) -> `scripts/track-hook.mjs`, `rules/AGENTS.md` | 中低（Hook 仅匹配文件写操作。MCP 仅在打开产物面板/调用时读盘且已有缓存） | `PLUGIN_DATA`, `ANTIGRAVITY_CONVERSATION_ID`, `AGY_DEFAULT_WORKSPACE`, `AGY_BLENDER_ROOT`, `DSH_ARTIFACT_ROOT` |
+| `open-artifacts` | MCP App + Hook + Rule | `scripts/mcp-server.mjs`, `ui/app.html`, `hooks.json` (`PostToolUse[write_file\|edit_file]`) -> `scripts/track-hook.mjs`, `rules/AGENTS.md` | 中低（Hook 仅匹配文件写操作。MCP 按 `PRAGMA data_version` + 连接代次缓存并复用 `scripts/conversation-title-core.mjs`） | `PLUGIN_DATA`, `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, `AGY_CONV_TITLES_DB`, `AGY_DEFAULT_WORKSPACE`, `AGY_BLENDER_ROOT`, `DSH_ARTIFACT_ROOT` |
 | `desktop-control` | MCP + Skill | `scripts/mcp-server.mjs`, `scripts/win32-helper.ps1`, `skills/desktop-control/SKILL.md` | 中（仅调用 GUI 工具时触发，但按需复用 PS 5.1） | 无（零外部依赖） |
 | `personal-memory` | MCP + Skill | `scripts/mcp-server.mjs`, `skills/personal-memory/SKILL.md` | 中（首查加载，后续监听目录变更） | 无（默认读写插件内 `notes/`，只读 `~/.mnemon`） |
 | `tandem-codex` | MCP + Skill | `scripts/mcp-server.mjs`, `skills/tandem/SKILL.md` | 低（按需调用） | `AGY_TANDEM_DIR`, `AGY_TANDEM_WORK_ROOTS`, `ANTIGRAVITY_CONVERSATION_ID` |
@@ -82,12 +82,13 @@ v1.6.0 开发中（P0–P3 已验证并本机部署，P4–P5 待评估），见
 ### 3. `scripts/`、`rules/` 与 `tests/`
 
 - `scripts/page-qa.mjs`：零依赖渲染截图增量 QA 状态机（`reset` / `scan` / `approve`，缓存存放在渲染目录父级的 `.<dir>.qa.json`）。
+- `scripts/conversation-title-core.mjs` & `scripts/set-conv-title.mjs`：独立 SQLite WAL 锁库（`conversation-titles.db`）+ 同会话跨进程互斥锁 + `ConversationService` 固定中文标题管理核心与薄包装 CLI。
 - `scripts/diagnose.ps1`：Windows 初诊脚本（输出系统/进程与指定 `-LogFile` 的 UTF-8 错误摘要 JSON）。
 - `scripts/HANDOFF.md`：跨阶段交接模板。
 - `scripts/install-token-tools.ps1`：安装与配置 `context-mode`、`codegraph` MCP 及 `mcp_config.json` 片段合并。
 - `scripts/bench/`：离线只读审计与微基准套件（`agy-audit.cjs` 统计省额与冷重算、`agy-speed.cjs` 统计端到端耗时且内置 `qc.mismatch` 校验、`agy-hook-bench.cjs` 压测 hook 耗时与行为）。
 - `rules/GEMINI.example.md` & `rules/mcp_config.example.json`：全局规则模板与 MCP 配置参考。
-- `tests/check.ps1`、`tests/extract.mjs`、`tests/runner.fixture`、`tests/update.mjs`：全仓库自动化回归入口。
+- `tests/check.ps1`、`tests/extract.mjs`、`tests/runner.fixture`、`tests/update.mjs`、`tests/conv-titles.mjs`：全仓库自动化回归入口。
 
 ---
 

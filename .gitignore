@@ -13,6 +13,11 @@
 **/.data/
 **/.runtime/
 **/*.log
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/.conv-titles.json
+**/.title-locks/
 node_modules/
 .DS_Store
 Thumbs.db

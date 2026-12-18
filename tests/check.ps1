@@ -10,7 +10,7 @@ foreach ($p in 'core', 'full') {
     foreach ($f in 'run-gemlatch.ps1', 'run-swarm.ps1', 'plan-swarm.mjs', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
         Assert-True (Test-Path "$d/$p/skills/gemlatch-web/scripts/$f") "missing gemlatch $f in $p"
     }
-    foreach ($sf in 'diagnose.ps1', 'page-qa.mjs', 'HANDOFF.md') {
+    foreach ($sf in 'diagnose.ps1', 'page-qa.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
         Assert-True (Test-Path "$d/$p/scripts/$sf") "missing script $sf in $p"
     }
     foreach ($bf in 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
@@ -208,3 +208,6 @@ if ($LASTEXITCODE) { throw 'update tests failed' }
 
 node tests/swarm.mjs
 if ($LASTEXITCODE) { throw 'swarm manifest tests failed' }
+
+node --test tests/conv-titles.mjs
+if ($LASTEXITCODE) { throw 'conv-titles tests failed' }

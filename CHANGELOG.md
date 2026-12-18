@@ -1,5 +1,16 @@
 # 更新日志
 
+## v1.6.0-dev（演进中）
+
+- **对话固定中文命名与并发防丢锁库（`scripts/conversation-title-core.mjs`、`scripts/set-conv-title.mjs`）**：
+  - 采用独立 SQLite WAL 锁库（`conversation-titles.db`，含 `revision` 版本号与一次性无损迁移旧 `.conv-titles.json`）+ 同会话跨进程 `wx` 互斥锁，彻底解决多会话并发丢记录与旧恢复覆盖新改名问题。
+  - 取消 300 条静默裁剪，强化 UUID / 标题 / 回环地址校验、超时后自动 `GetConversation` 核对及 `--status` / `--unlock` / `--restore` / `--if-empty` / `--auto` 子模式。
+- **`open-artifacts` v1.4.0**：
+  - 集成对话标题管理：后端新增 `app_get_title_state` 与 `app_manage_title`（改名 / 锁定 / 恢复 / 解锁 / 采纳远端，写操作强制校验完整 `conversationId` 与 `expectedRevision`）。
+  - 改用 `PRAGMA data_version` + 连接代次 `dbGeneration` + 项目配置签名缓存，放宽 SQL 过滤保留空标题真实长对话并支持超出最近 40 条会话定位。
+  - 前端面板新增折叠式标题编辑器、`missing` 一键恢复条、`conflict` 对照处理、请求序号防乱序切换与焦点/可见性节流自动刷新。
+  - 新增 `tests/conv-titles.mjs` 并发与端到端回归测试并接入 `tests/check.ps1`。
+
 ## v1.5.0 (2026-12-18)
 
 - 截图审批强制绑定扫描批次，拒绝删页错批、页数不符和疑似空白页。重置后旧批次失效，重新扫描后才能审批。

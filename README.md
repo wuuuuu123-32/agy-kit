@@ -42,7 +42,7 @@ v1.6.0 演进中（P0–P3 已完成并验证，P4–P5 待评估），见 [GemL
 | 插件 | 类型 | 说明 | 原仓库 / `agy` 分支 |
 |---|---|---|---|
 | `token-guard` | Hooks | 基于 `transcript.jsonl` 增量统计的 0-Token `120K/160K/220K`、阶段 `≥1M` 缓存与长间隔静默 `/compact` 预警 | 本仓库原生 |
-| `open-artifacts` | MCP App + Hook + Rule | 产物文件夹侧边栏可视化面板 + 写入追踪 + 一键资源管理器打开（支持中文路径与 Blender 独立目录） | [dsh-open-artifacts (`agy`)](https://github.com/wuuuuu123-32/dsh-open-artifacts/tree/agy) |
+| `open-artifacts` | MCP App + Hook + Rule | 产物文件夹侧边栏可视化面板 + 写入追踪 + 一键资源管理器打开 + 固定中文标题锁定/改名/一键恢复（v1.4.0） | [dsh-open-artifacts (`agy`)](https://github.com/wuuuuu123-32/dsh-open-artifacts/tree/agy) |
 | `mailbox-notify` | Hooks + Worker | 任务完成 / 出错 / 长时间等待回答自动发邮件或 ntfy 提醒，独立后台 worker 不卡主进程 | [dsh-mailbox-notify (`agy`)](https://github.com/wuuuuu123-32/dsh-mailbox-notify/tree/agy) |
 | `tandem-codex` | MCP + Skill | 按需桥接 `dsh-tandem`（Codex 并发派单、GPT 盲审会审、机械验收闭环） | [dsh-tandem (`agy`)](https://github.com/wuuuuu123-32/dsh-tandem/tree/agy) |
 | `desktop-control` | MCP + Skill | Windows 原生 UIA / Win32 后台窗口截图、读树与不抢焦 GUI 操控（零外部依赖，开箱即用） | 本仓库原生 |
