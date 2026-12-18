@@ -104,6 +104,32 @@ function Get-CdpChatIds {
     return @($ids | Select-Object -Unique)
 }
 
+function ConvertTo-WorkspaceRelativeContextFile {
+    param([string]$RootPath, [string]$InputPath)
+    if ([string]::IsNullOrWhiteSpace($InputPath) -or $InputPath -match '[\x00-\x1f]') {
+        return @{ ok = $false; detail = "invalid_context_file_path" }
+    }
+    $normRoot = [System.IO.Path]::GetFullPath($RootPath).TrimEnd('\', '/')
+    try {
+        $fullPath = if ([System.IO.Path]::IsPathRooted($InputPath) -or $InputPath -match '^[a-zA-Z]:') {
+            [System.IO.Path]::GetFullPath($InputPath)
+        } else {
+            [System.IO.Path]::GetFullPath((Join-Path $normRoot $InputPath))
+        }
+    } catch {
+        return @{ ok = $false; detail = "invalid_context_file_path: $InputPath" }
+    }
+    $rootPrefix = $normRoot + [System.IO.Path]::DirectorySeparatorChar
+    if (-not $fullPath.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return @{ ok = $false; detail = "context_file_outside_root: $InputPath" }
+    }
+    $rel = $fullPath.Substring($rootPrefix.Length).Replace('\', '/')
+    if (-not $rel) {
+        return @{ ok = $false; detail = "context_file_outside_root: $InputPath" }
+    }
+    return @{ ok = $true; relative = $rel }
+}
+
 $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
 $lock = $null
 
@@ -223,6 +249,20 @@ try {
         if (-not $Prompt) {
             Write-Output (Write-ShortJson -Ok:$false -ExitCode 10 -Status "missing_prompt")
             exit 10
+        }
+
+        $normalizedContextFiles = New-Object System.Collections.Generic.List[string]
+        $seenContextFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($cf in $ContextFile) {
+            if (-not $cf) { continue }
+            $conv = ConvertTo-WorkspaceRelativeContextFile -RootPath $Root -InputPath $cf
+            if (-not $conv.ok) {
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 10 -Status "invalid_context_file" -Extra @{ detail = $conv.detail })
+                exit 10
+            }
+            if ($seenContextFiles.Add($conv.relative)) {
+                $normalizedContextFiles.Add($conv.relative)
+            }
         }
 
         $st = Get-GemStatus -ProxyHost $proxyHost -ProxyPort $ProxyPort -Port $Port -CdpPort $CdpPort -NgrokUrl $ngrokUrl
@@ -354,7 +394,7 @@ try {
         $delArgs.AddRange([string[]]@("delegate", "--task-file", $taskSpecFile, "--mention", $Mention, "--web-model", $WebModel, "--format", "json", "--port", "$Port", "--cdp-port", "$CdpPort", "--timeout-sec", "$delBudgetSec", "--report-path", $reportPath))
         if ($Template) { $delArgs.AddRange([string[]]@("--template", $Template)) }
         if ($AllowTextSentinel) { $delArgs.Add("--allow-text-sentinel") }
-        foreach ($cf in $ContextFile) { if ($cf) { $delArgs.AddRange([string[]]@("--context-file", $cf)) } }
+        foreach ($cf in $normalizedContextFiles) { if ($cf) { $delArgs.AddRange([string[]]@("--context-file", $cf)) } }
         foreach ($att in $Attach) { if ($att) { $delArgs.AddRange([string[]]@("--attach", $att)) } }
         if ($AttachAny) { $delArgs.Add("--attach-any") }
 

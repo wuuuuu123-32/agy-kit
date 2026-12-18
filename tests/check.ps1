@@ -168,6 +168,19 @@ $fnDef = $src.Substring($fnStart, $fnEnd - $fnStart)
 . ([scriptblock]::Create($fnDef))
 $quoted = Format-WinArg @('--root', 'C:\Test Dir\中文 路径', '--flag', 'plain')
 Assert-True ($quoted -eq '--root "C:\Test Dir\中文 路径" --flag plain') "Format-WinArg mismatch: $quoted"
+
+$ctxStart = $src.IndexOf('function ConvertTo-WorkspaceRelativeContextFile')
+$ctxEnd = $src.IndexOf('$totalSw =', $ctxStart)
+Assert-True ($ctxStart -gt 0 -and $ctxEnd -gt $ctxStart) 'ConvertTo-WorkspaceRelativeContextFile not found'
+. ([scriptblock]::Create($src.Substring($ctxStart, $ctxEnd - $ctxStart)))
+$cAbs = ConvertTo-WorkspaceRelativeContextFile 'E:\ws\中文 项目' 'E:\ws\中文 项目\_build\qa_merge\clean_web_qa.md'
+Assert-True ($cAbs.ok -and $cAbs.relative -eq '_build/qa_merge/clean_web_qa.md') "abs context normalize failed: $($cAbs.relative)"
+$cRel = ConvertTo-WorkspaceRelativeContextFile 'E:\ws' '_build\a.md'
+Assert-True ($cRel.ok -and $cRel.relative -eq '_build/a.md') "rel context normalize failed: $($cRel.relative)"
+Assert-True (-not (ConvertTo-WorkspaceRelativeContextFile 'E:\ws' '..\secret.md').ok) 'parent traversal context should fail'
+Assert-True (-not (ConvertTo-WorkspaceRelativeContextFile 'E:\ws' 'C:\outside\x.md').ok) 'outside root context should fail'
+Assert-True (-not (ConvertTo-WorkspaceRelativeContextFile 'E:\ws' 'E:\ws').ok) 'root itself context should fail'
+
 $startGuard = $src.IndexOf('if ($remForDel -lt 55)')
 $endGuard = $src.IndexOf('$delArgs =', $startGuard)
 $guard = $src.Substring($startGuard, $endGuard - $startGuard)
