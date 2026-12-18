@@ -7,10 +7,10 @@ function Assert-True($v, $why) { if (-not $v) { throw $why } }
 # 1) Install core & full (including scripts/ and integrity verification)
 foreach ($p in 'core', 'full') {
     & ./install.ps1 -TargetRoot "$d/$p" -Profile $p -InstallGlobalRuleTemplate 6>$null
-    foreach ($f in 'run-gemlatch.ps1', 'run-swarm.ps1', 'plan-swarm.mjs', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
+    foreach ($f in 'run-gemlatch.ps1', 'run-swarm.ps1', 'plan-swarm.mjs', 'handoff.mjs', 'gemlatch-cli.mjs', 'mcp-server.mjs', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
         Assert-True (Test-Path "$d/$p/skills/gemlatch-web/scripts/$f") "missing gemlatch $f in $p"
     }
-    foreach ($sf in 'diagnose.ps1', 'page-qa.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
+    foreach ($sf in 'diagnose.ps1', 'agy-health.mjs', 'page-qa.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
         Assert-True (Test-Path "$d/$p/scripts/$sf") "missing script $sf in $p"
     }
     foreach ($bf in 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
@@ -211,3 +211,6 @@ if ($LASTEXITCODE) { throw 'swarm manifest tests failed' }
 
 node --test tests/conv-titles.mjs
 if ($LASTEXITCODE) { throw 'conv-titles tests failed' }
+
+node --test tests/handoff-health.mjs
+if ($LASTEXITCODE) { throw 'handoff-health tests failed' }

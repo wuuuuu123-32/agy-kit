@@ -1,0 +1,566 @@
+// 参考 gemini-app-delegate 的零污染交接、本地脱敏台账与环境只读诊断模块。
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import net from 'node:net';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { plan as planSwarm } from './plan-swarm.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const JOB_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
+
+function stripBom(text) {
+  return typeof text === 'string' && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+function readJsonSafe(filePath) {
+  try {
+    return JSON.parse(stripBom(readFileSync(filePath, 'utf8')));
+  } catch {
+    return null;
+  }
+}
+
+export function resolveConfigPath(explicit = '') {
+  if (explicit) return resolve(explicit);
+  if (process.env.AGY_GEMLATCH_CONFIG) return resolve(process.env.AGY_GEMLATCH_CONFIG);
+  return join(__dirname, 'config.json');
+}
+
+export function validateSafeRelativeFiles(files, maxCount = 16) {
+  if (files === undefined || files === null) return [];
+  if (!Array.isArray(files) || files.length > maxCount) {
+    throw new Error(`context_files 必须为不超过 ${maxCount} 项的数组`);
+  }
+  const seen = new Set();
+  return files.map((cf) => {
+    if (typeof cf !== 'string' || !cf.trim() || /[\x00-\x1f]/.test(cf)) {
+      throw new Error('context_files 存在非法路径');
+    }
+    if (
+      cf.startsWith('/') ||
+      cf.startsWith('\\') ||
+      /^[a-zA-Z]:/.test(cf) ||
+      /(^|[\\/])\.\.([\\/]|$)/.test(cf)
+    ) {
+      throw new Error('context_files 仅支持工作区内安全相对路径');
+    }
+    if (seen.has(cf)) {
+      throw new Error('context_files 不能重复');
+    }
+    seen.add(cf);
+    return cf;
+  });
+}
+
+function findGitExcludePath(startDir) {
+  let cur = resolve(startDir);
+  while (true) {
+    const dotGit = join(cur, '.git');
+    if (existsSync(dotGit)) {
+      const st = statSync(dotGit);
+      if (st.isDirectory()) {
+        return join(dotGit, 'info', 'exclude');
+      }
+      if (st.isFile()) {
+        const raw = stripBom(readFileSync(dotGit, 'utf8'));
+        const m = /^gitdir:\s*(.+)$/im.exec(raw);
+        if (!m) return null;
+        const rawGitDir = m[1].trim();
+        const gitDir = isAbsolute(rawGitDir) ? resolve(rawGitDir) : resolve(cur, rawGitDir);
+        const commonFile = join(gitDir, 'commondir');
+        if (existsSync(commonFile)) {
+          const commonRel = stripBom(readFileSync(commonFile, 'utf8')).trim();
+          const commonDir = isAbsolute(commonRel) ? resolve(commonRel) : resolve(gitDir, commonRel);
+          return join(commonDir, 'info', 'exclude');
+        }
+        return join(gitDir, 'info', 'exclude');
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+export function ensureGitLocalExclude(workdir, pattern = '.gemini-handoff/') {
+  if (!workdir || typeof workdir !== 'string') {
+    return { applied: false, reason: 'invalid_workdir' };
+  }
+  const excludePath = findGitExcludePath(workdir);
+  if (!excludePath) {
+    return { applied: false, reason: 'not_git_repo' };
+  }
+  mkdirSync(dirname(excludePath), { recursive: true });
+  let existing = '';
+  if (existsSync(excludePath)) {
+    existing = stripBom(readFileSync(excludePath, 'utf8'));
+    const lines = existing.split(/\r?\n/).map((line) => line.trim());
+    if (lines.includes(pattern.trim())) {
+      return { applied: true, already_present: true, exclude_path: excludePath };
+    }
+  }
+  const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+  writeFileSync(excludePath, `${existing}${prefix}${pattern}\n`, 'utf8');
+  return { applied: true, already_present: false, exclude_path: excludePath };
+}
+
+export function resolveDefaultJobsDir(configPath = '', workdir = '') {
+  const cfgPath = resolveConfigPath(configPath);
+  if (existsSync(cfgPath)) {
+    const cfg = readJsonSafe(cfgPath);
+    if (cfg && typeof cfg.keyFile === 'string' && cfg.keyFile.trim()) {
+      return join(dirname(cfg.keyFile), 'jobs');
+    }
+  }
+  return join(resolve(workdir || '.'), '.gemini-handoff', '_jobs');
+}
+
+function makeJobId() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp =
+    `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_` +
+    `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  return `gl_${stamp}_${randomBytes(3).toString('hex')}`;
+}
+
+function assertValidJobId(jobId) {
+  if (typeof jobId !== 'string' || !JOB_ID_RE.test(jobId)) {
+    throw new Error('无效的 job_id');
+  }
+}
+
+function getJobFilePath(jobId, jobsDir) {
+  assertValidJobId(jobId);
+  return join(resolve(jobsDir), `${jobId}.json`);
+}
+
+function redactReportSummary(rep) {
+  if (!rep || typeof rep !== 'object') return null;
+  const out = {};
+  for (const key of [
+    'ok',
+    'exit_code',
+    'delegate_exit',
+    'status',
+    'batch_id',
+    'total',
+    'succeeded',
+    'failed',
+    'skipped',
+    'max_parallel',
+    'wall_total_ms',
+    'task_total_ms',
+    'duration_ms',
+    'summary_path',
+    'report_path',
+    'checkpoint_path',
+  ]) {
+    if (rep[key] !== undefined) out[key] = rep[key];
+  }
+  if (Array.isArray(rep.items)) {
+    out.items = rep.items.map((it) => ({
+      id: it?.id ?? '',
+      task_id: it?.task_id ?? '',
+      status: it?.status ?? '',
+      exit_code: it?.exit_code ?? null,
+      exit_reason: it?.exit_reason ?? '',
+      duration_ms: it?.duration_ms ?? 0,
+      mcp_tool_calls: it?.mcp_tool_calls ?? it?.metrics?.mcp_tool_calls ?? 0,
+      summary_chars:
+        typeof it?.summary_chars === 'number'
+          ? it.summary_chars
+          : typeof it?.summary === 'string'
+            ? it.summary.length
+            : 0,
+    }));
+  }
+  return out;
+}
+
+export function createHandoffJob(opts = {}) {
+  const {
+    workdir,
+    prompt = '',
+    contextFiles = [],
+    outFile = '',
+    mode = 'single',
+    template = 'review',
+    tasks = null,
+    maxParallel = 1,
+    jobsDir = '',
+    configPath = '',
+  } = opts;
+
+  if (!workdir || typeof workdir !== 'string') {
+    throw new Error('缺少 workdir 参数');
+  }
+  if (mode !== 'single' && mode !== 'swarm') {
+    throw new Error('mode 仅支持 single 或 swarm');
+  }
+
+  const workRoot = resolve(workdir);
+  const jobId = makeJobId();
+  const handoffDir = join(workRoot, '.gemini-handoff', jobId);
+  mkdirSync(handoffDir, { recursive: true });
+
+  const gitEx = ensureGitLocalExclude(workRoot);
+  const resolvedJobsDir = jobsDir ? resolve(jobsDir) : resolveDefaultJobsDir(configPath, workRoot);
+  mkdirSync(resolvedJobsDir, { recursive: true });
+
+  let taskFile = null;
+  let manifestFile = null;
+  let resolvedOutFile = null;
+  let batchId = null;
+  let taskCount = 1;
+  let effectiveParallel = 1;
+  let promptChars = 0;
+  let contextFilesCount = 0;
+
+  if (mode === 'single') {
+    if (typeof prompt !== 'string' || !prompt.trim()) {
+      throw new Error('single 模式需要非空 prompt');
+    }
+    const cleanContext = validateSafeRelativeFiles(contextFiles, 16);
+    promptChars = prompt.length;
+    contextFilesCount = cleanContext.length;
+
+    taskFile = join(handoffDir, 'task.md');
+    resolvedOutFile = outFile ? resolve(workRoot, outFile) : join(handoffDir, 'result.md');
+    const contextSection = cleanContext.length
+      ? cleanContext.map((f) => `- \`${f}\``).join('\n')
+      : '- （无附加文件）';
+    const taskContent = [
+      `# GemLatch Task Handoff (${jobId})`,
+      '',
+      `- 模式: single (${template || 'review'})`,
+      `- 工作区: ${workRoot}`,
+      `- 期望交付文件: ${resolvedOutFile}`,
+      '',
+      '## 上下文文件',
+      contextSection,
+      '',
+      '## 任务说明',
+      prompt.trim(),
+      '',
+    ].join('\n');
+    writeFileSync(taskFile, taskContent, 'utf8');
+  } else {
+    if (!Array.isArray(tasks) || !tasks.length) {
+      throw new Error('swarm 模式需要非空 tasks 数组');
+    }
+    const manifest = planSwarm(tasks, Number(maxParallel || 1));
+    manifestFile = join(handoffDir, 'manifest.json');
+    writeFileSync(manifestFile, JSON.stringify(manifest, null, 2) + '\n', {
+      flag: 'wx',
+      mode: 0o600,
+    });
+    batchId = manifest.batch_id;
+    taskCount = manifest.tasks.length;
+    effectiveParallel = manifest.max_parallel;
+    promptChars = manifest.tasks.reduce((sum, t) => sum + t.prompt.length, 0);
+    contextFilesCount = manifest.tasks.reduce(
+      (sum, t) => sum + (Array.isArray(t.context_files) ? t.context_files.length : 0),
+      0
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const meta = {
+    job_id: jobId,
+    mode,
+    workdir: workRoot,
+    handoff_dir: handoffDir,
+    task_file: taskFile,
+    manifest_file: manifestFile,
+    batch_id: batchId,
+    task_count: taskCount,
+    max_parallel: effectiveParallel,
+    template: mode === 'single' ? template || 'review' : null,
+    out_file: resolvedOutFile,
+    report_path: null,
+    status: 'prepared',
+    exit_code: null,
+    created_at: nowIso,
+    updated_at: nowIso,
+    prompt_chars: promptChars,
+    context_files_count: contextFilesCount,
+    git_excluded: Boolean(gitEx.applied),
+  };
+
+  writeFileSync(getJobFilePath(jobId, resolvedJobsDir), JSON.stringify(meta, null, 2) + '\n', 'utf8');
+  return meta;
+}
+
+export function loadJobMeta(jobId, jobsDir) {
+  const filePath = getJobFilePath(jobId, jobsDir);
+  if (!existsSync(filePath)) return null;
+  return readJsonSafe(filePath);
+}
+
+export function updateJobMeta(jobId, patch = {}, jobsDir) {
+  const filePath = getJobFilePath(jobId, jobsDir);
+  const current = loadJobMeta(jobId, jobsDir);
+  if (!current) {
+    throw new Error(`未找到任务台账: ${jobId}`);
+  }
+  const safePatch = {};
+  for (const key of [
+    'status',
+    'exit_code',
+    'report_path',
+    'batch_id',
+    'out_file',
+    'duration_ms',
+    'succeeded',
+    'failed',
+    'error',
+  ]) {
+    if (patch[key] !== undefined) safePatch[key] = patch[key];
+  }
+  const next = {
+    ...current,
+    ...safePatch,
+    updated_at: new Date().toISOString(),
+  };
+  writeFileSync(filePath, JSON.stringify(next, null, 2) + '\n', 'utf8');
+  return next;
+}
+
+export function listJobs(jobsDir, limit = 20) {
+  const dir = resolve(jobsDir);
+  if (!existsSync(dir)) return [];
+  const rows = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const item = readJsonSafe(join(dir, entry.name));
+    if (item && item.job_id) rows.push(item);
+  }
+  rows.sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')));
+  return rows.slice(0, Math.max(1, Number(limit) || 20));
+}
+
+export function inspectJobStatus(jobId, jobsDir) {
+  const meta = loadJobMeta(jobId, jobsDir);
+  if (!meta) {
+    return { ok: false, job_id: jobId, error: 'job_not_found' };
+  }
+  let outInfo = { exists: false, bytes: 0, mtime: null };
+  if (meta.out_file && existsSync(meta.out_file)) {
+    const st = statSync(meta.out_file);
+    outInfo = {
+      exists: true,
+      bytes: st.size,
+      mtime: st.mtime.toISOString(),
+    };
+  }
+  let reportSummary = null;
+  if (meta.report_path && existsSync(meta.report_path)) {
+    reportSummary = redactReportSummary(readJsonSafe(meta.report_path));
+  }
+  return {
+    ok: true,
+    ...meta,
+    out_file_info: outInfo,
+    report_summary: reportSummary,
+  };
+}
+
+export function readJobResult(jobId, jobsDir, { maxChars = 16000 } = {}) {
+  const meta = loadJobMeta(jobId, jobsDir);
+  if (!meta) {
+    return { ok: false, job_id: jobId, error: 'job_not_found' };
+  }
+  const limit = Math.max(100, Number(maxChars) || 16000);
+  if (meta.out_file && existsSync(meta.out_file)) {
+    const raw = stripBom(readFileSync(meta.out_file, 'utf8'));
+    const truncated = raw.length > limit;
+    return {
+      ok: true,
+      job_id: jobId,
+      source: 'out_file',
+      out_file: meta.out_file,
+      total_chars: raw.length,
+      truncated,
+      content: truncated ? raw.slice(0, limit) : raw,
+    };
+  }
+  if (meta.report_path && existsSync(meta.report_path)) {
+    const summary = redactReportSummary(readJsonSafe(meta.report_path));
+    return {
+      ok: true,
+      job_id: jobId,
+      source: 'report_path',
+      report_path: meta.report_path,
+      summary,
+    };
+  }
+  return {
+    ok: false,
+    job_id: jobId,
+    error: 'result_not_ready',
+    status: meta.status,
+  };
+}
+
+function testSemverAtLeast(actual, required) {
+  if (!actual || typeof actual !== 'string') return false;
+  const am = /(\d+)\.(\d+)\.(\d+)/.exec(actual);
+  const rm = /(\d+)\.(\d+)\.(\d+)/.exec(required);
+  if (!am || !rm) return false;
+  const a = [Number(am[1]), Number(am[2]), Number(am[3])];
+  const r = [Number(rm[1]), Number(rm[2]), Number(rm[3])];
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== r[i]) return a[i] > r[i];
+  }
+  return true;
+}
+
+function probeTcp(host, port, timeoutMs) {
+  return new Promise((resolvePromise) => {
+    if (!host || !port || port <= 0) {
+      resolvePromise(false);
+      return;
+    }
+    const socket = net.createConnection({ host, port });
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolvePromise(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+async function probeJson(url, timeoutMs) {
+  if (!url) return null;
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+function inspectRunnerLockState(keyFilePath) {
+  if (!keyFilePath || typeof keyFilePath !== 'string') return 'unknown';
+  const lockPath = join(dirname(keyFilePath), 'runner.lock');
+  if (!existsSync(lockPath)) return 'idle';
+  try {
+    const fd = openSync(lockPath, 'r+');
+    closeSync(fd);
+    return 'idle';
+  } catch (err) {
+    if (err && ['EBUSY', 'EPERM', 'EACCES', 'EAGAIN'].includes(err.code)) {
+      return 'locked';
+    }
+    if (err && err.code === 'ENOENT') return 'idle';
+    return 'unknown';
+  }
+}
+
+export async function runDoctor({
+  configPath = '',
+  timeoutMs = 1500,
+  healthUrl = '',
+  tunnelsUrl = '',
+  cdpUrl = '',
+  proxyHost = '',
+  proxyPort = 0,
+} = {}) {
+  const cfgPath = resolveConfigPath(configPath);
+  const configExists = existsSync(cfgPath);
+  const cfg = configExists ? readJsonSafe(cfgPath) : null;
+
+  let hasSecretKey = false;
+  if (cfg && typeof cfg.keyFile === 'string' && cfg.keyFile.trim() && existsSync(cfg.keyFile)) {
+    try {
+      hasSecretKey = stripBom(readFileSync(cfg.keyFile, 'utf8')).trim().length > 0;
+    } catch {
+      hasSecretKey = false;
+    }
+  }
+  const hasNgrokUrl = Boolean(cfg && typeof cfg.ngrokUrl === 'string' && cfg.ngrokUrl.trim());
+
+  const gwPort = Number(cfg?.gatewayPort) || 3006;
+  const cdpPort = Number(cfg?.cdpPort) || 9222;
+  const pHost = proxyHost || (cfg?.proxyHost ? String(cfg.proxyHost) : '127.0.0.1');
+  const pPort = Number(proxyPort) || Number(cfg?.proxyPort) || 7897;
+
+  const effHealthUrl = healthUrl || `http://127.0.0.1:${gwPort}/health`;
+  const effTunnelsUrl = tunnelsUrl || 'http://127.0.0.1:4040/api/tunnels';
+  const effCdpUrl = cdpUrl || `http://127.0.0.1:${cdpPort}/json/version`;
+
+  const [proxyOk, healthJson, tunnelsJson, cdpJson] = await Promise.all([
+    probeTcp(pHost, pPort, timeoutMs),
+    probeJson(effHealthUrl, timeoutMs),
+    probeJson(effTunnelsUrl, timeoutMs),
+    probeJson(effCdpUrl, timeoutMs),
+  ]);
+
+  const gatewayOk = Boolean(healthJson && healthJson.status === 'ok');
+  const gatewayDelegate = Boolean(healthJson && healthJson.delegate);
+  const gatewayVersion = healthJson && healthJson.version ? String(healthJson.version) : '';
+  const gatewayTools =
+    healthJson && healthJson.tools !== undefined && healthJson.tools !== null
+      ? Number(healthJson.tools)
+      : 0;
+  const gatewayRoot = healthJson && healthJson.root ? String(healthJson.root) : '';
+  const gatewayVersionOk =
+    gatewayOk &&
+    gatewayDelegate &&
+    gatewayTools >= 14 &&
+    testSemverAtLeast(gatewayVersion, '0.7.2');
+
+  let ngrokOk = false;
+  if (tunnelsJson && Array.isArray(tunnelsJson.tunnels)) {
+    const portSuffixRe = new RegExp(`:${gwPort}/?$`);
+    if (hasNgrokUrl) {
+      const targetUrl = String(cfg.ngrokUrl).trim().replace(/\/+$/, '');
+      ngrokOk = tunnelsJson.tunnels.some(
+        (t) =>
+          typeof t?.public_url === 'string' &&
+          t.public_url.trim().replace(/\/+$/, '') === targetUrl &&
+          portSuffixRe.test(String(t?.config?.addr || ''))
+      );
+    } else {
+      ngrokOk = tunnelsJson.tunnels.some((t) => portSuffixRe.test(String(t?.config?.addr || '')));
+    }
+  }
+
+  const cdpOk = Boolean(cdpJson && cdpJson.Browser);
+  const runnerLockState = inspectRunnerLockState(cfg?.keyFile || '');
+
+  return {
+    ok: configExists && hasSecretKey && hasNgrokUrl && gatewayVersionOk && ngrokOk && cdpOk,
+    config_exists: configExists,
+    has_secret_key: hasSecretKey,
+    has_ngrok_url: hasNgrokUrl,
+    proxy_ok: proxyOk,
+    gateway_ok: gatewayOk,
+    gateway_version: gatewayVersion,
+    gateway_tools: gatewayTools,
+    gateway_delegate: gatewayDelegate,
+    gateway_version_ok: gatewayVersionOk,
+    gateway_root: gatewayRoot,
+    ngrok_ok: ngrokOk,
+    cdp_ok: cdpOk,
+    runner_lock_state: runnerLockState,
+  };
+}

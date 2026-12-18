@@ -11,6 +11,8 @@
 
 ## 额度与大上下文卫生
 - 默认 High 负责复杂推导、疑难根因、关键复核和局部修改；急用优先最短可靠路径。先定位符号/行号再分段 `read_file`，大输出留本地文件只回传摘要与路径，日志和长文本先过滤或 `ctx_index`/`ctx_search`，复杂代码库可用 CodeGraph。
+- 同一对话选定思考档位后避免中途切换（防对话缓存作废），非强隔离场景不新建高倍率自定义 Agent，常驻 `GEMINI.md` / `AGENTS.md` 控制在 `< 15 KB`（防 24 KB 截断）。
+- 大项目文本搜索限制单行长度与文件体积（如 `rg --max-columns 300 --max-filesize 2M`），避免后台 `task-*.log` 暴涨；排查本机环境优先运行 `node ~/.gemini/config/scripts/agy-health.mjs --pretty`（严格只读）。
 - ≤5 页短交付、本地交互和精细排版跳过网页。预计新增 ≥8000 字的独立长稿或过滤后仍需大量跨材料综合，允许等待且能一次成稿才考虑 GemLatch；网页只走 `run-gemlatch.ps1`（指定 `-OutFile`、`-MinChars` 及必要 `-RequiredSection`），失败先 `-RecoverFromReport` 抢救，机械任务可降级 Flash。
 - 批量图片先用 `~/.gemini/config/scripts/page-qa.mjs` 扫描，按变化页与未通过页合批交 Flash 检查缺页、公式、裁切与空白，默认最多一轮返工。
 - 暂停、隔天恢复或切换大阶段（内容/排版/QA）前更新工作目录 `HANDOFF.md`；上下文 ≥120K 且后续调用多时评估 `/compact`，≥220K 或长间隔恢复开启新阶段时优先 `/compact` 或开新会话（即将完成可跳过）。

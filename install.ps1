@@ -21,7 +21,7 @@ $scriptsDst = Join-Path $TargetRoot "scripts"
 $benchDst = Join-Path $scriptsDst "bench"
 New-Item -ItemType Directory -Force -Path $pluginsDst, $skillsDst, $scriptsDst, $benchDst | Out-Null
 
-foreach ($sf in @("diagnose.ps1", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
+foreach ($sf in @("diagnose.ps1", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
     $srcScript = Join-Path $repoRoot ("scripts\" + $sf)
     if (Test-Path -LiteralPath $srcScript) {
         Copy-Item -LiteralPath $srcScript -Destination (Join-Path $scriptsDst $sf) -Force
@@ -40,7 +40,7 @@ if (-not $SkipGemlatch) {
     New-Item -ItemType Directory -Force -Path $glScriptsDst | Out-Null
 
     Copy-Item (Join-Path $repoRoot "gemlatch-web\skill\SKILL.md") (Join-Path $glSkillDst "SKILL.md") -Force
-    foreach ($f in @("run-gemlatch.ps1", "run-swarm.ps1", "plan-swarm.mjs", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")) {
+    foreach ($f in @("run-gemlatch.ps1", "run-swarm.ps1", "plan-swarm.mjs", "handoff.mjs", "gemlatch-cli.mjs", "mcp-server.mjs", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")) {
         Copy-Item (Join-Path $repoRoot "gemlatch-web\$f") (Join-Path $glScriptsDst $f) -Force
     }
 
@@ -99,14 +99,14 @@ if ($InstallGlobalRuleTemplate) {
 }
 
 $requiredChecks = New-Object System.Collections.Generic.List[string]
-foreach ($sf in @("diagnose.ps1", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
+foreach ($sf in @("diagnose.ps1", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
     $requiredChecks.Add((Join-Path $scriptsDst $sf))
 }
 foreach ($bf in @("agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
     $requiredChecks.Add((Join-Path $benchDst $bf))
 }
 if (-not $SkipGemlatch) {
-    foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\run-swarm.ps1", "scripts\plan-swarm.mjs", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
+    foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\run-swarm.ps1", "scripts\plan-swarm.mjs", "scripts\handoff.mjs", "scripts\gemlatch-cli.mjs", "scripts\mcp-server.mjs", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
         $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\" + $f)))
     }
 }

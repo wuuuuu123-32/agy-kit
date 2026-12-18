@@ -1,0 +1,268 @@
+// 独立零依赖 GemLatch Stdio MCP Server（内置 UTF-8 字节分帧，支持按需挂载）。
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  inspectJobStatus,
+  listJobs,
+  readJobResult,
+  resolveDefaultJobsDir,
+  runDoctor,
+} from './handoff.mjs';
+import { prepareFromOptions, runDelegate } from './gemlatch-cli.mjs';
+
+const origStdoutWrite = process.stdout.write.bind(process.stdout);
+console.log = (...a) => console.error(...a);
+console.info = (...a) => console.error(...a);
+console.warn = (...a) => console.error(...a);
+
+// 逐行 JSON 与兼容帧共用字节缓冲，完整切帧后才解码 UTF-8。
+export function readMessages(stream, handle) {
+  let buf = Buffer.alloc(0);
+  stream.on('data', (chunk) => {
+    buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+    while (buf.length) {
+      const nl = buf.indexOf(10);
+      if (nl < 0) return;
+      const first = buf.toString('utf8', 0, nl).trim();
+      const match = /^Content-Length:\s*(\d+)$/i.exec(first);
+      if (match) {
+        const header = buf.indexOf('\r\n\r\n');
+        if (header < 0) return;
+        const start = header + 4;
+        const end = start + Number(match[1]);
+        if (buf.length < end) return;
+        handle(buf.toString('utf8', start, end));
+        buf = buf.subarray(end);
+      } else {
+        buf = buf.subarray(nl + 1);
+        if (first) handle(first);
+      }
+    }
+  });
+}
+
+export const TOOLS = [
+  {
+    name: 'gemlatch_doctor',
+    description: '只读检查 GemLatch 网关（>=0.7.2 / tools>=14）、代理、ngrok、Chrome CDP 与 runner.lock 状态（完全脱敏）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        config_path: { type: 'string', description: '可选 config.json 路径' },
+      },
+    },
+  },
+  {
+    name: 'gemlatch_prepare_handoff',
+    description: '在工作区创建 .gemini-handoff/<job_id>/ 与 .git/info/exclude 隔离，生成任务交接文件和脱敏台账（不启动网页）。',
+    inputSchema: {
+      type: 'object',
+      required: ['workdir'],
+      properties: {
+        workdir: { type: 'string', description: '目标工作区根目录' },
+        mode: { type: 'string', enum: ['single', 'swarm'], description: 'single 或 swarm，默认 single' },
+        prompt: { type: 'string', description: 'single 模式任务提示词' },
+        context_files: { type: 'array', items: { type: 'string' }, description: '工作区内安全相对路径数组（最多 16 项）' },
+        out_file: { type: 'string', description: 'single 模式输出文件路径' },
+        template: { type: 'string', enum: ['review', 'recon'], description: '只读模板类型，默认 review' },
+        tasks: { type: 'array', items: { type: 'object' }, description: 'swarm 模式只读任务数组' },
+        max_parallel: { type: 'integer', minimum: 1, maximum: 2, description: 'swarm 最大并发数（1 或 2）' },
+        jobs_dir: { type: 'string', description: '可选台账目录' },
+        config_path: { type: 'string', description: '可选 config.json 路径' },
+      },
+    },
+  },
+  {
+    name: 'gemlatch_delegate',
+    description: '准备交接目录后调度 run-gemlatch.ps1 或 run-swarm.ps1 派单；支持 dry_run=true 仅演练不触发网页。',
+    inputSchema: {
+      type: 'object',
+      required: ['workdir'],
+      properties: {
+        workdir: { type: 'string', description: '目标工作区根目录' },
+        mode: { type: 'string', enum: ['single', 'swarm'], description: 'single 或 swarm，默认 single' },
+        prompt: { type: 'string', description: 'single 模式任务提示词' },
+        context_files: { type: 'array', items: { type: 'string' }, description: '工作区内安全相对路径数组（最多 16 项）' },
+        out_file: { type: 'string', description: 'single 模式输出文件路径' },
+        template: { type: 'string', enum: ['review', 'recon'], description: '只读模板类型' },
+        tasks: { type: 'array', items: { type: 'object' }, description: 'swarm 模式只读任务数组' },
+        max_parallel: { type: 'integer', minimum: 1, maximum: 2, description: 'swarm 最大并发数（1 或 2）' },
+        min_chars: { type: 'integer', description: 'single 模式最小输出字符数' },
+        required_section: { type: 'array', items: { type: 'string' }, description: 'single 模式必需章节标题数组' },
+        web_model: { type: 'string', description: '网页端模型名称，默认 Neon' },
+        keep_chat: { type: 'boolean', description: 'single 模式是否保留临时会话' },
+        allow_text_sentinel: { type: 'boolean', description: '是否允许文本终止哨兵' },
+        no_stop_on_error: { type: 'boolean', description: 'swarm 模式遇错是否继续' },
+        dry_run: { type: 'boolean', description: '仅准备交接并预览命令，不实际调用网页' },
+        jobs_dir: { type: 'string', description: '可选台账目录' },
+        config_path: { type: 'string', description: '可选 config.json 路径' },
+      },
+    },
+  },
+  {
+    name: 'gemlatch_jobs',
+    description: '无锁列出最近的 GemLatch 脱敏作业台账。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: '最多返回条数，默认 20' },
+        workdir: { type: 'string', description: '可选工作区路径（未配 keyFile 时推导台账目录）' },
+        jobs_dir: { type: 'string', description: '可选台账目录' },
+        config_path: { type: 'string', description: '可选 config.json 路径' },
+      },
+    },
+  },
+  {
+    name: 'gemlatch_status',
+    description: '无锁查询指定 job_id 的台账状态、输出文件元信息与脱敏报告摘要。',
+    inputSchema: {
+      type: 'object',
+      required: ['job_id'],
+      properties: {
+        job_id: { type: 'string', description: '作业 ID' },
+        workdir: { type: 'string', description: '可选工作区路径' },
+        jobs_dir: { type: 'string', description: '可选台账目录' },
+        config_path: { type: 'string', description: '可选 config.json 路径' },
+      },
+    },
+  },
+  {
+    name: 'gemlatch_read_result',
+    description: '读取指定 job_id 的交付正文（支持 max_chars 截断）或脱敏摘要。',
+    inputSchema: {
+      type: 'object',
+      required: ['job_id'],
+      properties: {
+        job_id: { type: 'string', description: '作业 ID' },
+        max_chars: { type: 'integer', minimum: 100, description: '最多读取字符数，默认 16000' },
+        workdir: { type: 'string', description: '可选工作区路径' },
+        jobs_dir: { type: 'string', description: '可选台账目录' },
+        config_path: { type: 'string', description: '可选 config.json 路径' },
+      },
+    },
+  },
+];
+
+async function executeTool(name, args = {}) {
+  const jobsDir = args.jobs_dir
+    ? resolve(args.jobs_dir)
+    : resolveDefaultJobsDir(args.config_path || '', args.workdir || '.');
+
+  switch (name) {
+    case 'gemlatch_doctor':
+      return await runDoctor({ configPath: args.config_path || '' });
+    case 'gemlatch_prepare_handoff': {
+      const { meta } = prepareFromOptions({
+        workdir: args.workdir,
+        mode: args.mode,
+        prompt: args.prompt || '',
+        contextFiles: args.context_files || [],
+        outFile: args.out_file || '',
+        template: args.template || 'review',
+        tasks: args.tasks || null,
+        maxParallel: args.max_parallel || 1,
+        jobsDir,
+        configPath: args.config_path || '',
+      });
+      return { ok: true, job: meta };
+    }
+    case 'gemlatch_delegate':
+      return runDelegate({
+        workdir: args.workdir,
+        mode: args.mode,
+        prompt: args.prompt || '',
+        contextFiles: args.context_files || [],
+        outFile: args.out_file || '',
+        template: args.template || 'review',
+        tasks: args.tasks || null,
+        maxParallel: args.max_parallel || 1,
+        minChars: args.min_chars,
+        requiredSection: args.required_section || [],
+        webModel: args.web_model || '',
+        keepChat: Boolean(args.keep_chat),
+        allowTextSentinel: Boolean(args.allow_text_sentinel),
+        noStopOnError: Boolean(args.no_stop_on_error),
+        dryRun: Boolean(args.dry_run),
+        jobsDir,
+        configPath: args.config_path || '',
+      });
+    case 'gemlatch_jobs':
+      return { ok: true, jobs: listJobs(jobsDir, args.limit || 20) };
+    case 'gemlatch_status':
+      return inspectJobStatus(args.job_id, jobsDir);
+    case 'gemlatch_read_result':
+      return readJobResult(args.job_id, jobsDir, { maxChars: args.max_chars || 16000 });
+    default:
+      throw new Error(`未知工具: ${name}`);
+  }
+}
+
+export async function handleRequest(req) {
+  if (!req || typeof req !== 'object') return null;
+  const { id, method, params } = req;
+
+  if (method === 'initialize') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: params?.protocolVersion || '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'gemlatch-web-mcp', version: '1.6.0' },
+      },
+    };
+  }
+  if (method === 'notifications/initialized' || id === undefined) {
+    return null;
+  }
+  if (method === 'ping') {
+    return { jsonrpc: '2.0', id, result: {} };
+  }
+  if (method === 'tools/list') {
+    return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
+  }
+  if (method === 'tools/call') {
+    const toolName = params?.name;
+    const args = params?.arguments || {};
+    try {
+      const value = await executeTool(toolName, args);
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: value && value.ok === false,
+          content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+      };
+    } catch (err) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: String(err?.message || err) }],
+        },
+      };
+    }
+  }
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: { code: -32601, message: `Method not found: ${method}` },
+  };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  readMessages(process.stdin, async (raw) => {
+    let req;
+    try {
+      req = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    const resp = await handleRequest(req);
+    if (resp) {
+      origStdoutWrite(JSON.stringify(resp) + '\n');
+    }
+  });
+}
