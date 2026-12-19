@@ -22,11 +22,22 @@ export function choose(plan,current,netMs) {
   return 'Helium';
 }
 
+// 数值表示端到端总耗时。分项模式各项互斥，缺项拒绝校准。
+function elapsed(value) {
+  if (Number.isFinite(value) && value > 0) return value;
+  const keys = ['run_ms','switch_ms','cache_ms','review_ms','retry_ms'];
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== keys.length ||
+      !keys.every(k=>Number.isFinite(value[k]) && value[k]>=0) || value.run_ms<=0)
+    throw Error('耗时需为正数总毫秒或完整非负分项');
+  const total=keys.reduce((n,k)=>n+value[k],0);
+  if(!Number.isFinite(total)) throw Error('耗时溢出');
+  return total;
+}
+
 export function calibration(pairs) {
   if(!Array.isArray(pairs) || pairs.length<10) throw Error('至少需要十对同类端到端对照');
   const gains=pairs.map(p=>{
-    if(![p.neon,p.helium].every(n=>Number.isFinite(n)&&n>0)) throw Error('需要正数毫秒');
-    return p.neon-p.helium;
+    return elapsed(p.neon)-elapsed(p.helium);
   }).sort((a,b)=>a-b);
   // 质量下降直接停用，收益取较保守的下四分位。
   return pairs.every(p=>p.quality_ok===true)?Math.floor(gains[Math.floor(gains.length/4)]):0;
@@ -39,8 +50,14 @@ export function modelPlan(input,backend) {
     // 同一批统一模型，避免工作线程在共享账户里反复切换。
     Object.assign(plan,{model:'Helium',reason:'routine',sticky:false});
   }
-  const saved=process.env['AGY_'+backend.toUpperCase()+'_HELIUM_NET_MS'];
+  if(plan.reason!=='routine') return plan;
+  const group=input.tasks ? 'BATCH' : input.contextFiles?.length ? 'FILE' : 'TEXT';
+  const key='AGY_'+backend.toUpperCase()+'_HELIUM_NET_MS';
+  const base=process.env[key];
+  // 旧的后端停用开关优先，避免局部分组绕过质量保护。
+  const saved=base!==undefined && !(Number.isFinite(Number(base)) && Number(base)>500)
+    ? base : (process.env[key+'_'+group] ?? base);
   const net=saved===undefined?undefined:Number(saved);
   const model=choose(plan,'Neon',net);
-  return {...plan,model,sticky:plan.reason==='routine' && model==='Neon' && (saved===undefined || (Number.isFinite(net) && net>500))};
+  return {...plan,model,group,sticky:plan.reason==='routine' && model==='Neon' && (saved===undefined || (Number.isFinite(net) && net>500))};
 }

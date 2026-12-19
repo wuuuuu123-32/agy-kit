@@ -44,6 +44,7 @@ if(process.argv[2]){
   await import('../gemlatch-web/prepare-web.mjs');
 } else {
   delete process.env.AGY_WEB_HELIUM_NET_MS;
+  for(const group of ['TEXT','FILE','BATCH']) delete process.env['AGY_WEB_HELIUM_NET_MS_'+group];
   const p=o=>modelPlan(o,'web');
   const easy={prompt:'提取姓名和日期',contextFiles:['a.txt']};
   assert.equal(p(easy).model,'Helium');
@@ -65,6 +66,24 @@ if(process.argv[2]){
   assert.equal(p(easy).model,'Neon');
   assert.equal(p({...easy,model:'Helium'}).model,'Helium');
   delete process.env.AGY_WEB_HELIUM_NET_MS;
+  const costs={run_ms:1800,switch_ms:200,cache_ms:300,review_ms:100,retry_ms:200};
+  const pairs=Array.from({length:10},()=>({neon:3000,helium:costs,quality_ok:true}));
+  assert.equal(calibration(pairs),400);
+  assert.throws(()=>calibration(pairs.slice(1)));
+  assert.throws(()=>calibration([{neon:3000,helium:{...costs,retry_ms:-1}},...pairs]));
+  process.env.AGY_WEB_HELIUM_NET_MS_FILE=String(calibration(pairs));
+  assert.equal(p(easy).model,'Neon');
+  assert.equal(p({prompt:'翻译'+'x'.repeat(150)}).model,'Helium');
+  assert.equal(p({tasks:[easy,easy]}).model,'Helium');
+  process.env.AGY_WEB_HELIUM_NET_MS_BATCH='0';
+  assert.equal(p({tasks:[easy,easy]}).model,'Neon');
+  process.env.AGY_WEB_HELIUM_NET_MS_FILE='999';
+  process.env.AGY_WEB_HELIUM_NET_MS='0';
+  assert.equal(p(easy).model,'Neon');
+  assert.equal(p({...easy,model:'Helium'}).model,'Helium');
+  delete process.env.AGY_WEB_HELIUM_NET_MS;
+  delete process.env.AGY_WEB_HELIUM_NET_MS_BATCH;
+  delete process.env.AGY_WEB_HELIUM_NET_MS_FILE;
   const workdir=mkdtempSync(join(tmpdir(),'agy-routing-'));
   try {
     const r=runDelegate({...easy,dryRun:true,workdir,jobsDir:join(workdir,'jobs')});

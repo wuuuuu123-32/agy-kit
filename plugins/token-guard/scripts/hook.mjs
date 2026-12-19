@@ -1,4 +1,4 @@
-// Incremental planner context and idle-gap alerts (token-guard v2.1).
+// Incremental planner context and idle-gap alerts (token-guard v2.2).
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -181,6 +181,7 @@ function update(file, state) {
         if (steepCompactDrop || state.dropStreak >= 2) {
           state.alerts = [];
           state.cache = 0;
+          state.recent = [];
           state.calls = 0;
           state.peak = total;
           state.dropStreak = 0;
@@ -190,7 +191,13 @@ function update(file, state) {
         }
 
         const ts = Date.parse(row.created_at);
-        if (Number.isFinite(ts) && ts > 0) state.lastTs = ts;
+        if (!Number.isFinite(ts) || ts <= 0 || ts < state.lastTs || ts - state.lastTs >= IDLE_ALERT_MS) {
+          state.recent = [];
+        }
+        state.lastTs = Number.isFinite(ts) && ts > 0 ? ts : 0;
+        state.recent = [...(state.recent || []).slice(-3), {
+          total, cached: Number.isFinite(row.cache_read_tokens) && cache >= 0 && cache <= total ? cache : null
+        }];
         state.total = total;
         state.cache += cache;
         state.calls += 1;
@@ -215,35 +222,32 @@ function handlePreInvocation(input) {
   const file = path.join(dir, `.token_guard_v2_${convHash}.json`);
 
   const prev = readJson(file, {});
+  const before = JSON.stringify(prev);
   const state = update(input.transcriptPath, prev || {});
   const crossed = THRESHOLDS.filter((t) => state.total >= t);
   if (state.total >= 80000 && state.cache >= 1000000) crossed.push('cache');
   const notify = crossed.some((t) => !state.alerts.includes(t));
   state.alerts = [...new Set([...state.alerts, ...crossed])];
 
-  const k = (n) => Math.round(n / 1000) + 'K';
-  if (notify) {
-    writeJsonAtomic(file, state);
-    const msg =
-      `> **AGY** 当前 ${k(state.total)}，阶段缓存读取 ${k(state.cache)}（${state.calls} 次）。` +
-      (state.total >= 220000 ? '建议在安全停顿点压缩。' : '若还有大量调用，建议阶段交接时压缩。') +
-      ' 即将结束可跳过 `/compact`';
+  const idle = state.lastTs > 0 && Date.now() - state.lastTs >= IDLE_ALERT_MS;
+  const idleDue = idle && state.total >= IDLE_ALERT_MIN_CTX && state.lastIdleAlertTs !== state.lastTs;
+  if (idleDue) state.lastIdleAlertTs = state.lastTs;
+  if (before !== JSON.stringify(state)) writeJsonAtomic(file, state);
+  if (notify || idleDue) {
+    const k = n => Math.round(n / 1000) + 'K';
+    const rows = state.recent || [];
+    const known = rows.length >= 2 && rows.every(r => r.cached !== null);
+    const ratio = known ? rows.reduce((a,r)=>a+r.cached,0) / rows.reduce((a,r)=>a+r.total,0) : null;
+    const growing = rows.length >= 2 && state.total - rows[0].total >= 30000;
+    const warm = !idle && known && ratio >= 0.85 && rows.at(-1).cached > 0 && !growing;
+    const evidence = idle ? '静默较久，缓存待确认。' :
+      known ? `近${rows.length}轮缓存读取占比${Math.round(ratio*100)}%。` : '近期缓存样本不足。';
+    const advice = warm && state.total < 220000 ? '同阶段优先保留上下文和模型。' :
+      (growing ? '上下文增长较快，先缩减工具输出。' : '') +
+      '若换阶段或仍有多轮工作，先交接目标、证据和待办，再评估 /compact。';
+    const msg = `> **AGY** 当前 ${k(state.total)}，阶段缓存读取 ${k(state.cache)}。${evidence}${advice}收尾可跳过压缩。`;
     return { injectSteps: [{ systemMessage: { systemMessage: '', metadata: { user_markdown: msg } } }] };
   }
-
-  const idleDue =
-    state.total >= IDLE_ALERT_MIN_CTX &&
-    state.lastTs > 0 &&
-    (state.lastIdleAlertTs || 0) !== state.lastTs &&
-    Date.now() - state.lastTs >= IDLE_ALERT_MS;
-  if (idleDue) {
-    state.lastIdleAlertTs = state.lastTs;
-    writeJsonAtomic(file, state);
-    const msg = `> **AGY** 当前上下文 ${k(state.total)} 且已静默较久，历史缓存可能已失效；若开启新阶段建议更新 HANDOFF 后 \`/compact\` 或开新会话。`;
-    return { injectSteps: [{ systemMessage: { systemMessage: '', metadata: { user_markdown: msg } } }] };
-  }
-
-  writeJsonAtomic(file, state);
   return {};
 }
 

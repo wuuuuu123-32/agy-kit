@@ -16,5 +16,5 @@
 - 大项目文本搜索限制单行长度与文件体积（如 `rg --max-columns 300 --max-filesize 2M`），避免后台 `task-*.log` 暴涨；排查本机环境优先运行 `node ~/.gemini/config/scripts/agy-health.mjs --pretty`（严格只读）。
 - ≤5 页短交付、本地交互和精细排版跳过网页。预计新增 ≥8000 字的独立长稿或过滤后仍需大量跨材料综合，允许等待且能一次成稿才考虑 GemLatch；网页只走 `run-gemlatch.ps1`（指定 `-OutFile`、`-MinChars` 及必要 `-RequiredSection`），失败先 `-RecoverFromReport` 抢救，机械任务可降级 Flash。
 - 批量图片先用 `~/.gemini/config/scripts/page-qa.mjs` 扫描，按变化页与未通过页合批交 Flash 检查缺页、公式、裁切与空白，默认最多一轮返工。
-- 暂停、隔天恢复或切换大阶段（内容/排版/QA）前更新工作目录 `HANDOFF.md`；上下文 ≥120K 且后续调用多时评估 `/compact`，≥220K 或长间隔恢复开启新阶段时优先 `/compact` 或开新会话（即将完成可跳过）。
+- 暂停、隔天恢复或切换大阶段（内容/排版/QA）前更新工作目录 `HANDOFF.md`；上下文 ≥120K 后参考近期缓存读取占比与增长。若仅余一两步直接收尾，复用高且同阶段时保留当前模型与上下文。≥220K、快速增长或静默较久且仍需多轮时，在阶段边界记录目标、证据、待办，再评估 `/compact`。阶段累计缓存量不单独触发压缩。
 - `token-guard` 仅做 `PreInvocation` 0-Token 上下文与静默间隔提醒，复杂只读命令按需手动使用 `rtk` 或 `ctx_execute`。

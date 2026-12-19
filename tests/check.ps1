@@ -114,7 +114,9 @@ Assert-True ((Read-Guard $idleEvt) -match '125K') 'initial 120K alert missed for
 $idleAlertRes = Read-Guard $idleEvt
 Assert-True ($idleAlertRes -match '静默较久') "idle-gap alert missed: got $idleAlertRes"
 Assert-True ((Read-Guard $idleEvt) -eq '{}') 'duplicate idle-gap alert not suppressed'
-'PASS token-guard v2.1 (68KB, dedup, reset, 1M cache, head-hash, 5MB, no PreToolUse, idle-gap)'
+node tests/context-policy.mjs "$d/full/plugins/token-guard/scripts/hook.mjs"
+Assert-True ($LASTEXITCODE -eq 0) 'context policy failed'
+'PASS token-guard v2.2 (68KB, dedup, reset, 1M cache, head-hash, 5MB, no PreToolUse, idle-gap)'
 
 # 3) page-qa.mjs (reset, scan --expected, page-number approve, suspect_blank, stale_scan, changed-page rescan)
 $dir = "$d/pages"

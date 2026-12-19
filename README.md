@@ -65,7 +65,7 @@ v1.6.0 演进中（P0–P3 已完成并验证，P4–P5 待评估），见 [GemL
   - 省额与冷重算审计：`node scripts/bench/agy-audit.cjs [from] [until] [--since <YYYY-MM-DD|ISO>]`
   - 端到端速度复核：`node scripts/bench/agy-speed.cjs [start] [until] [--since <YYYY-MM-DD|ISO>]`（仅在 `qc.mismatch == 0` 时采信）
   - 钩子耗时与行为验证：`node scripts/bench/agy-hook-bench.cjs [--hook <path>]`
-- **`token-guard` v2.1**：仅注册 `PreInvocation`（不再注册 `PreToolUse` 自动改写，消除约 91ms/次冷启动税并避免与多命令合并冲突）。仅做 0-Token 提醒：`120K / 160K / 220K`、阶段累计缓存 `≥1M`，以及上下文 `≥120K` 且静默 `≥10 分钟` 时的缓存失效预警；压缩回落自动重置阶段统计；首次扫描超大日志截取尾部 4 MiB、跳过 >8 MiB 单行。
+- **`token-guard` v2.2** 仅注册 PreInvocation。在 120K、160K、220K、阶段缓存读取累计 1M（当前至少 80K）或 120K 后静默十分钟时结合最近四轮给出建议，不自动压缩或换模型。阶段回落重置，无变化跳过写盘。见[上下文与分组选模](MODEL-QUIET-v1.7.md#上下文与分组选模)。
 - **回归测试**：在 Windows PowerShell 5.1 或 PowerShell 7 下运行 `powershell -NoProfile -ExecutionPolicy Bypass -File tests/check.ps1`。
 
 ### 2. 本地省 Token 工具栈与按需调度（`v1.1.0` 起）
