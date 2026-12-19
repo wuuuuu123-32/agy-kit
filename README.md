@@ -2,6 +2,8 @@
 
 [同用户原生任务接力与实测](NATIVE-RELAY-v1.7.md) 支持一次显式启动后通过本地文件夹静默续单。新队列默认不限制单数，依赖原生任务仍在执行。用 `relay status` 查文件活动，只有本机显式设置 `AGY_RELAY_RESTART=idle` 才允许新单触发空闲恢复，禁止盲目重派。
 
+[未来优化方向与验收目标](FUTURE-OPTIMIZATIONS.md)
+
 ### v1.7.0 · 静默与选模
 
 可以保持 Gemini App 打开。AGY 在独立的无窗口 Chrome 中执行网页任务。用 `--backend auto` 派发独立文本，用 `--backend background` 显式附带少量非敏感文本。需要仓库工具时选 `web`。原生任务模式仍受实例保护限制。见 [共存方案与实测](COEXIST-v1.7.md)。
