@@ -35,3 +35,11 @@ node scripts/bench/agy-dashboard.cjs 2026-12-14 2026-12-21 --html > usage.html
 ```
 
 按 planner 记录的新增输入、缓存、输出独立求和。未记录值显示未知，部分合计附覆盖数。任务使用最近 USER_INPUT 到下次输入之间的区间，不能据此判断业务任务完成。重复键按会话、事件类型、步骤号和时间识别。仅单工具且紧邻下一步 GENERIC 才统计返回文本，按每 4 字符约 1 Token 粗估，中文误差可能很大。导出只含汇总、模型名与匿名标识，未调用额度接口。停用后使用 agy-audit.cjs。
+
+## 免打扰与恢复
+
+默认保留已有通知行为。仅在已经配置、授权通知接收器后，按需在 mailbox-notify 本机配置中加入 smartDigest 为 true，digestMs 为合并等待毫秒数（默认 30000，范围 1000 至 600000），focusUntil 为含时区的 ISO 时间。专注期仅推迟普通完成，错误、提问与审批独立处理。draft 或 stopped 为 true 时暂停发送。关闭 smartDigest 回退原行为，不会重发历史已认领项。
+
+普通通知按会话与轮次起点去重，只汇总数量。手动取消会把该会话待发项设为已读。使用同一个 PLUGIN_DATA 目录执行 node plugins/mailbox-notify/scripts/worker.mjs counts 查状态，read 会话号 标为已读。不会推测用户是否读过邮件。专注剩余超过一天、临时延长专注或后台进程退出时，等待下次完成事件，或在已授权发送的情况下手动 flush。review 表示发送结果不明，不自动重发。状态保留在本机 SQLite。
+
+已明确提交或排队的桌面任务，可在安装目录执行 node skills/gemlatch-web/scripts/gemlatch-cli.mjs recover 任务号 --wait-ms 3000。自动等待迟到的文件与回执，等待预算为 0 至 60000 毫秒，不含文件校验时间。仅在本机 AGY_DESKTOP_ROOT 与原任务一致时返回已校验结果，Markdown 可读正文，Office 仅返回大小与摘要。停止、退出、重启中、发送不明、回执不符或超时均需复核。不会启动、重启、重新投递或切换后端。网页恢复沿用原有人工确认流程。停用时改用 status。

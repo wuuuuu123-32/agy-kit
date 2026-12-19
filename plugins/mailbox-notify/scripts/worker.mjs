@@ -107,13 +107,15 @@ async function deliver(cfg, subject, text) {
   if ((cfg.channel === 'ntfy' || cfg.channel === 'both') && cfg.ntfy?.topic) {
     try {
       const url = `${cfg.ntfy.server || 'https://ntfy.sh'}/${encodeURIComponent(cfg.ntfy.topic)}`;
-      await fetch(url, {
+      const response=await fetch(url, {
         method: 'POST',
         headers: { Title: subject },
         body: text,
       });
+      if(!response.ok)throw Error('ntfy '+response.status);
       log(`ntfy sent: ${subject}`);
     } catch (e) {
+      if(cfg.smartDigest===true)throw Error('通知结果待复核');
       log(`ntfy warning: ${e?.message || e}`);
     }
   }
@@ -130,6 +132,7 @@ async function runSend(payloadPath) {
     try { fs.unlinkSync(payloadPath); } catch {}
   }
   const cfg = loadConfig();
+  if(cfg.smartDigest===true && (cfg.draft===true||cfg.stopped===true))return;
   await deliver(cfg, payload.subject, payload.text);
 }
 
@@ -147,6 +150,7 @@ async function runWait(stateFile, callId, timeoutMsStr) {
   if (!item) return; // 已在超时前完成或停止
 
   const cfg = loadConfig();
+  if(cfg.smartDigest===true && (cfg.draft===true||cfg.stopped===true))return;
   const isQuestion = item.kind === 'question';
   const waitedSec = Math.round((Date.now() - (item.startedAt || Date.now())) / 1000);
   const titleSnippet = (state.lastUserInput || '未命名对话').replace(/\s+/g, ' ').slice(0, 36);
@@ -163,9 +167,34 @@ async function runWait(stateFile, callId, timeoutMsStr) {
   await deliver(cfg, subject, lines.join('\n'));
 }
 
+async function digest(mode,id){
+  const {inbox}=await import('./digest.mjs');
+  const box=inbox(STATE_DIR);
+  try{
+    if(mode==='read'){if(id)box.read(id);return;}
+    if(mode==='counts'){console.log(JSON.stringify(box.counts()));return;}
+    let cfg=loadConfig();
+    if(mode==='digest'){
+      const windowMs=Math.min(600000,Math.max(1000,Number(cfg.digestMs)||30000));
+      await new Promise(done=>setTimeout(done,windowMs));
+      cfg=loadConfig();
+      const delay=Date.parse(cfg.focusUntil)-Date.now();
+      if(delay>0 && delay<=86400000){
+        await new Promise(done=>setTimeout(done,delay));
+        cfg=loadConfig();
+      }
+    }
+    await box.flush(cfg,async n=>{
+      if(!['mail','both','ntfy'].includes(cfg.channel)||cfg.channel==='ntfy'&&!cfg.ntfy?.topic)throw Error('通知通道未配置');
+      await deliver({...cfg,cleanupOld:false},cfg.mailTag+' 完成汇总 · '+n,'共 '+n+' 项任务完成，请在本机查看。');
+    });
+  }finally{box.close();}
+}
+
 async function main() {
   const [mode, ...args] = process.argv.slice(2);
-  if (mode === 'send') await runSend(args[0]);
+  if(['digest','flush','counts','read'].includes(mode))await digest(mode,args[0]);
+  else if (mode === 'send') await runSend(args[0]);
   else if (mode === 'wait') await runWait(args[0], args[1], args[2]);
 }
 

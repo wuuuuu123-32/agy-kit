@@ -1,10 +1,10 @@
 // 统一 CLI 封装：衔接 zero-pollution handoff 台账、doctor 体检与 run-gemlatch / run-swarm 派单。
 import { packText } from './background-text.mjs';
 import { modelPlan,calibration } from './model-policy.mjs';
-import { relayControl, isolatedControl, waitDesktop, route, prepareDesktop, sendDesktop } from './desktop.mjs';
+import { relayControl, isolatedControl, inspectDesktop, waitDesktop, route, prepareDesktop, sendDesktop } from './desktop.mjs';
 import { loadJobMeta, makeJobId, validateSafeRelativeFiles } from './handoff.mjs';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, lstatSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -300,6 +300,45 @@ export function parseCliArgs(argv) {
   return { command, positional, opts };
 }
 
+// 只复读已知桌面任务。每次提取前后重新检查停止信号与原始任务身份。
+async function recover(id,dir,ms,maxChars){
+  const review={ok:false,status:'needs_review'};
+  const root=process.env.AGY_DESKTOP_ROOT;
+  if(!root||!Number.isSafeInteger(ms)||ms<0||ms>60000)return review;
+  const end=Date.now()+ms;
+  let identity;
+  function current(){
+    const m=loadJobMeta(id,dir);
+    if(!m||m.job_id!==id||m.backend!=='desktop'||!['submitted','queued'].includes(m.status)||
+       m.handoff_dir!==resolve(root,id)||!['md','docx','xlsx'].some(ext=>m.out_file===resolve(root,id,'output','result.'+ext))||
+       ['STOP','EXIT.json','RESTART.json'].some(n=>existsSync(join(root,n))))return false;
+    const key=JSON.stringify([m.receipt_hash,m.created_at,m.out_file,m.status]);
+    identity??=key;
+    if(key!==identity||!Number.isFinite(Date.parse(m.created_at)))return false;
+    return m;
+  }
+  try{
+    for(;;){
+      const m=current();
+      if(!m)return review;
+      const receipt=join(m.handoff_dir,'DONE.json');
+      if(existsSync(receipt)&&existsSync(m.out_file)){
+        if([receipt,m.out_file].some(p=>lstatSync(p).mtimeMs+1000<Date.parse(m.created_at)))return review;
+        const result=inspectDesktop(m,true,maxChars);
+        if(!current())return review;
+        if(result.ready&&result.status==='artifact_verified'){
+          const {bytes,sha256,content,truncated}=result;
+          return {ok:true,job_id:id,status:result.status,bytes,sha256,content,truncated};
+        }
+        return review;
+      }
+      const left=end-Date.now();
+      if(left<=0)return review;
+      await new Promise(done=>setTimeout(done,Math.min(500,left)));
+    }
+  }catch{return review;}
+}
+
 export async function runCli(argv) {
   const { command, positional, opts } = parseCliArgs(argv);
   const jobsDir = opts.jobsDir
@@ -323,6 +362,7 @@ export async function runCli(argv) {
       return runDelegate(opts);
     case 'jobs':
       return { ok: true, jobs: listJobs(jobsDir, opts.limit || 20) };
+    case 'recover': return recover(positional[0],jobsDir,opts.waitMs??3000,opts.maxChars??16000);
     case 'wait': return waitDesktop(loadJobMeta(positional[0],jobsDir),opts.waitMs??600000);
     case 'status': {
       const jobId = positional[0];
@@ -335,7 +375,7 @@ export async function runCli(argv) {
       return readJobResult(jobId, jobsDir, { maxChars: opts.maxChars || 16000 });
     }
     default:
-      throw new Error('用法: gemlatch-cli.mjs <relay|doctor|calibrate|prepare|delegate|jobs|status|wait|read> [选项]');
+      throw new Error('用法: gemlatch-cli.mjs <relay|doctor|calibrate|prepare|delegate|jobs|status|wait|recover|read> [选项]');
   }
 }
 

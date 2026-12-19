@@ -37,6 +37,8 @@ node tests/tasks.mjs "$d/full/plugins/open-artifacts/scripts/tasks.mjs"
 Assert-True ($LASTEXITCODE -eq 0) 'tasks failed'
 node tests/resume.mjs "$d/full/scripts/agy-resume.mjs"
 Assert-True ($LASTEXITCODE -eq 0) 'resume failed'
+node tests/quiet-recovery.mjs "$d/full"
+Assert-True ($LASTEXITCODE -eq 0) 'quiet recovery failed'
 node tests/dashboard.cjs "$d/full/scripts/bench/agy-dashboard.cjs"
 Assert-True ($LASTEXITCODE -eq 0) 'dashboard failed'
 & ./tests/energy.ps1 "$d/full/scripts/agy-energy.ps1"

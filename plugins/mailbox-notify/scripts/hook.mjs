@@ -195,7 +195,7 @@ async function main() {
     const isQuestion = toolName === 'ask_question';
     const timeoutMs = isQuestion ? cfg.questionTimeoutMs : cfg.approvalTimeoutMs;
 
-    if (timeoutMs > 0) {
+    if (timeoutMs > 0 && !(cfg.smartDigest===true && (cfg.draft===true||cfg.stopped===true||input.draft===true))) {
       let detail = '';
       if (isQuestion) {
         const qs = tc.args?.questions;
@@ -266,13 +266,23 @@ async function main() {
       }
     }
 
+    const started=state.turnStartMs;
+    if(cfg.smartDigest===true && (input.draft===true || cfg.draft===true || cfg.stopped===true ||
+        reason==='USER_CANCELED' || (kind==='completed'&&!started)))kind=null;
     // 重置本轮计时
     state.turnStartMs = 0;
     delete state.mark;
     if (kind === 'completed') state.lastNotifyMs = now;
     writeJson(file, state);
 
-    if (kind) {
+    if(cfg.smartDigest===true && (kind==='completed'||reason==='USER_CANCELED')){
+      const {inbox}=await import('./digest.mjs');
+      const box=inbox(STATE_DIR);
+      try{
+        if(reason==='USER_CANCELED')box.read(convId);
+        else if(box.add(convId,started))spawnWorker(['digest']);
+      }finally{box.close();}
+    }else if (kind) {
       const payloadFile = path.join(STATE_DIR, `job-${safeId(convId)}-${now}.json`);
       const titleSnippet = (state.lastUserInput || '未命名对话').replace(/\s+/g, ' ').slice(0, 40);
       const kindMap = {
