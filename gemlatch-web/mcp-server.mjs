@@ -60,6 +60,11 @@ export const TOOLS = [
       required: ['workdir'],
       properties: {
         workdir: { type: 'string', description: '目标工作区根目录' },
+        backend: { type:'string', enum:['web','desktop','auto'] },
+        foreground_policy: { type:'string', enum:['never','active_only','idle_only','allow'], description:'桌面默认 never，仅准备文件，禁止弹前' },
+        output_type: { type:'string', enum:['md','docx','xlsx'] },
+        model: { type:'string', enum:['氦','Neon','Carbon'] },
+        local_only: { type:'boolean', description:'为真时禁止两种云端交接' },
         mode: { type: 'string', enum: ['single', 'swarm'], description: 'single 或 swarm，默认 single' },
         prompt: { type: 'string', description: 'single 模式任务提示词' },
         context_files: { type: 'array', items: { type: 'string' }, description: '工作区内安全相对路径数组（最多 16 项）' },
@@ -74,12 +79,17 @@ export const TOOLS = [
   },
   {
     name: 'gemlatch_delegate',
-    description: '准备交接目录后调度 run-gemlatch.ps1 或 run-swarm.ps1 派单；支持 dry_run=true 仅演练不触发网页。',
+    description: '网页派单或桌面文件交接。桌面默认仅排队，submitted 才表示已调用发送，status 检查产物。',
     inputSchema: {
       type: 'object',
       required: ['workdir'],
       properties: {
         workdir: { type: 'string', description: '目标工作区根目录' },
+        backend: { type:'string', enum:['web','desktop','auto'] },
+        foreground_policy: { type:'string', enum:['never','active_only','idle_only','allow'], description:'桌面默认 never，仅准备文件，禁止弹前' },
+        output_type: { type:'string', enum:['md','docx','xlsx'] },
+        model: { type:'string', enum:['氦','Neon','Carbon'] },
+        local_only: { type:'boolean', description:'为真时禁止两种云端交接' },
         mode: { type: 'string', enum: ['single', 'swarm'], description: 'single 或 swarm，默认 single' },
         prompt: { type: 'string', description: 'single 模式任务提示词' },
         context_files: { type: 'array', items: { type: 'string' }, description: '工作区内安全相对路径数组（最多 16 项）' },
@@ -154,6 +164,8 @@ async function executeTool(name, args = {}) {
     case 'gemlatch_prepare_handoff': {
       const { meta } = prepareFromOptions({
         workdir: args.workdir,
+        backend: args.backend, foregroundPolicy: args.foreground_policy, outputType: args.output_type,
+        model: args.model, localOnly: args.local_only,
         mode: args.mode,
         prompt: args.prompt || '',
         contextFiles: args.context_files || [],
@@ -169,6 +181,8 @@ async function executeTool(name, args = {}) {
     case 'gemlatch_delegate':
       return runDelegate({
         workdir: args.workdir,
+        backend: args.backend, foregroundPolicy: args.foreground_policy, outputType: args.output_type,
+        model: args.model, localOnly: args.local_only,
         mode: args.mode,
         prompt: args.prompt || '',
         contextFiles: args.context_files || [],

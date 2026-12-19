@@ -4,6 +4,13 @@ description: 允许等待的独立长文初稿（预计新增 ≥8000 字）或�
 ---
 `prepare-web.mjs` 会复用干净 `/app?hl=en` 首页或新开专用空白标签页，不覆盖旧对话；禁止 `--detach`、自动点击权限卡或盲目重复派单。High 保留复杂推导与验收；短稿、急用与局部改动直接本地处理。
 
+### 桌面任务（实验）
+
+仅在明确要求桌面交接且允许云端处理时用 CLI 的 --backend desktop。专用空目录由 AGY_DESKTOP_ROOT 指定，命名 agy-desktop-加至少四位唯一英文或数字后缀。仅指定必要的 --context-file。禁止挂载项目根、台账或敏感材料。Office 可能经 Drive。--local-only 拒绝两条云路径。
+默认 never。awaiting_user 表示已备好材料、未发送。不要擅自设置 AGY_DESKTOP_UI、唤起窗口、点击授权、改走网页或重复派单。用 wait <job_id> 或 status 按原工作区复查；artifact_verified 仍需人工或 High 内容复核。
+
+### 网页派单
+
 在当前 PowerShell 进程用 `&` 调用，数组勿经 `powershell -File` 跨进程传递。示例：
 
 ~~~powershell

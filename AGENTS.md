@@ -1,7 +1,8 @@
 # agy-kit 新接手 Agent 研发指南
 
 > 平台：Windows + Node.js 24+ + PowerShell 5.1 / 7+｜仓库：`https://github.com/wuuuuu123-32/agy-kit`｜设计详情与验收见 [UPDATE-PLAN.md](UPDATE-PLAN.md)、[ACCEPTANCE.md](ACCEPTANCE.md)、[v1.6.0 升级方案](UPDATE-PLAN-v1.6.0.md) 与 [v1.6.0 验收](ACCEPTANCE-v1.6.0.md)。
-> 当前版本：`v1.6.0-dev`（P0–P3 已联调并本机部署，新增零污染 `.gemini-handoff/` 交接 CLI/MCP 与 `agy-health.mjs` 只读体检；P4–P5 待评估）。
+> [v1.7.0 开发版](UPDATE-PLAN-v1.7.0.md) 已增加可选桌面任务。默认只准备文件，禁止自行启用 UI、弹前或重派。见 [验收边界](ACCEPTANCE-v1.7.0.md)。
+> 网页基线：`v1.6.0-dev`（P0–P3 已联调并本机部署，新增零污染 `.gemini-handoff/` 交接 CLI/MCP 与 `agy-health.mjs` 只读体检；P4–P5 待评估）。
 
 ## 一、核心设计哲学
 
@@ -44,7 +45,7 @@
 ## 四、回归测试、体检与发版流程
 
 ```powershell
-# 1) 仓库根目录运行完整回归（PS 5.1 与 pwsh 7 均须全绿，共 11 组测试）
+# 1) 仓库根目录运行完整回归（PS 5.1 与 pwsh 7 均须全绿，含桌面离线测试）
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/check.ps1
 pwsh -NoProfile -ExecutionPolicy Bypass -File tests/check.ps1
 

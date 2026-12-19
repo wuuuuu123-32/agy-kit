@@ -1,5 +1,24 @@
 # agy-kit — Antigravity 自动化套件与个人插件合集
 
+### v1.7.0 开发版 · 桌面静默交接
+
+[更新方案](UPDATE-PLAN-v1.7.0.md) · [验收流程](ACCEPTANCE-v1.7.0.md)。旧命令默认 web。以下命令在仓库根目录运行，仅用无敏感内容的合成任务。专用目录应为空且独立于工程。首次在 Gemini 任务模式手工连接该目录。
+
+~~~powershell
+$env:AGY_DESKTOP_ROOT = Join-Path $env:LOCALAPPDATA 'agy-desktop-demo'
+New-Item -ItemType Directory -Path $env:AGY_DESKTOP_ROOT -Force | Out-Null
+$cli = 'gemlatch-web/gemlatch-cli.mjs'
+$r = node $cli delegate --backend desktop --prompt '生成一份示例日程表' --output-type xlsx | ConvertFrom-Json
+$r.job.job_id
+node $cli wait $r.job.job_id --wait-ms 600000
+node $cli status $r.job.job_id
+~~~
+
+- 等待期间可在方便时自行告诉 Gemini「仅处理指定编号子目录中的 TASK.md」，将编号替换为上一步的 job_id。Gemini 不会自动消费目录。等待超时保留材料，status 随时复查。jobs 是派单台账，最新产物状态以 status 为准。read 对 Markdown 返回正文，对 Office 仅返回路径、摘要及大小。
+- 默认 never 不启动或操作 Gemini。实验策略需 AGY_DESKTOP_UI 和 --foreground-policy 同时指定相同值。active_only 要求 Gemini 已在前台，idle_only 要求至少空闲 60 秒，allow 允许弹前。后两种可能打断用户。全部拒绝还原最小化窗口、复用非空输入框，不会自动重试。send_unknown 须查原单。
+- --backend auto 在配置目录且单任务指定 docx、xlsx 或至少两份材料时选择桌面，其他情况沿用网页，Office 缺环境时拒绝。要求严格不打扰请明确使用 desktop 和 never，网页启动浏览器也可能弹窗。--local-only 在准备前拒绝云交接。--dry-run 桌面只验证输入并生成台账。
+- 每单最多 16 个工作区相对文件（单份 8 MiB，合计 16 MiB）。共享目录的任务可互见，禁止放入隐私资料。文件存放在任务子目录，未自动删除。任务交给 Gemini 后可能上传云端并经 Drive 中转。
+
 v1.6.0 演进中（P0–P3 已完成并验证，P4–P5 待评估），见 [GemLatch 0.7.2 升级方案](UPDATE-PLAN-v1.6.0.md) 与 [分阶段验收](ACCEPTANCE-v1.6.0.md)。已支持只读双路并发派单（`plan-swarm.mjs` + `run-swarm.ps1`）。
 
 围绕 **默认 High 主导 + 本地确定性脚本优先 + 按需调用 Flash / GemLatch 网页端** 的 Antigravity（AGY）省额配置与 8 个高频 Windows 插件整合库。

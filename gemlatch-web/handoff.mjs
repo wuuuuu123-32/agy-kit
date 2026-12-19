@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { randomBytes } from 'node:crypto';
+import { inspectDesktop } from './desktop.mjs';
 import net from 'node:net';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -125,7 +126,7 @@ export function resolveDefaultJobsDir(configPath = '', workdir = '') {
   return join(resolve(workdir || '.'), '.gemini-handoff', '_jobs');
 }
 
-function makeJobId() {
+export function makeJobId() {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   const stamp =
@@ -355,6 +356,7 @@ export function inspectJobStatus(jobId, jobsDir) {
   if (!meta) {
     return { ok: false, job_id: jobId, error: 'job_not_found' };
   }
+  if(meta.backend==='desktop') return inspectDesktop(meta);
   let outInfo = { exists: false, bytes: 0, mtime: null };
   if (meta.out_file && existsSync(meta.out_file)) {
     const st = statSync(meta.out_file);
@@ -381,6 +383,7 @@ export function readJobResult(jobId, jobsDir, { maxChars = 16000 } = {}) {
   if (!meta) {
     return { ok: false, job_id: jobId, error: 'job_not_found' };
   }
+  if(meta.backend==='desktop') return inspectDesktop(meta,true,maxChars);
   const limit = Math.max(100, Number(maxChars) || 16000);
   if (meta.out_file && existsSync(meta.out_file)) {
     const raw = stripBom(readFileSync(meta.out_file, 'utf8'));

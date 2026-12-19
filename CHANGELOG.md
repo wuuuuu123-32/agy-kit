@@ -1,5 +1,10 @@
 # 更新日志
 
+## v1.7.0-dev（开发中）
+
+- 保留网页默认行为。CLI / MCP 增加桌面文件交接、禁止上云开关和前台策略。桌面默认不触碰窗口，单独的 wait 命令通过文件通知等待结果。
+- 增加回执身份、文件稳定性、Office 包结构检查。自动操作窗口仍为实验功能。见 [验收记录](ACCEPTANCE-v1.7.0.md)。
+
 ## v1.6.0-dev（演进中）
 
 - **对话固定中文命名与并发防丢锁库（`scripts/conversation-title-core.mjs`、`scripts/set-conv-title.mjs`）**：

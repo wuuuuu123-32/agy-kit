@@ -1,4 +1,6 @@
 // 统一 CLI 封装：衔接 zero-pollution handoff 台账、doctor 体检与 run-gemlatch / run-swarm 派单。
+import { waitDesktop, route, prepareDesktop, sendDesktop } from './desktop.mjs';
+import { loadJobMeta, makeJobId, validateSafeRelativeFiles } from './handoff.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -82,6 +84,7 @@ function parseLastJsonLine(text) {
 }
 
 export function prepareFromOptions(opts = {}) {
+  const backend=route(opts);
   let prompt = opts.prompt || '';
   if (!prompt && opts.promptFile) {
     prompt = stripBom(readFileSync(resolve(opts.promptFile), 'utf8'));
@@ -95,6 +98,10 @@ export function prepareFromOptions(opts = {}) {
     ? resolve(opts.jobsDir)
     : resolveDefaultJobsDir(opts.configPath || '', opts.workdir || '.');
 
+  if(backend==='desktop') {
+    const meta=prepareDesktop({...opts,prompt},makeJobId(),jobsDir,validateSafeRelativeFiles(opts.contextFiles));
+    return {meta,jobsDir};
+  }
   const meta = createHandoffJob({
     workdir: opts.workdir || process.cwd(),
     prompt,
@@ -112,6 +119,13 @@ export function prepareFromOptions(opts = {}) {
 
 export function runDelegate(opts = {}) {
   const { meta, jobsDir } = prepareFromOptions(opts);
+  if(meta.backend==='desktop') {
+    if(opts.dryRun) return {ok:true,dry_run:true,job:meta};
+    updateJobMeta(meta.job_id,{status:'dispatching'},jobsDir);
+    const status=sendDesktop(meta);
+    const job=updateJobMeta(meta.job_id,{status},jobsDir);
+    return {ok:['submitted','awaiting_user'].includes(status),submitted:status==='submitted',status,job};
+  }
   const { command, preview } = buildPsCommand(meta, {
     configPath: opts.configPath ? resolveConfigPath(opts.configPath) : '',
     contextFiles: opts.contextFiles || [],
@@ -202,6 +216,12 @@ export function parseCliArgs(argv) {
     };
 
     switch (key) {
+      case 'wait-ms': opts.waitMs=Number(nextVal()); break;
+      case 'backend': opts.backend=nextVal(); break;
+      case 'foreground-policy': opts.foregroundPolicy=nextVal(); break;
+      case 'output-type': opts.outputType=nextVal(); break;
+      case 'model': opts.model=nextVal(); break;
+      case 'local-only': opts.localOnly=true; break;
       case 'config':
         opts.configPath = nextVal();
         break;
@@ -286,6 +306,7 @@ export async function runCli(argv) {
       return runDelegate(opts);
     case 'jobs':
       return { ok: true, jobs: listJobs(jobsDir, opts.limit || 20) };
+    case 'wait': return waitDesktop(loadJobMeta(positional[0],jobsDir),opts.waitMs??600000);
     case 'status': {
       const jobId = positional[0];
       if (!jobId) throw new Error('用法: status <job_id>');
@@ -297,7 +318,7 @@ export async function runCli(argv) {
       return readJobResult(jobId, jobsDir, { maxChars: opts.maxChars || 16000 });
     }
     default:
-      throw new Error('用法: gemlatch-cli.mjs <doctor|prepare|delegate|jobs|status|read> [选项]');
+      throw new Error('用法: gemlatch-cli.mjs <doctor|prepare|delegate|jobs|status|wait|read> [选项]');
   }
 }
 
