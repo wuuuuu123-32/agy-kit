@@ -4,6 +4,10 @@
 
 [未来优化方向与验收目标](FUTURE-OPTIMIZATIONS.md)
 
+### 界面负载与按需节能
+
+运行 `& ~/.gemini/config/scripts/agy-energy.ps1` 只读测量 AGY。显式使用 `-Mode Guard` 才会在两段采样均满足条件时尝试最小化后台窗口。不会常驻、修改电源设置或操作 Gemini。见 [测量、对照和恢复方法](ENERGY.md)。
+
 ### 一次定位 Git 项目中的多个符号
 
 在仓库根目录运行。安装后可将脚本路径换为 `~/.gemini/config/scripts/agy-map.mjs`。已有全局规则的用户可按需合并 [规则模板](rules/GEMINI.example.md) 的执行节奏首条。
