@@ -13,7 +13,7 @@ foreach ($p in 'core', 'full') {
     foreach ($sf in 'diagnose.ps1', 'agy-energy.ps1', 'agy-resume.mjs', 'agy-brief.mjs', 'agy-map.mjs', 'agy-health.mjs', 'page-qa.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
         Assert-True (Test-Path "$d/$p/scripts/$sf") "missing script $sf in $p"
     }
-    foreach ($bf in 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
+    foreach ($bf in 'agy-dashboard.cjs', 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
         Assert-True (Test-Path "$d/$p/scripts/bench/$bf") "missing bench script $bf in $p"
     }
     $expected = if ($p -eq 'core') { 1 } else { 8 }
@@ -37,6 +37,8 @@ node tests/tasks.mjs "$d/full/plugins/open-artifacts/scripts/tasks.mjs"
 Assert-True ($LASTEXITCODE -eq 0) 'tasks failed'
 node tests/resume.mjs "$d/full/scripts/agy-resume.mjs"
 Assert-True ($LASTEXITCODE -eq 0) 'resume failed'
+node tests/dashboard.cjs "$d/full/scripts/bench/agy-dashboard.cjs"
+Assert-True ($LASTEXITCODE -eq 0) 'dashboard failed'
 & ./tests/energy.ps1 "$d/full/scripts/agy-energy.ps1"
 node tests/brief.mjs "$d/full/scripts/agy-brief.mjs"
 Assert-True ($LASTEXITCODE -eq 0) 'agy-brief failed'
@@ -217,7 +219,7 @@ Assert-True ($diag.logStatus -eq 'ok' -and $diag.log[0] -match '中文编码') '
 'PASS diagnose.ps1 (PS5.1 + UTF-8 log)'
 
 # 7) bench scripts syntax & hook micro-bench
-foreach ($bf in 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
+foreach ($bf in 'agy-dashboard.cjs', 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
     node --check "scripts/bench/$bf"
     if ($LASTEXITCODE) { throw "syntax check failed for $bf" }
 }

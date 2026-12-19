@@ -1,0 +1,86 @@
+// 延续 agy-audit 的 UTC+8 日期、新增输入与单调用相邻匹配口径。
+'use strict';
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
+const {createInterface}=require('node:readline');
+const {createHash}=require('node:crypto');
+const alias=x=>createHash('sha256').update(x).digest('hex').slice(0,12);
+const day=t=>new Date(t+28800000).toISOString().slice(0,10);
+const valid=n=>Number.isSafeInteger(n)&&n>=0;
+const fields=['input_tokens','cache_read_tokens','output_tokens'];
+function group(){
+  return {responses:0,complete:0,input_tokens:null,cache_read_tokens:null,output_tokens:null,
+    known:[0,0,0],calls:0,matched:0,toolChars:null,estimatedToolTokens:null};
+}
+async function dashboard(root,from,until){
+  const start=s=>Date.parse(s+'T00:00:00+08:00');
+  if(!(start(from)<start(until))||day(start(from))!==from||day(start(until))!==until)throw Error('日期无效');
+  const total=group(),dims={date:new Map(),model:new Map(),session:new Map(),task:new Map()};
+  const qc={logs:0,unreadable:0,malformed:0,duplicates:0,missingTime:0};
+  for(const entry of fs.readdirSync(root,{withFileTypes:true})){
+    if(!entry.isDirectory())continue;
+    const file=path.join(root,entry.name,'.system_generated','logs','transcript_full.jsonl');
+    if(!fs.existsSync(file))continue;
+    const session=alias(entry.name),seen=new Set();
+    let task='未知',previous;
+    try{
+      const lines=createInterface({input:fs.createReadStream(file,{encoding:'utf8'}),crlfDelay:Infinity});
+      for await(const line of lines){
+        if(!line.trim())continue;
+        let r;
+        try{r=JSON.parse(line.replace(/^\uFEFF/,''));if(!r||typeof r.type!=='string')throw Error();}
+        catch{qc.malformed++;previous=null;continue;}
+        const t=Date.parse(r.created_at);
+        if(!Number.isFinite(t)){qc.missingTime++;previous=null;continue;}
+        const key=JSON.stringify([r.type,r.step_index,r.created_at]);
+        if(valid(r.step_index)&&seen.has(key)){qc.duplicates++;continue;}
+        seen.add(key);
+        if(r.type==='USER_INPUT')task=alias(entry.name+key);
+        if(r.type==='GENERIC'&&previous&&r.step_index===previous.step+1&&typeof r.content==='string'){
+          const len=Array.from(r.content).length;
+          for(const g of previous.groups){
+            g.matched++;g.toolChars=(g.toolChars??0)+len;
+            g.estimatedToolTokens=(g.estimatedToolTokens??0)+Math.ceil(len/4);
+          }
+        }
+        previous=null;
+        if(r.type!=='PLANNER_RESPONSE'||t<start(from)||t>=start(until))continue;
+        const model=typeof r.model!=='string'?'未知':/^(gemini|claude|gpt|o[1-9])[-.a-z0-9]{0,60}$/i.test(r.model)?r.model:'模型-'+alias(r.model);
+        const groups=[total];
+        for(const [dim,value] of Object.entries({date:day(t),session,task,model})){
+          if(!dims[dim].has(value))dims[dim].set(value,group());
+          groups.push(dims[dim].get(value));
+        }
+        const calls=Array.isArray(r.tool_calls)?r.tool_calls.length:0;
+        for(const g of groups){
+          g.responses++;g.calls+=calls;
+          if(fields.every(k=>valid(r[k])))g.complete++;
+          fields.forEach((k,i)=>{if(valid(r[k])){g[k]=(g[k]??0)+r[k];g.known[i]++;}});
+        }
+        if(calls===1&&valid(r.step_index))previous={step:r.step_index,groups};
+      }
+      qc.logs++;
+    }catch{qc.unreadable++;}
+  }
+  return {from,until,quota:null,qc,total,...Object.fromEntries(Object.entries(dims).map(([k,v])=>[k,Object.fromEntries([...v].sort(([a],[b])=>a.localeCompare(b)))]))};
+}
+function html(data){
+  function table(items){
+    return '<div><table><thead><tr>'+['分组','完整轮次','新增输入','缓存读取','输出','匹配工具','返回字符','估算返回 Token'].map(s=>'<th>'+s+'</th>').join('')+
+      '</tr></thead><tbody>'+Object.entries(items).map(([name,g])=>'<tr>'+[name,g.complete+'/'+g.responses,
+        ...fields.map((k,i)=>g[k]===null?'未知':g[k].toLocaleString('en-US')+' ('+g.known[i]+'/'+g.responses+')'),
+        g.matched+'/'+g.calls,g.toolChars??'未知',g.estimatedToolTokens??'未知'].map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+  }
+  return '<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>AGY · Token 用量</title>'+
+    '<style>body{font:15px/1.6 system-ui;color:#173149;background:#f3f6f7;max-width:1200px;margin:4% auto;padding:0 16px}div{overflow:auto;background:white;border-radius:12px;margin:12px 0}table{border-collapse:collapse;width:100%;white-space:nowrap}td,th{padding:10px;text-align:right;border-bottom:1px solid #e2eaee}td:first-child,th:first-child{text-align:left}th{color:#106660}summary{cursor:pointer;font-weight:bold;padding:10px 0}</style>'+
+    '<h1>AGY · Token 用量</h1>'+data.from+' 至 '+data.until+' 前（东八区） · 官方剩余额度未知'+table({'已知合计':data.total})+
+    '<p>括号为有记录轮次 / 总轮次。工具按调用时间归属，仅匹配相邻单次返回，每 4 字符粗估 1 Token，不叠加到输入。任务按最近一次用户输入划分。</p>'+
+    Object.entries({date:'日期',model:'模型',session:'会话',task:'任务'}).map(([k,v])=>'<details '+(['date','model'].includes(k)?'open':'')+'><summary>'+v+' · '+Object.keys(data[k]).length+'</summary>'+table(data[k])+'</details>').join('')+
+    '<p>全日志检查 · 读取 '+data.qc.logs+' · 无法读完 '+data.qc.unreadable+' · 损坏行 '+data.qc.malformed+' · 重复 '+data.qc.duplicates+' · 缺时间 '+data.qc.missingTime+'</p></html>';
+}
+module.exports={dashboard,html};
+if(require.main===module){
+  const args=process.argv.slice(2).filter(s=>s!=='--html');
+  dashboard(path.join(os.homedir(),'.gemini','antigravity','brain'),args[0]||day(Date.now()-6*86400000),args[1]||day(Date.now()+86400000))
+    .then(data=>console.log(process.argv.includes('--html')?html(data):JSON.stringify(data)))
+    .catch(()=>{console.error('检查日期和本地日志目录');process.exitCode=1;});
+}

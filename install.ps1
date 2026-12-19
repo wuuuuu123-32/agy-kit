@@ -27,7 +27,7 @@ foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-brief
         Copy-Item -LiteralPath $srcScript -Destination (Join-Path $scriptsDst $sf) -Force
     }
 }
-foreach ($bf in @("agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
+foreach ($bf in @("agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
     $srcBench = Join-Path $repoRoot ("scripts\bench\" + $bf)
     if (Test-Path -LiteralPath $srcBench) {
         Copy-Item -LiteralPath $srcBench -Destination (Join-Path $benchDst $bf) -Force
@@ -102,7 +102,7 @@ $requiredChecks = New-Object System.Collections.Generic.List[string]
 foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-brief.mjs", "agy-map.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
     $requiredChecks.Add((Join-Path $scriptsDst $sf))
 }
-foreach ($bf in @("agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
+foreach ($bf in @("agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
     $requiredChecks.Add((Join-Path $benchDst $bf))
 }
 if (-not $SkipGemlatch) {

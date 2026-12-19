@@ -25,3 +25,13 @@ jobs 可填交接任务号。非默认账本用 AGY_JOBS_DIR 指定。list 只�
 打开产物侧栏，展开“任务中心”，手动刷新。支持搜索、定位所在目录、勾选两个版本比较字节大小与首个差异位置（每份最多 16 MiB）。当前会话文件沿用原面板的分组与数量上限，网页按工作区过滤，桌面显示本机 AGY_DESKTOP_ROOT 对应任务。桌面回执校验包含稳定读取，Office 验证可能较慢。不会启动客户端。
 
 默认使用 GemLatch 账本，可指定 AGY_JOBS_DIR。AGY_SCRIPT_JOBS 可指向另一个可信本地目录，每个目录取最近 40 个标准 gl_日期_时间_六位小写十六进制号.json 文件。脚本写入 job_id、workdir、status 和 out_file（绝对路径）。仅在人工验收后记录 content_approved 和 sha256。该状态代表本机脚本声明，不能证明签发者身份。无目录或缺失账本可能为空。停用时收起任务中心，沿用原面板。
+
+## Token 用量
+
+PowerShell 7 下运行以下命令生成独立本地 HTML。去掉 --html 输出 JSON，默认今天及前六天，东八区，右端日期不含。Windows PowerShell 5.1 建议用 cmd 的重定向保留 UTF-8。
+
+```powershell
+node scripts/bench/agy-dashboard.cjs 2026-12-14 2026-12-21 --html > usage.html
+```
+
+按 planner 记录的新增输入、缓存、输出独立求和。未记录值显示未知，部分合计附覆盖数。任务使用最近 USER_INPUT 到下次输入之间的区间，不能据此判断业务任务完成。重复键按会话、事件类型、步骤号和时间识别。仅单工具且紧邻下一步 GENERIC 才统计返回文本，按每 4 字符约 1 Token 粗估，中文误差可能很大。导出只含汇总、模型名与匿名标识，未调用额度接口。停用后使用 agy-audit.cjs。
