@@ -6,6 +6,7 @@
  *   2. 对话产物目录增量扫描与一键 Windows 资源管理器打开
  *   3. 集成共享对话标题核心：支持状态诊断、改名、锁定、恢复与解锁
  */
+import {tasks,locate,compare} from './tasks.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -586,6 +587,12 @@ function openInExplorer(dirPath) {
 
 const TOOLS = [
   {
+    name:'app_tasks',description:'本机任务与产物，仅手动刷新、定位或比较',
+    inputSchema:{type:'object',properties:{conversationId:{type:'string'},action:{enum:['list','open','compare']},
+      keys:{type:'array',items:{type:'string'},maxItems:2}},required:['conversationId','action'],additionalProperties:false},
+    _meta:{ui:{visibility:['app']}},
+  },
+  {
     name: 'artifacts_panel',
     title: '产物文件夹',
     description: '打开「产物文件夹」可视化面板：与左侧对话列表完全同步，单目录自动打开、多目录卡片选择，并支持对话标题锁定、改名与恢复。',
@@ -717,6 +724,16 @@ const TOOLS = [
 
 async function handleToolCall(name, args = {}) {
   const t0 = performance.now();
+  if(name==='app_tasks'){
+    if(!isValidConversationId(args.conversationId))throw Error('请先选择会话');
+    const info=collectArtifacts(args.conversationId);
+    if(info.conversationId!==args.conversationId)throw Error('请重新选择会话');
+    const {rows,files}=await tasks(info);
+    let text='本机任务 '+rows.length+' 条';
+    if(args.action==='open')text='已定位 '+openInExplorer(path.dirname(locate(files,args.keys[0])));
+    if(args.action==='compare')text=compare(files,args.keys);
+    return {content:[{type:'text',text}],structuredContent:{rows,text}};
+  }
   if (name === 'artifacts_panel' || name === 'app_get_state') {
     const state = buildPanelState(args.conversationId, args.workspace);
     perfLog(`tools/call:${name}`, performance.now() - t0, `conv=${state.conversationId.slice(0, 8)} dirs=${state.dirs.length}`);

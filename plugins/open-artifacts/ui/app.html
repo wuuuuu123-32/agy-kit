@@ -319,6 +319,17 @@
   </div>
 
   <div id="status" class="status"></div>
+  <details style="margin:8px 0 14px">
+    <summary style="cursor:pointer;font-weight:600">任务中心 · 最近产物</summary>
+    <p>当前会话文件、工作区任务与本机桌面队列。按最近证据排序。</p>
+    <div class="toolbar-row">
+      <button id="tasks-load">刷新任务</button>
+      <button id="tasks-diff">比较所选版本</button>
+    </div>
+    <input id="tasks-query" placeholder="搜索任务号、状态或文件名" style="width:100%;box-sizing:border-box;margin:8px 0" />
+    <div id="tasks-result" aria-live="polite"></div>
+    <div id="tasks-list" style="max-height:360px;overflow:auto;overflow-wrap:anywhere"></div>
+  </details>
   <div id="content">
     <div class="empty">正在扫描会话产物目录…</div>
   </div>
@@ -630,7 +641,48 @@
     }
   }
 
+  let taskRows=[], taskSeq=0;
+  const taskEl=id=>document.getElementById('tasks-'+id);
+  function drawTasks(){
+    const box=taskEl('list');
+    box.textContent='';
+    const query=taskEl('query').value.trim().toLowerCase();
+    for(const r of taskRows){
+      const line=[r.source,r.state,r.id,r.name,r.at?new Date(r.at).toLocaleString():'时间未知'].filter(Boolean).join(' · ');
+      if(!line.toLowerCase().includes(query))continue;
+      const div=document.createElement('div');
+      div.style.cssText='padding:10px 0;border-bottom:1px solid #8884';
+      if(r.key){
+        const check=document.createElement('input');
+        check.type='checkbox';check.value=r.key;check.title='选择版本';
+        div.appendChild(check);
+        const open=document.createElement('button');
+        open.textContent='定位';open.onclick=()=>taskAction('open',[r.key]);
+        div.appendChild(open);
+      }
+      const label=document.createElement('span');label.textContent=' '+line;
+      div.appendChild(label);box.appendChild(div);
+    }
+    if(!box.children.length)box.textContent='没有匹配任务';
+  }
+  async function taskAction(action,keys=[]){
+    const seq=++taskSeq;
+    taskEl('result').textContent='正在核对本地记录…';
+    try{
+      const res=await callAppTool('app_tasks',{conversationId:currentData.conversationId,action,keys});
+      if(seq!==taskSeq)return;
+      taskEl('result').textContent=res.structuredContent.text;
+      if(action==='list'){taskRows=res.structuredContent.rows;drawTasks();}
+    }catch(e){if(seq===taskSeq)taskEl('result').textContent=e.message;}
+  }
+  taskEl('load').onclick=()=>taskAction('list');
+  taskEl('query').oninput=drawTasks;
+  taskEl('diff').onclick=()=>taskAction('compare',Array.from(taskEl('list').querySelectorAll('input:checked'),x=>x.value));
+
   function renderState(data, options = {}) {
+    if(currentData?.conversationId!==data.conversationId){
+      taskSeq++;taskRows=[];taskEl('list').textContent='';taskEl('result').textContent='';
+    }
     const reason = typeof options === 'string' ? options : (options.reason || 'manual');
     const allowAutoOpen = typeof options === 'boolean' ? options : Boolean(options.allowAutoOpen);
 

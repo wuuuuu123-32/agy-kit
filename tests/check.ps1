@@ -33,6 +33,8 @@ Assert-True ([IO.File]::ReadAllText($localMcp) -eq '{"mcpServers":{},"local":tru
 Assert-True ([IO.File]::ReadAllText("$noteDir/keep.md") -eq 'preserve') 'note lost on reinstall'
 '{"jsonrpc":"2.0","method":"initialize","id":7}' | node "$d/selected/plugins/personal-memory/scripts/mcp-server.mjs" | ConvertFrom-Json | ForEach-Object { Assert-True ($_.id -eq 7) 'installed plugin failed' }
 Assert-True ($LASTEXITCODE -eq 0) 'installed plugin startup'
+node tests/tasks.mjs "$d/full/plugins/open-artifacts/scripts/tasks.mjs"
+Assert-True ($LASTEXITCODE -eq 0) 'tasks failed'
 node tests/resume.mjs "$d/full/scripts/agy-resume.mjs"
 Assert-True ($LASTEXITCODE -eq 0) 'resume failed'
 & ./tests/energy.ps1 "$d/full/scripts/agy-energy.ps1"
