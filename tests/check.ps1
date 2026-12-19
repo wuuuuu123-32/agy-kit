@@ -228,9 +228,11 @@ if ($LASTEXITCODE) { throw 'conv-titles tests failed' }
 node --test tests/handoff-health.mjs
 if ($LASTEXITCODE) { throw 'handoff-health tests failed' }
 
-foreach ($script in 'dispatch-desktop.ps1','verify-office.ps1') {
+foreach ($script in 'dispatch-desktop.ps1','verify-office.ps1','isolated.ps1') {
     $text = [IO.File]::ReadAllText((Join-Path $PWD "gemlatch-web/$script"))
     $null = [scriptblock]::Create($text)
 }
 node --test tests/desktop.mjs
 if ($LASTEXITCODE) { throw 'desktop tests failed' }
+node tests/model-policy.mjs
+if ($LASTEXITCODE) { throw 'model policy tests failed' }

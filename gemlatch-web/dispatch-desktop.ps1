@@ -2,7 +2,7 @@ param(
  [Parameter(Mandatory=$true)][ValidatePattern('^gl_\d{8}_\d{6}_[a-f0-9]{6}$')][string]$Job,
  [Parameter(Mandatory=$true)][string]$Folder,
  [Parameter(Mandatory=$true)][string]$Model,
- [Parameter(Mandatory=$true)][ValidateSet('active_only','idle_only','allow')][string]$Policy
+ [Parameter(Mandatory=$true)][ValidateSet('isolated','active_only','idle_only','allow')][string]$Policy
 )
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient
@@ -14,7 +14,17 @@ public static class DesktopGuard {
   [StructLayout(LayoutKind.Sequential)] struct Last {public uint size,tick;}
   [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref Last input);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int cmd);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [StructLayout(LayoutKind.Sequential)] struct Point { public int x,y; }
+  [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr hwnd,ref Point p);
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd,int msg,IntPtr key,IntPtr point);
+  public static void Picker(IntPtr hwnd,int x,int y) {
+    var p=new Point{x=x,y=y};
+    if(!ScreenToClient(hwnd,ref p)||p.x<0||p.y<0||p.x>32767||p.y>32767) throw new InvalidOperationException();
+    var pos=new IntPtr(p.x|(p.y<<16));
+    if(!PostMessage(hwnd,513,new IntPtr(1),pos)||!PostMessage(hwnd,514,IntPtr.Zero,pos)) throw new InvalidOperationException();
+  }
   public static bool Idle() {
     var last=new Last {size=8};
     return GetLastInputInfo(ref last) && unchecked((uint)Environment.TickCount-last.tick)>=60000;
@@ -25,10 +35,19 @@ $mutex=New-Object Threading.Mutex($false,'Local\AgyKitGeminiDesktop')
 if (!$mutex.WaitOne(0)) { exit 16 }
 $attempt=$false
 try {
-  $windows=@(Get-Process -Name Gemini -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
+  $privateMode=$Policy -eq 'isolated'
+  if ($privateMode -and ![DeskCheck]::Owns([IntPtr]::Zero)) {exit 18}
+  $windows=@(Get-Process -Name Gemini -ErrorAction SilentlyContinue | Where-Object {
+    $_.MainWindowHandle -ne 0 -and (!$privateMode -or [DeskCheck]::Owns($_.MainWindowHandle))
+  })
   if ($windows.Count -ne 1) { exit 18 }
   $hw=$windows[0].MainWindowHandle
+  if ($privateMode -and [DesktopGuard]::IsIconic($hw)) {
+    [void][DesktopGuard]::ShowWindow($hw,9)
+    Start-Sleep -Milliseconds 200
+  }
   function Assert-Quiet {
+    if ($privateMode -and ![DeskCheck]::Owns($hw)) { throw 'wrong_desktop' }
     if ([DesktopGuard]::IsIconic($hw)) { throw 'minimized' }
     if ($Policy -eq 'active_only' -and [DesktopGuard]::GetForegroundWindow() -ne $hw) { throw 'inactive' }
     if ($Policy -eq 'idle_only' -and ![DesktopGuard]::Idle()) { exit 17 }
@@ -53,9 +72,15 @@ try {
     throw 'missing'
   }
   function Invoke-Control($item) {
-    $action=$item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    $action=$null
     Assert-Quiet
-    $action.Invoke()
+    if ($item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$action)) {
+      $action.Invoke()
+    } elseif ($privateMode -and $item.Current.Name -match '打开模式选择器') {
+      $rect=$item.Current.BoundingRectangle
+      if ($rect.IsEmpty) {throw 'empty'}
+      [DesktopGuard]::Picker($hw,[int]($rect.Left+$rect.Width/2),[int]($rect.Top+$rect.Height/2))
+    } else {throw 'no_invoke'}
   }
   Assert-Quiet
   $edit=Find-Control Edit '^为 Gemini 输入提示$'
@@ -69,7 +94,10 @@ try {
   Invoke-Control (Wait-Control ListItem $match)
   $chip='^'+[regex]::Escape((Split-Path $Folder -Leaf))+'$'
   $null=Wait-Control Button $chip
-  $pattern=[regex]::Escape($Model)
+  if ($Model -eq 'KeepLight') {
+    $Model=if (Find-Control Button '打开模式选择器.*(氦|Helium)') {'氦'} else {'Neon'}
+  }
+  $pattern=if ($Model -eq '氦') {'(氦|Helium)'} else {[regex]::Escape($Model)}
   if (!(Find-Control Button ("打开模式选择器.*"+$pattern))) {
     Invoke-Control (Wait-Control Button '打开模式选择器')
     Invoke-Control (Wait-Control RadioButton $pattern)
@@ -86,6 +114,7 @@ try {
   Assert-Quiet
   $attempt=$true
   $action.Invoke()
+  if ($privateMode) {exit 42}
   'SENT'
 } catch {
   if ($attempt) { exit 19 }

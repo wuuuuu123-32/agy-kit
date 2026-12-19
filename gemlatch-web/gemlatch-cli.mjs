@@ -1,5 +1,6 @@
 // 统一 CLI 封装：衔接 zero-pollution handoff 台账、doctor 体检与 run-gemlatch / run-swarm 派单。
-import { waitDesktop, route, prepareDesktop, sendDesktop } from './desktop.mjs';
+import { modelPlan,calibration } from './model-policy.mjs';
+import { isolatedControl, waitDesktop, route, prepareDesktop, sendDesktop } from './desktop.mjs';
 import { loadJobMeta, makeJobId, validateSafeRelativeFiles } from './handoff.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -97,12 +98,14 @@ export function prepareFromOptions(opts = {}) {
   const jobsDir = opts.jobsDir
     ? resolve(opts.jobsDir)
     : resolveDefaultJobsDir(opts.configPath || '', opts.workdir || '.');
+  const selection=modelPlan({...opts,prompt,tasks,model:opts.model || opts.webModel},backend);
 
   if(backend==='desktop') {
-    const meta=prepareDesktop({...opts,prompt},makeJobId(),jobsDir,validateSafeRelativeFiles(opts.contextFiles));
+    const meta=prepareDesktop({...opts,prompt,selection},makeJobId(),jobsDir,validateSafeRelativeFiles(opts.contextFiles));
     return {meta,jobsDir};
   }
   const meta = createHandoffJob({
+    selection,
     workdir: opts.workdir || process.cwd(),
     prompt,
     contextFiles: opts.contextFiles || [],
@@ -122,8 +125,9 @@ export function runDelegate(opts = {}) {
   if(meta.backend==='desktop') {
     if(opts.dryRun) return {ok:true,dry_run:true,job:meta};
     updateJobMeta(meta.job_id,{status:'dispatching'},jobsDir);
+    const start=performance.now();
     const status=sendDesktop(meta);
-    const job=updateJobMeta(meta.job_id,{status},jobsDir);
+    const job=updateJobMeta(meta.job_id,{status,duration_ms:Math.round(performance.now()-start)},jobsDir);
     return {ok:['submitted','awaiting_user'].includes(status),submitted:status==='submitted',status,job};
   }
   const { command, preview } = buildPsCommand(meta, {
@@ -131,7 +135,7 @@ export function runDelegate(opts = {}) {
     contextFiles: opts.contextFiles || [],
     minChars: opts.minChars,
     requiredSection: opts.requiredSection || [],
-    webModel: opts.webModel || (meta.mode === 'single' ? 'Neon' : ''),
+    webModel: meta.model_sticky ? 'KeepLight' : meta.model,
     keepChat: Boolean(opts.keepChat),
     allowTextSentinel: Boolean(opts.allowTextSentinel),
     noStopOnError: Boolean(opts.noStopOnError),
@@ -296,6 +300,11 @@ export async function runCli(argv) {
     : resolveDefaultJobsDir(opts.configPath || '', opts.workdir || '.');
 
   switch (command) {
+    case 'isolated': return isolatedControl(positional[0]);
+    case 'calibrate': {
+      const pairs=JSON.parse(stripBom(readFileSync(positional[0],'utf8')));
+      return {ok:true,net_ms:calibration(pairs),pairs:pairs.length};
+    }
     case 'doctor':
       return await runDoctor({ configPath: opts.configPath || '' });
     case 'prepare': {
@@ -318,7 +327,7 @@ export async function runCli(argv) {
       return readJobResult(jobId, jobsDir, { maxChars: opts.maxChars || 16000 });
     }
     default:
-      throw new Error('用法: gemlatch-cli.mjs <doctor|prepare|delegate|jobs|status|wait|read> [选项]');
+      throw new Error('用法: gemlatch-cli.mjs <doctor|calibrate|prepare|delegate|jobs|status|wait|read> [选项]');
   }
 }
 

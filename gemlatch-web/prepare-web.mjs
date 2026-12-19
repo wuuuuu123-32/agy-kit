@@ -1,12 +1,22 @@
 // Ensures debug Chrome (CDP 9222) has a clean English Gemini Web chat (?hl=en)
-// with model = 4 Neon and Thinking level = High, opening a dedicated new tab if needed.
+// 模型由轻量规则或显式参数决定，思考等级始终独立核验。
+import { readFileSync } from 'node:fs';
+import { modelPlan } from './model-policy.mjs';
 const args = process.argv.slice(2);
 let cdpPort = '9222';
 let timeoutMs = 35000;
+const arg=(k,d)=>args.includes(k)?args[args.indexOf(k)+1]:d;
+const requested=arg('--model','Neon');
+const plan=requested==='KeepLight'?{sticky:true,model:'Neon'}:modelPlan({
+  prompt:requested.toLowerCase()==='auto'?readFileSync(0,'utf8').trim():'',
+  model:requested,contextFiles:{length:Number(arg('--inputs',0))},minChars:Number(arg('--min-chars',0))
+},'web');
 const skipNav = args.includes('--no-nav');
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--timeout-ms' && args[i + 1]) {
     timeoutMs = Math.max(5000, Number(args[i + 1]) || 35000);
+    i++;
+  } else if (['--inputs','--model','--min-chars'].includes(args[i])) {
     i++;
   } else if (!args[i].startsWith('-') && /^\d+$/.test(args[i])) {
     cdpPort = args[i];
@@ -94,7 +104,7 @@ async function main() {
   };
 
   try {
-    await send('Page.bringToFront', {}, 3000).catch(() => {});
+    // 后台准备不主动激活页面。
 
     const isCleanEn = CLEAN_EN_RE.test(tab.url || '');
     if (!skipNav && !createdTab && !isCleanEn) {
@@ -102,7 +112,7 @@ async function main() {
       await sleep(3000);
     }
 
-    const findBtnJs = `[...document.querySelectorAll('button')].find(x => x.offsetParent !== null && (/Hydrogen|Neon|Carbon|Auto/i.test((x.innerText||'').trim()) || /Open mode picker/i.test(x.getAttribute('aria-label')||'')))`;
+    const findBtnJs = `[...document.querySelectorAll('button')].find(x => x.offsetParent !== null && (/Hydrogen|Helium|Neon|Carbon|Auto/i.test((x.innerText||'').trim()) || /Open mode picker/i.test(x.getAttribute('aria-label')||'')))`;
 
     let btnText = '';
     for (let i = 0; i < 20; i++) {
@@ -120,26 +130,32 @@ async function main() {
       process.exit(2);
     }
 
+    const target=plan.sticky && /\bHelium\b/i.test(btnText)?'Helium':plan.model;
+    const selected=new RegExp('\\b'+target+'\\b','i');
+    if(selected.test(btnText) && /\bHigh\b/i.test(btnText) && !/\b(Low|Medium|Auto)\b/i.test(btnText)){
+      console.log(JSON.stringify({ok:true,tab_id:tab.id,created_tab:createdTab,model:target,high_confirmed:true,thinking:'ALREADY_HIGH'}));
+      return;
+    }
     await evalJs(`(() => {
       const b = ${findBtnJs};
       if (b) b.click();
     })()`);
     await sleep(600);
 
-    const neonChecked = await evalJs(`(() => {
-      const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => /Neon/i.test(e.innerText||''));
+    const modelChecked = await evalJs(`(() => {
+      const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => /\\b${target}\\b/i.test(e.innerText||''));
       if (!el) return 'MISSING';
       const c = el.getAttribute('aria-checked') || el.getAttribute('aria-selected') || '';
       if (c !== 'true') el.click();
-      return c === 'true' ? 'ALREADY_NEON' : 'SWITCHED_NEON';
+      return c === 'true' ? 'ALREADY_MODEL' : 'SWITCHED_MODEL';
     })()`);
 
-    if (neonChecked === 'MISSING') {
-      console.log(JSON.stringify({ ok: false, reason: 'model_option_missing', target: 'Neon' }));
+    if (modelChecked === 'MISSING') {
+      console.log(JSON.stringify({ ok: false, reason: 'model_option_missing', target }));
       process.exit(3);
     }
 
-    if (neonChecked === 'SWITCHED_NEON') {
+    if (modelChecked === 'SWITCHED_MODEL') {
       await sleep(800);
       await evalJs(`(() => {
         const b = ${findBtnJs};
@@ -155,7 +171,7 @@ async function main() {
     await sleep(600);
 
     const highRes = await evalJs(`(() => {
-      const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => /High/i.test(e.innerText||''));
+      const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => e.getClientRects().length && /^High\\b/i.test((e.innerText||'').trim()));
       if (!el) return 'MISSING';
       const c = el.getAttribute('aria-checked') || el.getAttribute('aria-selected') || '';
       if (c !== 'true') el.click();
@@ -178,7 +194,7 @@ async function main() {
       })`)) || '{}'
     );
 
-    if (!/Neon/i.test(finalInfo.btn || '')) {
+    if (!selected.test(finalInfo.btn || '')) {
       console.log(JSON.stringify({ ok: false, reason: 'model_not_confirmed', btn: finalInfo.btn || '' }));
       process.exit(3);
     }
@@ -187,7 +203,7 @@ async function main() {
     await sleep(600);
     await evalJs("Array.from(document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')).find(e=>/Thinking level/i.test(e.innerText))?.click()");
     await sleep(600);
-    const highConfirmed = await evalJs("Array.from(document.querySelectorAll('[aria-checked=true],[aria-selected=true]')).some(e=>/High/i.test(e.innerText))");
+    const highConfirmed = await evalJs("Array.from(document.querySelectorAll('[aria-checked=true],[aria-selected=true]')).some(e=>e.getClientRects().length && /^High\\b/i.test(e.innerText.trim()))");
     await evalJs('document.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true})); document.body.click();');
     if (!highConfirmed) {
       console.log(JSON.stringify({ ok: false, reason: 'high_not_confirmed' }));
@@ -198,7 +214,7 @@ async function main() {
       ok: true,
       tab_id: tab.id || '',
       created_tab: createdTab,
-      neon: neonChecked,
+      model: target, high_confirmed: true, selection: modelChecked,
       thinking: highRes,
       ...finalInfo
     }));

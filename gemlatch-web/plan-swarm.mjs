@@ -1,5 +1,6 @@
 // 仅生成只读清单，不打开网页，不发起委派。
 import { readFileSync, writeFileSync } from 'node:fs';
+import { modelPlan } from './model-policy.mjs';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
@@ -39,7 +40,8 @@ export function plan(tasks, parallel=1) {
     if (cleanContextFiles !== undefined) row.context_files = cleanContextFiles;
     return row;
   });
-  return {batch_id:'agy_'+randomUUID().replaceAll('-',''),stop_on_error:true,
+  const selection=modelPlan({tasks:rows.map(t=>({prompt:t.prompt,context_files:t.context_files,depends_on:t.depends_on}))},'web');
+  return {defaults:{web_model:selection.model},batch_id:'agy_'+randomUUID().replaceAll('-',''),stop_on_error:true,
     max_parallel:Math.min(parallel,rows.length),tasks:rows};
 }
 

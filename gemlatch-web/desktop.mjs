@@ -13,19 +13,19 @@ export function route(o) {
   check(!o.localOnly,'local_only 禁止云端派单');
   const backend = o.backend ?? 'web';
   const policy = o.foregroundPolicy ?? 'never';
-  check(['web','auto','desktop'].includes(backend) && ['never','active_only','idle_only','allow'].includes(policy),'无效的后端或前台策略');
+  check(['web','auto','desktop'].includes(backend) && ['never','isolated','active_only','idle_only','allow'].includes(policy),'无效的后端或前台策略');
   check(formats.includes(o.outputType ?? 'md'),'不支持该交付类型');
   const office = ['docx','xlsx'].includes(o.outputType);
   const desktop = backend === 'desktop' || (backend === 'auto' && !o.tasks && o.mode !== 'swarm' &&
     process.env.AGY_DESKTOP_ROOT && (office || o.contextFiles?.length >= 2));
   if (!desktop) {
-    check(!office && !o.model,'指定格式或模型需要可用的桌面后端');
+    check(!office,'指定格式或模型需要可用的桌面后端');
     return 'web';
   }
   check(!o.tasks && (!o.mode || o.mode==='single') && !o.tasksFile && !o.outFile &&
     !o.webModel && !o.minChars && !o.requiredSection?.length && !o.allowTextSentinel &&
     (!o.maxParallel || o.maxParallel===1),'桌面仅支持单任务、独立输出目录，不能混用网页参数');
-  check(['氦','Neon','Carbon'].includes(o.model ?? 'Neon'),'不支持该模型');
+  check(['auto','Helium','氦','Neon','Carbon'].includes(o.model ?? 'Neon'),'不支持该模型');
   return 'desktop';
 }
 
@@ -71,7 +71,8 @@ export function prepareDesktop(o, id, jobsDir, paths) {
     '任务',o.prompt,'不得修改输入。将结果写入 output/'+output+'，文件关闭后最后写入 DONE.json，内容严格为',receipt].join('\n');
   const meta={job_id:id,backend:'desktop',mode:'single',status:o.dryRun?'dry_run':'prepared',
     handoff_dir:dir,task_file:join(dir,'TASK.md'),out_file:join(dir,'output',output),
-    receipt_hash:digest(token),model:o.model??'Neon',foreground_policy:o.foregroundPolicy??'never',
+    receipt_hash:digest(token),model:o.selection.model,model_reason:o.selection.reason,model_sticky:o.selection.sticky,
+    thinking:'not_exposed',foreground_policy:o.foregroundPolicy??(process.env.AGY_DESKTOP_UI==='isolated'?'isolated':'never'),
     context_files_count:paths.length,created_at:new Date().toISOString(),updated_at:new Date().toISOString()};
   mkdirSync(jobsDir,{recursive:true});
   if(!o.dryRun){
@@ -90,11 +91,24 @@ function ps(script,args) {
       Buffer.from("$argv=[string[]]($env:AGY_PS_ARGS | ConvertFrom-Json); & ([scriptblock]::Create([IO.File]::ReadAllText($env:AGY_PS_ENTRY))) @argv",'utf16le').toString('base64')],
     {env:{...process.env,AGY_PS_ENTRY:join(here,script),AGY_PS_ARGS:JSON.stringify(args)},windowsHide:true,timeout:25000,encoding:'utf8'});
 }
+function privateHost(action,args=[]) {
+  return spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+    join(here,'isolated.ps1'),action],{windowsHide:true,timeout:30000,encoding:'utf8',
+    env:{...process.env,AGY_PRIVATE_ARGS:JSON.stringify(args)}});
+}
+export function isolatedControl(action) {
+  if(!['probe','start'].includes(action)) throw Error('仅支持 probe 或 start');
+  const r=privateHost(action);
+  const ok=r.status===0 && r.stdout.trim()===(action==='probe'?'PROBE_OK':'START_REQUESTED');
+  return {ok,status:ok?r.stdout.trim():r.status===16?'instance_or_lock_busy':'isolation_unavailable'};
+}
 export function sendDesktop(meta) {
   // 仅本机进程环境能放开窗口操作，模型传参不能独自解除静默。
   if(meta.foreground_policy==='never' || process.env.AGY_DESKTOP_UI !== meta.foreground_policy)
     return 'awaiting_user';
-  const r=ps('dispatch-desktop.ps1',[meta.job_id,dirname(meta.handoff_dir),meta.model,meta.foreground_policy]);
+  const model=meta.model_sticky?'KeepLight':meta.model==='Helium'?'氦':meta.model;
+  const args=[meta.job_id,dirname(meta.handoff_dir),model,meta.foreground_policy];
+  const r=meta.foreground_policy==='isolated'?privateHost('dispatch',args):ps('dispatch-desktop.ps1',args);
   return r.status===0 && r.stdout.trim()==='SENT'?'submitted':
     r.status===17?'not_idle':r.status===16?'busy':r.status===18?'not_ready':'send_unknown';
 }

@@ -118,6 +118,12 @@ function Test-SwarmManifest {
     if ($null -eq $m -or $null -eq $m.tasks) {
         return @{ ok = $false; detail = "missing tasks array" }
     }
+    if ($null -ne $m.defaults) {
+        $keys = @($m.defaults.PSObject.Properties.Name)
+        if ($keys.Count -ne 1 -or $keys[0] -cne 'web_model' -or !($m.defaults.web_model -is [string]) -or $m.defaults.web_model -cnotin @('Helium','Neon','Carbon')) {
+            return @{ ok = $false; detail = "invalid defaults" }
+        }
+    }
     $tasks = @($m.tasks)
     if ($tasks.Count -lt 1 -or $tasks.Count -gt 8) {
         return @{ ok = $false; detail = "tasks count must be between 1 and 8" }

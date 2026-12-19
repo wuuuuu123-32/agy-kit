@@ -9,7 +9,7 @@ param(
     [string[]]$ContextFile = @(),
     [string[]]$Attach = @(),
     [switch]$AttachAny,
-    [string]$WebModel = "Neon",
+    [string]$WebModel = "auto",
     [string]$Mention = "",
     [int]$TimeoutSec = 300,
     [int]$Port = 0,
@@ -355,7 +355,8 @@ try {
         }
         $prepBudgetMs = [Math]::Min(35000, [Math]::Max(8000, ($remBeforePrep - 25) * 1000))
         $ErrorActionPreference = "Continue"
-        $prepRaw = (& node $prepareScript $CdpPort --timeout-ms $prepBudgetMs 2>&1) -join "`n"
+        $routeText = if ($WebModel -eq 'auto') { $Prompt.Substring(0, [Math]::Min(1801, $Prompt.Length)) } else { '' }
+        $prepRaw = ($routeText | & node $prepareScript $CdpPort --timeout-ms $prepBudgetMs --model $WebModel --inputs $normalizedContextFiles.Count --min-chars $MinChars 2>&1) -join "`n"
         $prepExit = $LASTEXITCODE
         $ErrorActionPreference = "Stop"
         if ($prepExit -ne 0) {
@@ -364,6 +365,12 @@ try {
             exit 13
         }
 
+        $prepared = $prepRaw | ConvertFrom-Json
+        if (!$prepared.ok -or $prepared.model -notin @('Neon','Helium','Carbon') -or !$prepared.high_confirmed) {
+            Write-Output (Write-ShortJson -Ok:$false -ExitCode 13 -Status "model_unverified")
+            exit 13
+        }
+        $WebModel = $prepared.model
         $beforeChatIds = Get-CdpChatIds -CdpPort $CdpPort
 
         if ($OutFile) {
@@ -373,6 +380,8 @@ try {
         [System.IO.File]::WriteAllText($taskSpecFile, $Prompt, (New-Object System.Text.UTF8Encoding($false)))
 
         $metaRecord = [ordered]@{
+            selected_model   = $WebModel
+            thinking_level   = 'High'
             run_id           = $tsTag
             out_file         = if ($OutFile) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile) } else { "" }
             min_chars        = $MinChars

@@ -279,6 +279,8 @@ export function createHandoffJob(opts = {}) {
   const nowIso = new Date().toISOString();
   const meta = {
     job_id: jobId,
+    ...(opts.selection?{model:opts.selection.model,model_reason:opts.selection.reason,model_sticky:opts.selection.sticky,
+      thinking:mode==='swarm'?'client_managed':'High'}:{}),
     mode,
     workdir: workRoot,
     handoff_dir: handoffDir,
