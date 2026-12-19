@@ -1,5 +1,7 @@
 # agy-kit — Antigravity 自动化套件与个人插件合集
 
+[v1.8.0 更新方案](UPDATE-PLAN-v1.8.0.md) · [分阶段验收](ACCEPTANCE-v1.8.0.md)
+
 [同用户原生任务接力与实测](NATIVE-RELAY-v1.7.md) 支持一次显式启动后通过本地文件夹静默续单。新队列默认不限制单数，依赖原生任务仍在执行。用 `relay status` 查文件活动，只有本机显式设置 `AGY_RELAY_RESTART=idle` 才允许新单触发空闲恢复，禁止盲目重派。
 
 [未来优化方向与验收目标](FUTURE-OPTIMIZATIONS.md)

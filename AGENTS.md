@@ -1,5 +1,7 @@
 # agy-kit 新接手 Agent 研发指南
 
+[v1.8.0 更新方案](UPDATE-PLAN-v1.8.0.md) · [分阶段验收](ACCEPTANCE-v1.8.0.md)
+
 [同用户原生任务接力与实测](NATIVE-RELAY-v1.7.md) 支持一次显式启动后通过本地文件夹静默续单。新队列默认不限制单数，依赖原生任务仍在执行。用 `relay status` 查文件活动，只有本机显式设置 `AGY_RELAY_RESTART=idle` 才允许新单触发空闲恢复，禁止盲目重派。
 
 > 平台：Windows + Node.js 24+ + PowerShell 5.1 / 7+｜仓库：`https://github.com/wuuuuu123-32/agy-kit`｜设计详情与验收见 [UPDATE-PLAN.md](UPDATE-PLAN.md)、[ACCEPTANCE.md](ACCEPTANCE.md)、[v1.6.0 升级方案](UPDATE-PLAN-v1.6.0.md) 与 [v1.6.0 验收](ACCEPTANCE-v1.6.0.md)。
