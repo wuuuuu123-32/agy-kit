@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readdirSync, renameSync, watch, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { openSync, closeSync, fstatSync, readSync, readdirSync, renameSync, watch, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve, relative, isAbsolute } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -158,7 +158,7 @@ export async function waitDesktop(meta,ms) {
       debounce=setTimeout(()=>probe(),500);
     });
     watcher.on('error',()=>finish(null,Error('监听失败，保留任务供 status 复查')));
-    if(meta.status==='queued'){
+    if(['restart_pending','queued'].includes(meta.status)){
       try{
         control=watch(dirname(meta.handoff_dir),(_,name)=>{
           if(!name || /^(STOP|EXIT\.json)$/i.test(name)) probe();
@@ -173,13 +173,16 @@ export async function waitDesktop(meta,ms) {
 
 export function inspectDesktop(meta,read=false,limit=16000) {
   const info={...meta,ok:true,ready:false};
-  if(!['queued','submitted','send_unknown','dispatching','awaiting_user','prepared','not_ready','not_idle','busy'].includes(meta.status)) return read?{...info,ok:false}:info;
+  if(!['restart_pending','queued','submitted','send_unknown','dispatching','awaiting_user','prepared','not_ready','not_idle','busy'].includes(meta.status)) return read?{...info,ok:false}:info;
   const dir=meta.handoff_dir, path=meta.out_file;
   const done=join(dir,'DONE.json');
   try {
     check(basename(dir)===meta.job_id && within(dir,path) && plain(dir).isDirectory(),'目录不符');
-    if(meta.status==='queued' && !existsSync(done)){
-      const stopped=existsSync(join(dirname(dir),'STOP')) || existsSync(join(dirname(dir),'EXIT.json'));
+    if(['restart_pending','queued'].includes(meta.status) && !existsSync(done)){
+      const base=dirname(dir);
+      const restarting=existsSync(join(base,'RESTART.json'));
+      const stopped=existsSync(join(base,'STOP')) || (!restarting && existsSync(join(base,'EXIT.json')));
+      if(restarting && !stopped) return {...info,ok:!read,status:Date.now()-plain(join(base,'RESTART.json')).mtimeMs>660000?'needs_review':'restart_pending'};
       return {...info,ok:!read && !stopped,relay_stopped:stopped,status:stopped?'needs_review':'queued'};
     }
     if(!existsSync(done)) return {...info,ok:!read,status:Date.now()-Date.parse(meta.updated_at)>600000?'needs_review':meta.status};
@@ -217,7 +220,8 @@ function relayState(root) {
 }
 function checkRelayOpen(root) {
   const state=relayState(root);
-  check(!existsSync(join(root,'STOP')) && !existsSync(join(root,'EXIT.json')) && (!state.limit || state.jobs.length<state.limit),'接力已停止或已满');
+  check(!existsSync(join(root,'RESTART.json')),'重启正在等待空闲或需要复核，先查看 relay status');
+  check(!existsSync(join(root,'STOP')) && (!existsSync(join(root,'EXIT.json')) || canRestart(root,state)) && (!state.limit || state.jobs.length<state.limit),'接力已停止或已满');
   const armed=join(root,'ARMED');
   if(state.limit && existsSync(armed)){
     check(Date.now()-plain(armed).mtimeMs<600000,'启动已超过十分钟，请检查原任务');
@@ -231,7 +235,9 @@ function checkRelayOpen(root) {
 function publishRelay(meta) {
   const root=relayRoot();
   check(resolve(dirname(meta.handoff_dir))===root,'本轮目录不符');
-  const {jobs}=checkRelayOpen(root);
+  const state=checkRelayOpen(root);
+  const {jobs}=state;
+  const reason=restartReason(root,state);
   const target=join(root,'READY-'+meta.job_id+'.json');
   check(!existsSync(target),'禁止重发');
   // 独占编号，冲突或崩溃时不得覆盖上一单。
@@ -240,6 +246,15 @@ function publishRelay(meta) {
   const temp=join(meta.handoff_dir,'publishing');
   writeFileSync(temp,JSON.stringify({job_id:meta.job_id}),{flag:'wx'});
   renameSync(temp,target);
+  if(reason){
+    writeFileSync(join(root,'RESTART.json'),JSON.stringify({id:meta.job_id,slot:jobs.length+1,reason}),{flag:'wx'});
+    const child=spawn(process.execPath,[fileURLToPath(import.meta.url),'resume',meta.job_id],{
+      detached:true,windowsHide:true,stdio:'ignore'
+    });
+    child.on('error',()=>{}); // 保留独占记录，不重复派单
+    child.unref();
+    return 'restart_pending';
+  }
   return 'queued';
 }
 export function relayControl(action) {
@@ -288,10 +303,79 @@ function relayStatus(root) {
     if(observe(join(dir,'DONE.json')))receipts++;
   }
   const age=latest?Math.max(0,Math.ceil((Date.now()-latest)/1000)):null;
-  const status=existsSync(join(root,'EXIT.json'))?'ended':
-    existsSync(join(root,'STOP'))?'stop_requested':
+  const lock=join(root,'RESTART.json');
+  const status=existsSync(join(root,'STOP')) && (!existsSync(join(root,'EXIT.json')) || existsSync(lock))?'stop_requested':
+    existsSync(lock)?(Date.now()-plain(lock).mtimeMs>660000?'needs_review':'restart_pending'):
+    existsSync(join(root,'EXIT.json'))?'ended':
     limit && receipts>=limit?'limit_reached':
     !existsSync(join(root,'ARMED'))?'not_started':
     age===null?'unconfirmed':age>120?'stale':'recent_activity';
   return {ok:true,status,limit,total:jobs.length,receipts,pending:jobs.length-receipts,last_activity_sec:age};
+}
+
+function canRestart(root,state) {
+  return process.env.AGY_RELAY_RESTART==='idle' && !state.limit && state.jobs.length>0 &&
+    existsSync(join(root,'ARMED')) && !existsSync(join(root,'STOP'));
+}
+function connectorTail(){
+  let fd;
+  try {
+    fd=openSync(join(process.env.LOCALAPPDATA,'Google','Gemini','logs','gemini.log'),'r');
+    const size=fstatSync(fd).size, buf=Buffer.alloc(Math.min(size,512*1024));
+    readSync(fd,buf,0,buf.length,size-buf.length);
+    return buf.toString('utf8');
+  }catch{return '';}finally{if(fd!==undefined)closeSync(fd);}
+}
+export function restartReason(root,state,log=connectorTail){
+  if(!canRestart(root,state))return null;
+  const exit=join(root,'EXIT.json');
+  if(existsSync(exit)){
+    const v=JSON.parse(file(exit,4096).toString().replace(/^\uFEFF/,''));
+    check(v && typeof v==='object' && !Array.isArray(v),'退出标记异常');
+    return 'exit';
+  }
+  const paths=['ARMED','PULSE.json','RESUMED',...state.jobs.map(n=>join(n.slice(6,-5),'DONE.json'))];
+  let last=0;
+  for(const name of paths){
+    const path=join(root,name);
+    if(existsSync(path))last=Math.max(last,plain(path).mtimeMs);
+  }
+  const event=[...log().matchAll(/^\[([^\]]+)\].*?Published desired session set to connector; count: (\d+)\s*$/gm)].at(-1);
+  if(event && event[2]==='0' && Date.parse(event[1])>last && Date.now()-Date.parse(event[1])>5000)return 'connector_idle';
+  return null;
+}
+
+// 仅新单启动一个短期等待进程。异常或超时保留独占文件，不自动重复发送。
+export async function resumeRelay(id,dispatch=ps){
+  const root=relayRoot(), folder=dirname(root), lock=join(root,'RESTART.json');
+  const req=JSON.parse(file(lock,1024));
+  check(/^gl_\d{8}_\d{6}_[a-f0-9]{6}$/.test(id) && req.id===id && Number.isSafeInteger(req.slot) && req.slot>1,'重启任务不符');
+  check(/^agy-desktop-[a-z0-9_-]{4,}$/i.test(basename(folder)) && plain(folder).isDirectory(),'需要专用父目录');
+  const slot=JSON.parse(file(join(root,'slot-'+req.slot+'.json'),1024));
+  check(slot.job_id===id && ['Helium','Neon','Carbon'].includes(slot.model),'队列序号异常');
+  const state=relayState(root);
+  check(state.jobs.includes('READY-'+id+'.json') && canRestart(root,state),'重启已取消');
+  const claim=join(root,'resume-'+id);
+  writeFileSync(claim,'claimed',{flag:'wx'});
+  const deadline=plain(lock).mtimeMs+600000;
+  while(Date.now()<deadline){
+    if(existsSync(join(root,'STOP')))return 'stopped';
+    if(existsSync(join(root,id,'DONE.json')) || !restartReason(root,state)){
+      renameSync(lock,claim+'.cancelled');
+      return 'cancelled';
+    }
+    const r=dispatch('dispatch-desktop.ps1',[id,folder,slot.model==='Helium'?'氦':slot.model,'relay',basename(root),'0',String(req.slot)]);
+    if(r.status===17){await new Promise(done=>setTimeout(done,10000));continue;}
+    if(r.status!==0 || r.stdout.trim()!=='SENT'){
+      writeFileSync(join(root,'STOP'),'review',{flag:'wx'});
+      return 'needs_review';
+    }
+    writeFileSync(join(root,'RESUMED'),id,{flag:'a'});
+    renameSync(lock,claim+'.sent');
+    return 'restarted';
+  }
+  return 'needs_review';
+}
+if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url) && process.argv[2]==='resume'){
+  resumeRelay(process.argv[3]).catch(()=>{process.exitCode=1;});
 }

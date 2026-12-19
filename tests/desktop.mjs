@@ -6,13 +6,14 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { runDelegate,runCli } from '../gemlatch-web/gemlatch-cli.mjs';
 import { inspectJobStatus,readJobResult } from '../gemlatch-web/handoff.mjs';
-import { sendDesktop, route } from '../gemlatch-web/desktop.mjs';
+import { sendDesktop, route, resumeRelay, restartReason } from '../gemlatch-web/desktop.mjs';
 import { handleRequest } from '../gemlatch-web/mcp-server.mjs';
 
 const tmp=mkdtempSync(join(tmpdir(),'agy-quiet-'));
 const workdir=join(tmp,'工作 区'), jobsDir=join(tmp,'jobs'),root=join(tmp,'agy-desktop-test');
 process.env.AGY_DESKTOP_ROOT=root;
 delete process.env.AGY_DESKTOP_UI;
+delete process.env.AGY_RELAY_RESTART;
 delete process.env.AGY_RELAY_ARM;
 for(const p of [workdir,root]) mkdirSync(p);
 test.after(()=>rmSync(tmp,{recursive:true,force:true,maxRetries:3}));
@@ -190,6 +191,62 @@ test('持续接力跨过旧时限与单数上限，状态仅反映文件活动�
   }finally{
     for(const key of ['AGY_DESKTOP_ROOT','AGY_DESKTOP_UI','AGY_RELAY_LIMIT','AGY_RELAY_ARM']){
       if(original[key]===undefined) delete process.env[key];else process.env[key]=original[key];
+    }
+  }
+});
+
+test('意外退出后新单只重启一次，主动停止优先，缺失心跳不构成退出证据',async()=>{
+  const original={...process.env};
+  try{
+    for(const mode of ['success','unknown','stop']){
+      const round=join(root,'agy-desktop-recovery-'+mode);
+      mkdirSync(round);
+      process.env.AGY_DESKTOP_ROOT=round;
+      process.env.AGY_DESKTOP_UI='relay';
+      delete process.env.AGY_RELAY_LIMIT;
+      delete process.env.AGY_RELAY_RESTART;
+      await runCli(['relay','init']);
+      const a=runDelegate(opts).job,b=runDelegate(opts).job;
+      const state={limit:0,jobs:[a,b].map(j=>'READY-'+j.job_id+'.json')};
+      const armed=join(round,'ARMED');
+      writeFileSync(armed,a.job_id);
+      const past=new Date(Date.now()-86400000);
+      utimesSync(armed,past,past);
+      process.env.AGY_RELAY_RESTART='idle';
+      const line='['+new Date(Date.now()-300000).toISOString()+'] [connector_ipc] Published desired session set to connector; count: ';
+      assert.equal(restartReason(round,state,()=>''),null);
+      assert.equal(restartReason(round,state,()=>line+'0'),'connector_idle');
+      assert.equal(restartReason(round,state,()=>line+'0\n'+line+'1'),null);
+      writeFileSync(join(round,'PULSE.json'),'1');
+      assert.equal(restartReason(round,state,()=>line+'0'),null);
+      const exit=join(round,'EXIT.json');
+      writeFileSync(exit,'{}');
+      assert.equal(restartReason(round,state),'exit');
+      writeFileSync(join(round,'RESTART.json'),JSON.stringify({id:b.job_id,slot:2}));
+      assert.throws(()=>runDelegate(opts));
+      if(mode==='stop'){
+        await runCli(['relay','stop']);
+        assert.equal(restartReason(round,state),null);
+        await assert.rejects(resumeRelay(b.job_id,()=>assert.fail()));
+        continue;
+      }
+      let calls=0;
+      const fake=(script,args)=>{
+        calls++;
+        assert.equal(args[0],b.job_id);
+        assert.equal(args[6],'2');
+        rmSync(exit);
+        return mode==='success'?{status:0,stdout:'SENT'}:{status:19,stdout:''};
+      };
+      assert.equal(await resumeRelay(b.job_id,fake),mode==='success'?'restarted':'needs_review');
+      await assert.rejects(resumeRelay(b.job_id,fake));
+      assert.equal(calls,1);
+      assert.equal(existsSync(join(round,'STOP')),mode==='unknown');
+      assert.equal(existsSync(join(a.handoff_dir,'DONE.json')),false);
+    }
+  }finally{
+    for(const k of ['AGY_DESKTOP_ROOT','AGY_DESKTOP_UI','AGY_RELAY_RESTART','AGY_RELAY_LIMIT']){
+      if(original[k]===undefined)delete process.env[k];else process.env[k]=original[k];
     }
   }
 });

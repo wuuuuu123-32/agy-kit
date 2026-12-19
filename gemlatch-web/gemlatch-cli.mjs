@@ -134,7 +134,7 @@ export function runDelegate(opts = {}) {
     const start=performance.now();
     const status=sendDesktop(meta);
     const job=updateJobMeta(meta.job_id,{status,duration_ms:Math.round(performance.now()-start)},jobsDir);
-    return {ok:['queued','submitted','awaiting_user'].includes(status),submitted:status==='submitted',status,job};
+    return {ok:['restart_pending','queued','submitted','awaiting_user'].includes(status),submitted:status==='submitted',status,job};
   }
   const { command, preview } = buildPsCommand(meta, {
     configPath: opts.configPath ? resolveConfigPath(opts.configPath) : '',

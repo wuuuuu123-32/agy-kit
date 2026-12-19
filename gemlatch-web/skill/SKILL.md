@@ -11,7 +11,7 @@ description: 允许等待的独立长文初稿（预计新增 ≥8000 字）或�
 
 ### 原生任务接力优先
 
-用户要求 Gemini App 任务模式与本地文件夹时只用 desktop，禁止自行转到 background 或 web。AGY_DESKTOP_UI=relay 且 AGY_DESKTOP_ROOT 指向本轮已初始化目录时，使用 delegate --backend desktop 发布文件，queued 只表示入队。由用户在空闲时显式允许一次 CLI relay arm。禁止自动启动、重试、改动 ARMED 或操作个人窗口。后续只用文件交接，尽快排队，用 wait、status 和 read 核对回执。新版 relay init 默认不限制单数，沿用同一模型和上下文。用 relay status 查回执文件与 PULSE.json 活动，recent_activity 仅表示近期文件变化。stale 或 unconfirmed 时不能承诺接单，ended 或 stop_requested 时停止派发。请勿把排队、心跳或文件数量当成交付。未接单、已超时或需新一轮时报告状态，绝不自行唤醒。仅当用户允许网页时才使用下节。
+用户要求 Gemini App 任务模式与本地文件夹时只用 desktop，禁止自行转到 background 或 web。AGY_DESKTOP_UI=relay 且 AGY_DESKTOP_ROOT 指向本轮已初始化目录时，使用 delegate --backend desktop 发布文件，queued 只表示入队。由用户在空闲时显式允许一次 CLI relay arm。禁止自行设置启动或恢复权限、重试、改动 ARMED 或操作个人窗口。若本机已启用 AGY_RELAY_RESTART=idle，可由新单触发一次空闲恢复。restart_pending 时用 relay status 复查，禁止重复派单。后续只用文件交接，尽快排队，用 wait、status 和 read 核对回执。新版 relay init 默认不限制单数，沿用同一模型和上下文。用 relay status 查回执文件与 PULSE.json 活动，recent_activity 仅表示近期文件变化。stale 或 unconfirmed 时不能承诺接单，stop_requested 时停止派发。ended 只在本机明确允许空闲恢复且没有 STOP 时可派新单。请勿把排队、心跳或文件数量当成交付。未接单、已超时或需新一轮时报告状态，绝不自行唤醒。仅当用户允许网页时才使用下节。
 
 ### 个人 Gemini App 与后台任务共存
 
