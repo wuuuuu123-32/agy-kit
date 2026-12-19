@@ -1,0 +1,88 @@
+// 仅处理获准读取的本地日志。无命令执行、网络请求或隐式持久化。
+import { readFileSync, lstatSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
+
+const failure = /(?:^\s*(?:✖|×|❌|not ok\b)|\b(?:fail(?:ed|ure|ures)?|fatal|panic|exception|traceback|assertionerror|error\w*|[a-z]+(?:error|exception))\b|失败|异常|错误|报错|未通过)/i;
+const totals = /^\s*(?:ℹ|#|✓|✔)?\s*(?:tests?|suites?|pass(?:ed)?|fail(?:ed)?|skipped|cancelled|todo|duration_ms|total|合计|总计|通过|失败)\s*[:：= ]\s*\d|\b\d+ (?:passed|failed|skipped)\b/i;
+const location = /(?:\.[\w-]{1,12}[:(]\d+|line \d+|第\s*\d+\s*行|^\s*(?:expected|actual|cause|原因|预期|实际)[:：])/i;
+
+function clip(s,n) {
+  if (s.length<=n) return s;
+  const end=Math.floor(n/3);
+  return s.slice(0,n-end-1).replace(/[\uD800-\uDBFF]$/,'')+'…'+s.slice(-end).replace(/^[\uDC00-\uDFFF]/,'');
+}
+
+export function brief(text,{budget=1800,range}={}) {
+  if(!Number.isInteger(budget)||budget<600||budget>16000||text.includes('\0')) throw Error('需文本及 600–16000 字符预算');
+  const clean=stripVTControlCharacters(text).replace(/\r\n?/g,'\n');
+  if(clean.length>16*1024*1024 || clean.split('\n',300001).length>300000) throw Error('请先按段截取日志');
+  if(!range && clean.length<=budget) return clean;
+  const rows=clean.split('\n');
+  if(rows.at(-1)==='') rows.pop();
+  if(range){
+    const m=/^([1-9]\d{0,8}):([1-9]\d{0,8})$/.exec(range);
+    if(!m||+m[1]>+m[2]||+m[1]>rows.length) throw Error('行范围无效');
+    const part=rows.slice(+m[1]-1,+m[2]).join('\n');
+    if(part.length>budget) throw Error('补读超过预算，请缩小范围或提高预算');
+    return part;
+  }
+  const errors=[],stats=[],places=[],heads=[],tails=[];
+  let signals=0;
+  const distinct=new Set();
+  for(let i=0;i<rows.length;i++){
+    const s=rows[i].trim();
+    if(!s) continue;
+    if(heads.length<3) heads.push(i);
+    tails.push(i);
+    if(tails.length>8) tails.shift();
+    if(totals.test(s)) { stats.push(i); if(stats.length>16) stats.shift(); }
+    else if(failure.test(s)){
+      signals++;
+      if(errors.length<128 && !distinct.has(s)){errors.push(i);distinct.add(s);}
+      else if(errors.length>=128) errors[127]=i;
+    } else if(places.length<24 && location.test(s)) places.push(i);
+  }
+  // 先保留首末诊断、最近统计和附近位置。输出恢复原始顺序。
+  const priority=[errors[0],errors.at(-1),stats.at(-1),tails.at(-1),places[0],errors[0]+1,
+    ...errors.slice(1,5),...stats.reverse(),...errors.slice(5),...places,
+    ...errors.flatMap(i=>[i+1,i-1]),...heads,...tails.reverse()];
+  const header='[已精简 '+rows.length+' 行，诊断候选 '+signals+' 行；有省略，按原行号 --lines 起:止 补读，成功与否看退出码]';
+  const selected=new Map();
+  let left=budget-header.length;
+  for(const i of priority){
+    if(!rows[i]?.trim()||selected.has(i)) continue;
+    const item=(i+1)+'│'+clip(rows[i].trim(),Math.min(220,Math.floor(budget/6)));
+    if(item.length+1>left) continue;
+    selected.set(i,item);
+    left-=item.length+1;
+  }
+  return [header,...[...selected.keys()].sort((a,b)=>a-b).map(i=>selected.get(i))].join('\n');
+}
+
+function main([file,...args]){
+  if(!file||args.length%2) throw Error('用法 agy-brief.mjs 文件 [--budget 字符数] [--lines 起:止] [--exit 退出码]');
+  const opts={};
+  let code=0;
+  for(let i=0;i<args.length;i+=2){
+    const [key,v]=args.slice(i,i+2);
+    if(key==='--budget') opts.budget=Number(v);
+    else if(key==='--lines' && v) opts.range=v;
+    else if(key==='--exit' && /^-?\d+$/.test(v) && +v>=-2147483648 && +v<=2147483647) code=Number(v);
+    else throw Error('参数无效');
+  }
+  const stat=lstatSync(file);
+  if(!stat.isFile()||stat.size>16*1024*1024) throw Error('仅支持不超过 16 MiB 的普通文件');
+  const buf=readFileSync(file);
+  const enc=buf[0]===255 && buf[1]===254?'utf-16le':buf[0]===254 && buf[1]===255?'utf-16be':'utf-8';
+  const text=new TextDecoder(enc,{fatal:true}).decode(buf);
+  const result=brief(text,opts);
+  if(code) process.stdout.write('[原命令退出码 '+code+']\n');
+  process.stdout.write(result);
+  process.exitCode=code;
+}
+if(process.argv[1] && pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
+  try {main(process.argv.slice(2));}
+  catch(e){console.error(e.code?'读取失败，请检查文件和文本编码':e.message);process.exitCode=2;}
+}

@@ -6,6 +6,21 @@
 
 [未来优化方向与验收目标](FUTURE-OPTIMIZATIONS.md)
 
+### v1.8.0 开发中 · 长输出精简
+
+在仓库根目录执行示例。已安装时可换用 `~/.gemini/config/scripts/agy-brief.mjs`。安装器保留已有全局规则，按需合并 [规则模板](rules/GEMINI.example.md) 中的精简建议。
+
+```powershell
+$log = Join-Path $env:TEMP ('agy-test-' + [guid]::NewGuid().ToString('N') + '.log')
+node --test tests/desktop.mjs *> $log
+$rc = $LASTEXITCODE
+node scripts/agy-brief.mjs $log --exit $rc
+```
+
+保留同一文件和路径供追查。需要复查时单独运行 `node scripts/agy-brief.mjs $log --lines 5:12 --budget 4000`。脚本中在补读前保存原退出码。上例由调用方管理临时文件，验收后及时清理。工具不持有历史记录，不拦截其他命令。仅在预期输出较长时使用，短输出、逐字核对、敏感内容直接按原流程处理。
+
+支持 UTF-8 和带 BOM 的 UTF-16 普通文件，最多 16 MiB 和 30 万行。去掉 ANSI 控制序列并统一换行。默认摘要预算 1800 个 UTF-16 代码单元，可设 600–16000，非零退出码另占一行。超预算时优先展示首末诊断、统计、定位及部分首尾行，按原顺序标行号。候选行数并非失败数，长行可能截断，摘要不能保证覆盖全部错误。补读超预算会报错，需缩小范围或直接读取原文件。读取失败退出 2。不会自动脱敏，原文件仍是验收依据。见 [P1 实测与限制](ACCEPTANCE-v1.8.0.md#p1-实测记录)。
+
 ### 界面负载与按需节能
 
 运行 `& ~/.gemini/config/scripts/agy-energy.ps1` 只读测量 AGY。显式使用 `-Mode Guard` 才会在两段采样均满足条件时尝试最小化后台窗口。不会常驻、修改电源设置或操作 Gemini。见 [测量、对照和恢复方法](ENERGY.md)。
