@@ -21,7 +21,7 @@ $scriptsDst = Join-Path $TargetRoot "scripts"
 $benchDst = Join-Path $scriptsDst "bench"
 New-Item -ItemType Directory -Force -Path $pluginsDst, $skillsDst, $scriptsDst, $benchDst | Out-Null
 
-foreach ($sf in @("diagnose.ps1", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
+foreach ($sf in @("diagnose.ps1", "agy-map.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
     $srcScript = Join-Path $repoRoot ("scripts\" + $sf)
     if (Test-Path -LiteralPath $srcScript) {
         Copy-Item -LiteralPath $srcScript -Destination (Join-Path $scriptsDst $sf) -Force
@@ -99,7 +99,7 @@ if ($InstallGlobalRuleTemplate) {
 }
 
 $requiredChecks = New-Object System.Collections.Generic.List[string]
-foreach ($sf in @("diagnose.ps1", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
+foreach ($sf in @("diagnose.ps1", "agy-map.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
     $requiredChecks.Add((Join-Path $scriptsDst $sf))
 }
 foreach ($bf in @("agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
