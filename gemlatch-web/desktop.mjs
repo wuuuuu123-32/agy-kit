@@ -134,15 +134,16 @@ export function sendDesktop(meta) {
     r.status===17?'not_idle':r.status===16?'busy':r.status===18?'not_ready':'send_unknown';
 }
 
-// 仅监听本单目录。事件可能丢失，到期再做最后一次检查。
+// 监听本单目录和接力停止标记。事件可能丢失，到期再做最后一次检查。
 export async function waitDesktop(meta,ms) {
   check(meta?.backend==='desktop' && meta.status!=='dry_run','仅支持已准备的桌面任务');
   check(Number.isSafeInteger(ms) && ms>0 && ms<=3600000,'等待时间为 1 至 3600000 毫秒');
   check(plain(meta.handoff_dir).isDirectory(),'目录异常');
   return new Promise((resolveWait,reject)=>{
-    let timer,debounce;
+    let timer,debounce,control;
     const finish=(value,error)=>{
       watcher.close();
+      control?.close();
       clearTimeout(timer);
       clearTimeout(debounce);
       if(error) reject(error);
@@ -150,13 +151,21 @@ export async function waitDesktop(meta,ms) {
     };
     const probe=(last=false)=>{
       const result=inspectDesktop(meta);
-      if(result.ready || last) finish(result.ready?result:{...result,ok:false,status:'needs_review'});
+      if(result.ready || last || result.relay_stopped) finish(result.ready?result:{...result,ok:false,status:'needs_review'});
     };
     const watcher=watch(meta.handoff_dir,{recursive:true},()=>{
       clearTimeout(debounce);
       debounce=setTimeout(()=>probe(),500);
     });
     watcher.on('error',()=>finish(null,Error('监听失败，保留任务供 status 复查')));
+    if(meta.status==='queued'){
+      try{
+        control=watch(dirname(meta.handoff_dir),(_,name)=>{
+          if(!name || /^(STOP|EXIT\.json)$/i.test(name)) probe();
+        });
+        control.on('error',()=>finish(null,Error('接力监听失败，保留原单')));
+      } catch(e){finish(null,e);return;}
+    }
     timer=setTimeout(()=>probe(true),ms);
     probe();
   });
@@ -170,8 +179,8 @@ export function inspectDesktop(meta,read=false,limit=16000) {
   try {
     check(basename(dir)===meta.job_id && within(dir,path) && plain(dir).isDirectory(),'目录不符');
     if(meta.status==='queued' && !existsSync(done)){
-      const stopped=existsSync(join(dirname(dir),'STOP'));
-      return {...info,ok:!read,status:stopped || Date.now()-Date.parse(meta.updated_at)>600000?'needs_review':'queued'};
+      const stopped=existsSync(join(dirname(dir),'STOP')) || existsSync(join(dirname(dir),'EXIT.json'));
+      return {...info,ok:!read && !stopped,relay_stopped:stopped,status:stopped?'needs_review':'queued'};
     }
     if(!existsSync(done)) return {...info,ok:!read,status:Date.now()-Date.parse(meta.updated_at)>600000?'needs_review':meta.status};
     const raw=file(done,8192);
@@ -202,15 +211,15 @@ function relayRoot() {
 }
 function relayState(root) {
   const config=JSON.parse(file(join(root,'relay.json'),1024));
-  check(config.version===1 && [2,3,4,5,6,7,8].includes(config.limit),'接力配置异常');
+  check((config.version===1 && [2,3,4,5,6,7,8].includes(config.limit)) || (config.version===2 && Number.isInteger(config.limit) && config.limit>=0 && config.limit<=2147483647),'接力配置异常');
   const jobs=readdirSync(root).filter(n=>/^READY-gl_\d{8}_\d{6}_[a-f0-9]{6}\.json$/.test(n));
   return {jobs,limit:config.limit};
 }
 function checkRelayOpen(root) {
   const state=relayState(root);
-  check(!existsSync(join(root,'STOP')) && state.jobs.length<state.limit,'本轮已停止或已满');
+  check(!existsSync(join(root,'STOP')) && !existsSync(join(root,'EXIT.json')) && (!state.limit || state.jobs.length<state.limit),'接力已停止或已满');
   const armed=join(root,'ARMED');
-  if(existsSync(armed)){
+  if(state.limit && existsSync(armed)){
     check(Date.now()-plain(armed).mtimeMs<600000,'启动已超过十分钟，请检查原任务');
     const done=state.jobs.map(name=>join(root,name.slice(6,-5),'DONE.json'));
     if(done.length && done.every(path=>existsSync(path))){
@@ -236,18 +245,19 @@ function publishRelay(meta) {
 export function relayControl(action) {
   const root=relayRoot();
   if(action==='init'){
-    const limit=Number(process.env.AGY_RELAY_LIMIT||2);
-    check(Number.isInteger(limit) && limit>=2 && limit<=8 && !readdirSync(root).length,'每轮需空目录，单数限 2 至 8');
-    writeFileSync(join(root,'relay.json'),JSON.stringify({version:1,limit}),{flag:'wx'});
+    const limit=Number(process.env.AGY_RELAY_LIMIT||0);
+    check(Number.isInteger(limit) && limit>=0 && limit<=2147483647 && !readdirSync(root).length,'需空目录，单数为非负整数，0 表示不设上限');
+    writeFileSync(join(root,'relay.json'),JSON.stringify({version:2,limit}),{flag:'wx'});
     return {ok:true,status:'initialized',limit};
   }
+  if(action==='status') return relayStatus(root);
   const {jobs,limit}=relayState(root);
   if(action==='stop'){
     if(!existsSync(join(root,'STOP'))) writeFileSync(join(root,'STOP'),'stop',{flag:'wx'});
     return {ok:true,status:'stop_requested'};
   }
   check(action==='arm' && process.env.AGY_RELAY_ARM==='once','首次启动需本机明确允许一次操作窗口');
-  check(jobs.length && !existsSync(join(root,'STOP')) && !existsSync(join(root,'ARMED')),'无任务、已停止或已尝试启动');
+  check(jobs.length && !existsSync(join(root,'EXIT.json')) && !existsSync(join(root,'STOP')) && !existsSync(join(root,'ARMED')),'无任务、已停止或已尝试启动');
   check(jobs.every(n=>!existsSync(join(root,n.slice(6,-5),'DONE.json'))),'禁止重新启动已执行的任务');
   const first=JSON.parse(file(join(root,'slot-1.json'),1024));
   check(jobs.includes('READY-'+first.job_id+'.json') && ['Neon','Helium','Carbon'].includes(first.model),'首单异常');
@@ -258,4 +268,30 @@ export function relayControl(action) {
   const ok=r.status===0 && r.stdout.trim()==='SENT';
   if(!ok && !existsSync(join(root,'STOP'))) writeFileSync(join(root,'STOP'),'review',{flag:'wx'});
   return {ok,status:ok?'relay_started':r.status===18?'not_ready':'send_unknown'};
+}
+
+// 最近的文件活动只是一条证据。ARMED、排队和 UI 状态均不证明 Gemini 仍在运行。
+function relayStatus(root) {
+  const {jobs,limit}=relayState(root);
+  let latest=0,receipts=0;
+  function observe(path) {
+    if(!existsSync(path)) return false;
+    const stat=plain(path);
+    check(stat.isFile() && stat.nlink===1,'活动标记异常');
+    latest=Math.max(latest,stat.mtimeMs);
+    return true;
+  }
+  observe(join(root,'PULSE.json'));
+  for(const name of jobs){
+    const dir=join(root,name.slice(6,-5));
+    check(plain(dir).isDirectory(),'任务目录异常');
+    if(observe(join(dir,'DONE.json')))receipts++;
+  }
+  const age=latest?Math.max(0,Math.ceil((Date.now()-latest)/1000)):null;
+  const status=existsSync(join(root,'EXIT.json'))?'ended':
+    existsSync(join(root,'STOP'))?'stop_requested':
+    limit && receipts>=limit?'limit_reached':
+    !existsSync(join(root,'ARMED'))?'not_started':
+    age===null?'unconfirmed':age>120?'stale':'recent_activity';
+  return {ok:true,status,limit,total:jobs.length,receipts,pending:jobs.length-receipts,last_activity_sec:age};
 }

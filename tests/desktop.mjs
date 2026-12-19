@@ -1,7 +1,7 @@
 import {packText} from '../gemlatch-web/background-text.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync,mkdtempSync,writeFileSync,readFileSync,existsSync,rmSync,symlinkSync } from 'node:fs';
+import { utimesSync, mkdirSync,mkdtempSync,writeFileSync,readFileSync,existsSync,rmSync,symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { runDelegate,runCli } from '../gemlatch-web/gemlatch-cli.mjs';
@@ -12,6 +12,8 @@ import { handleRequest } from '../gemlatch-web/mcp-server.mjs';
 const tmp=mkdtempSync(join(tmpdir(),'agy-quiet-'));
 const workdir=join(tmp,'工作 区'), jobsDir=join(tmp,'jobs'),root=join(tmp,'agy-desktop-test');
 process.env.AGY_DESKTOP_ROOT=root;
+delete process.env.AGY_DESKTOP_UI;
+delete process.env.AGY_RELAY_ARM;
 for(const p of [workdir,root]) mkdirSync(p);
 test.after(()=>rmSync(tmp,{recursive:true,force:true,maxRetries:3}));
 const opts={backend:'desktop',workdir,jobsDir,prompt:'仅测试材料甲'};
@@ -102,7 +104,7 @@ test('原生接力仅发布文件，首单回执后才创建第二单，不自�
     process.env.AGY_DESKTOP_ROOT=round;
     process.env.AGY_DESKTOP_UI='relay';
     delete process.env.AGY_RELAY_ARM;
-    delete process.env.AGY_RELAY_LIMIT;
+    process.env.AGY_RELAY_LIMIT='2';
     const relay=cmd=>runCli(['relay',cmd]);
     assert.equal((await relay('init')).limit,2);
     await assert.rejects(relay('init'));
@@ -138,6 +140,56 @@ test('原生接力仅发布文件，首单回执后才创建第二单，不自�
   } finally {
     for(const k of ['AGY_DESKTOP_ROOT','AGY_DESKTOP_UI','AGY_RELAY_ARM','AGY_RELAY_LIMIT']){
       if(original[k]===undefined)delete process.env[k];else process.env[k]=original[k];
+    }
+  }
+});
+test('持续接力跨过旧时限与单数上限，状态仅反映文件活动，不拉起 App', async()=>{
+  const round=join(root,'agy-desktop-long');
+  mkdirSync(round);
+  const original={...process.env};
+  try{
+    process.env.AGY_DESKTOP_ROOT=round;
+    process.env.AGY_DESKTOP_UI='relay';
+    delete process.env.AGY_RELAY_LIMIT;
+    delete process.env.AGY_RELAY_ARM;
+    const relay=action=>runCli(['relay',action]);
+    assert.equal((await relay('init')).limit,0);
+    const first=runDelegate(opts).job;
+    assert.equal((await relay('status')).status,'not_started');
+    const armed=join(round,'ARMED');
+    writeFileSync(armed,first.job_id);
+    const yesterday=new Date(Date.now()-86400000);
+    utimesSync(armed,yesterday,yesterday);
+    assert.equal((await relay('status')).status,'unconfirmed');
+    const done=join(first.handoff_dir,'DONE.json');
+    writeFileSync(done,'{}');
+    utimesSync(done,yesterday,yesterday);
+    assert.equal((await relay('status')).status,'stale');
+    assert.equal(inspectJobStatus(first.job_id,jobsDir).ready,false);
+    const ids=new Set([first.job_id]);
+    for(let i=0;i<24;i++){
+      const r=runDelegate({...opts,backend:'auto'});
+      assert.equal(r.status,'queued');
+      assert.equal(r.submitted,false);
+      ids.add(r.job.job_id);
+    }
+    assert.equal(ids.size,25);
+    const pulse=join(round,'PULSE.json');
+    writeFileSync(pulse,'1');
+    const info=await relay('status');
+    assert.equal(info.total,25);
+    assert.equal(info.status,'recent_activity');
+    process.env.AGY_RELAY_ARM='once';
+    await assert.rejects(relay('arm'));
+    assert.equal(readFileSync(armed,'utf8'),first.job_id);
+    const waiting=runCli(['wait',[...ids].at(-1),'--jobs-dir',jobsDir,'--wait-ms','3000']);
+    writeFileSync(join(round,'EXIT.json'),'{}');
+    assert.equal((await waiting).relay_stopped,true);
+    assert.equal((await relay('status')).status,'ended');
+    assert.throws(()=>runDelegate(opts));
+  }finally{
+    for(const key of ['AGY_DESKTOP_ROOT','AGY_DESKTOP_UI','AGY_RELAY_LIMIT','AGY_RELAY_ARM']){
+      if(original[key]===undefined) delete process.env[key];else process.env[key]=original[key];
     }
   }
 });
