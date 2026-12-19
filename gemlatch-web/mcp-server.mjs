@@ -60,7 +60,7 @@ export const TOOLS = [
       required: ['workdir'],
       properties: {
         workdir: { type: 'string', description: '目标工作区根目录' },
-        backend: { type:'string', enum:['web','desktop','auto'] },
+        backend: { type:'string', enum:['web','desktop','background','auto'] },
         foreground_policy: { type:'string', enum:['never','isolated','active_only','idle_only','allow'], description:'桌面默认 never，仅准备文件，禁止弹前' },
         output_type: { type:'string', enum:['md','docx','xlsx'] },
         model: { type:'string', enum:['auto','Helium','氦','Neon','Carbon'] },
@@ -79,13 +79,13 @@ export const TOOLS = [
   },
   {
     name: 'gemlatch_delegate',
-    description: '网页派单或桌面文件交接。桌面默认仅排队，submitted 才表示已调用发送，status 检查产物。',
+    description: 'background 无窗口直发纯文本；web 无窗口 MCP；desktop 桌面文件交接。桌面默认仅排队，submitted 才表示已调用发送，status 检查产物。',
     inputSchema: {
       type: 'object',
       required: ['workdir'],
       properties: {
         workdir: { type: 'string', description: '目标工作区根目录' },
-        backend: { type:'string', enum:['web','desktop','auto'] },
+        backend: { type:'string', enum:['web','desktop','background','auto'] },
         foreground_policy: { type:'string', enum:['never','isolated','active_only','idle_only','allow'], description:'桌面默认 never，仅准备文件，禁止弹前' },
         output_type: { type:'string', enum:['md','docx','xlsx'] },
         model: { type:'string', enum:['auto','Helium','氦','Neon','Carbon'] },
@@ -170,7 +170,7 @@ async function executeTool(name, args = {}) {
         prompt: args.prompt || '',
         contextFiles: args.context_files || [],
         outFile: args.out_file || '',
-        template: args.template || 'review',
+        template: args.template,
         tasks: args.tasks || null,
         maxParallel: args.max_parallel || 1,
         jobsDir,
@@ -187,7 +187,7 @@ async function executeTool(name, args = {}) {
         prompt: args.prompt || '',
         contextFiles: args.context_files || [],
         outFile: args.out_file || '',
-        template: args.template || 'review',
+        template: args.template,
         tasks: args.tasks || null,
         maxParallel: args.max_parallel || 1,
         minChars: args.min_chars,

@@ -1,5 +1,7 @@
 # v1.7.0 验收流程
 
+新增 [个人 App 与无窗口后台共存验收](COEXIST-v1.7.md)，分别记录文本直发、工具调用与原生桌面的结果。
+
 ## 离线准入
 
 - Windows PowerShell 5.1 和 PowerShell 7 各执行 tests/check.ps1。验证安装、六个 MCP 工具、旧网页调用、只读体检及驱动语法。

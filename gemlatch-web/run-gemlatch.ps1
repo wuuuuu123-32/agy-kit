@@ -19,6 +19,7 @@ param(
     [ValidateRange(1,1000000)][int]$MinChars = 1000,
     [string[]]$RequiredSection = @(),
     [string]$RecoverFromReport = "",
+    [switch]$BackgroundText,
     [switch]$KeepChat
 )
 
@@ -191,6 +192,8 @@ try {
     $beforeChatIds = @()
 
     if ($isRecoverMode) {
+        . (Join-Path $scriptDir 'quiet-browser.ps1')
+        $quietPid=Confirm-QuietBrowser $CdpPort $chromeProfile $chromeExe
         if (-not (Test-Path -LiteralPath $RecoverFromReport)) {
             Write-Output (Write-ShortJson -Ok:$false -ExitCode 10 -Status "recover_file_not_found" -Extra @{ recover = $RecoverFromReport })
             exit 10
@@ -228,6 +231,14 @@ try {
             exit 10
         }
         $chatUrl = if ($repObj -and $repObj.chat_url) { [string]$repObj.chat_url } else { "" }
+        if (!$chatUrl -and $repObj.status -eq 'send_unknown' -and $repObj.target_id) {
+            $matchesTab=@(Invoke-RestMethod "http://127.0.0.1:$CdpPort/json/list" -TimeoutSec 3 | ForEach-Object {$_} | Where-Object {$_.id -eq $repObj.target_id})
+            if ($matchesTab.Count -ne 1 -or $matchesTab[0].url -notmatch '^https://gemini\.google\.com/app/[a-f0-9]{12,32}([?#].*)?$') {
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status 'background_target_pending' -Extra @{report_path=$reportPath})
+                exit 22
+            }
+            $chatUrl=$matchesTab[0].url
+        }
         if (-not $chatUrl -and $beforeChatIds.Count -ge 0) {
             $nowIds = Get-CdpChatIds -CdpPort $CdpPort
             $addedIds = @($nowIds | Where-Object { $_ -notin $beforeChatIds })
@@ -266,97 +277,73 @@ try {
         }
 
         $st = Get-GemStatus -ProxyHost $proxyHost -ProxyPort $ProxyPort -Port $Port -CdpPort $CdpPort -NgrokUrl $ngrokUrl
+        . (Join-Path $scriptDir 'quiet-browser.ps1')
+        if (!$st.proxy_ok) {throw 'quiet_proxy_unavailable'}
+        $quietPid=Start-QuietBrowser $CdpPort $chromeProfile $chromeExe $proxyHost $ProxyPort
+        $st.cdp_ok=$true
 
-        if (-not $st.proxy_ok) {
-            if ($proxyExe -and (Test-Path -LiteralPath $proxyExe)) {
-                Start-Process -FilePath $proxyExe | Out-Null
-                $delayMs = 250
-                $proxyDeadline = $totalSw.Elapsed.TotalSeconds + [Math]::Min(12, [Math]::Max(3, (Get-RemainingSec -Sw $totalSw -BudgetSec $TimeoutSec) - 30))
-                while ($totalSw.Elapsed.TotalSeconds -lt $proxyDeadline) {
-                    Start-Sleep -Milliseconds $delayMs
-                    $delayMs = [Math]::Min(1000, $delayMs * 2)
-                    $probe = Get-GemStatus -ProxyOnly -ProxyHost $proxyHost -ProxyPort $ProxyPort -Port $Port -CdpPort $CdpPort -NgrokUrl $ngrokUrl
-                    $st.proxy_ok = $probe.proxy_ok
-                    if ($st.proxy_ok) { break }
+        if ($BackgroundText -and ($ContextFile.Count -or $Attach.Count -or !$OutFile -or $Template)) {throw 'background_inline_only'}
+        if (!$BackgroundText) {
+            if (-not $st.gateway_ok) {
+                $gemOut = Join-Path $runtimeDir "gemlatch-stdout.log"
+                $gemErr = Join-Path $runtimeDir "gemlatch-stderr.log"
+                $gemArgStr = Format-WinArg -ArgsList @("--root", $Root, "--allowlist", $allowlist, "--key-file", $keyFile, "--host", "127.0.0.1", "--port", "$Port", "--enable-delegate")
+                Start-Process -FilePath $gemlatchExe -ArgumentList $gemArgStr -WorkingDirectory $pkgDir -WindowStyle Hidden -RedirectStandardOutput $gemOut -RedirectStandardError $gemErr | Out-Null
+            }
+            if (-not $st.ngrok_ok) {
+                $ngrokOut = Join-Path $runtimeDir "ngrok-stdout.log"
+                $ngrokErr = Join-Path $runtimeDir "ngrok-stderr.log"
+                $oldHttp = $env:HTTP_PROXY; $oldHttps = $env:HTTPS_PROXY; $oldAll = $env:ALL_PROXY
+                try {
+                    Remove-Item Env:HTTP_PROXY, Env:HTTPS_PROXY, Env:ALL_PROXY -ErrorAction SilentlyContinue
+                    $ngrokArgStr = Format-WinArg -ArgsList @("http", "$Port", "--url", $ngrokUrl, "--config", $ngrokCfg, "--log", "stdout")
+                    Start-Process -FilePath $ngrokExe -ArgumentList $ngrokArgStr -WorkingDirectory $pkgDir -WindowStyle Hidden -RedirectStandardOutput $ngrokOut -RedirectStandardError $ngrokErr | Out-Null
+                } finally {
+                    if ($null -ne $oldHttp) { $env:HTTP_PROXY = $oldHttp }
+                    if ($null -ne $oldHttps) { $env:HTTPS_PROXY = $oldHttps }
+                    if ($null -ne $oldAll) { $env:ALL_PROXY = $oldAll }
                 }
             }
-            if (-not $st.proxy_ok) {
-                Write-Output (Write-ShortJson -Ok:$false -ExitCode 20 -Status "proxy_unavailable" -Extra @{ proxy_port = $ProxyPort })
-                exit 20
+            $delayMs = 250
+            $svcWaitEnd = $totalSw.Elapsed.TotalSeconds + [Math]::Min(15, [Math]::Max(3, (Get-RemainingSec -Sw $totalSw -BudgetSec $TimeoutSec) - 25))
+            while ($totalSw.Elapsed.TotalSeconds -lt $svcWaitEnd) {
+                $st = Get-GemStatus -ProxyHost $proxyHost -ProxyPort $ProxyPort -Port $Port -CdpPort $CdpPort -NgrokUrl $ngrokUrl
+                if ($st.gateway_ok -and $st.ngrok_ok -and $st.cdp_ok) { break }
+                Start-Sleep -Milliseconds $delayMs
+                $delayMs = [Math]::Min(1000, $delayMs * 2)
             }
-        }
-
-        if (-not $st.gateway_ok) {
-            $gemOut = Join-Path $runtimeDir "gemlatch-stdout.log"
-            $gemErr = Join-Path $runtimeDir "gemlatch-stderr.log"
-            $gemArgStr = Format-WinArg -ArgsList @("--root", $Root, "--allowlist", $allowlist, "--key-file", $keyFile, "--host", "127.0.0.1", "--port", "$Port", "--enable-delegate")
-            Start-Process -FilePath $gemlatchExe -ArgumentList $gemArgStr -WorkingDirectory $pkgDir -WindowStyle Hidden -RedirectStandardOutput $gemOut -RedirectStandardError $gemErr | Out-Null
-        }
-        if (-not $st.ngrok_ok) {
-            $ngrokOut = Join-Path $runtimeDir "ngrok-stdout.log"
-            $ngrokErr = Join-Path $runtimeDir "ngrok-stderr.log"
-            $oldHttp = $env:HTTP_PROXY; $oldHttps = $env:HTTPS_PROXY; $oldAll = $env:ALL_PROXY
-            try {
-                Remove-Item Env:HTTP_PROXY, Env:HTTPS_PROXY, Env:ALL_PROXY -ErrorAction SilentlyContinue
-                $ngrokArgStr = Format-WinArg -ArgsList @("http", "$Port", "--url", $ngrokUrl, "--config", $ngrokCfg, "--log", "stdout")
-                Start-Process -FilePath $ngrokExe -ArgumentList $ngrokArgStr -WorkingDirectory $pkgDir -WindowStyle Hidden -RedirectStandardOutput $ngrokOut -RedirectStandardError $ngrokErr | Out-Null
-            } finally {
-                if ($null -ne $oldHttp) { $env:HTTP_PROXY = $oldHttp }
-                if ($null -ne $oldHttps) { $env:HTTPS_PROXY = $oldHttps }
-                if ($null -ne $oldAll) { $env:ALL_PROXY = $oldAll }
-            }
-        }
-        if (-not $st.cdp_ok) {
-            $chromeArgStr = Format-WinArg -ArgsList @(
-                "--remote-debugging-port=$CdpPort",
-                "--user-data-dir=$chromeProfile",
-                "--proxy-server=http://${proxyHost}:$ProxyPort",
-                "--proxy-bypass-list=localhost;127.0.0.1;<local>",
-                "--lang=en-US",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "https://gemini.google.com/app?hl=en"
-            )
-            Start-Process -FilePath $chromeExe -ArgumentList $chromeArgStr | Out-Null
-        }
-
-        $delayMs = 250
-        $svcWaitEnd = $totalSw.Elapsed.TotalSeconds + [Math]::Min(15, [Math]::Max(3, (Get-RemainingSec -Sw $totalSw -BudgetSec $TimeoutSec) - 25))
-        while ($totalSw.Elapsed.TotalSeconds -lt $svcWaitEnd) {
-            $st = Get-GemStatus -ProxyHost $proxyHost -ProxyPort $ProxyPort -Port $Port -CdpPort $CdpPort -NgrokUrl $ngrokUrl
-            if ($st.gateway_ok -and $st.ngrok_ok -and $st.cdp_ok) { break }
-            Start-Sleep -Milliseconds $delayMs
-            $delayMs = [Math]::Min(1000, $delayMs * 2)
-        }
-        if (-not ($st.gateway_ok -and $st.ngrok_ok -and $st.cdp_ok)) {
-            Write-Output (Write-ShortJson -Ok:$false -ExitCode 21 -Status "services_not_ready" -Extra @{ status_detail = $st })
-            exit 21
-        }
-
-        $normRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
-        $normGwRoot = if ($st.root) { [System.IO.Path]::GetFullPath($st.root).TrimEnd('\') } else { "" }
-        if ($normGwRoot -ine $normRoot) {
-            $ErrorActionPreference = "Continue"
-            & $gemlatchExe workspace set $normRoot --port $Port | Out-Null
-            $switchExit = $LASTEXITCODE
-            $ErrorActionPreference = "Stop"
-            $stAfter = Get-GemStatus -ProxyHost $proxyHost -ProxyPort $ProxyPort -Port $Port -CdpPort $CdpPort -NgrokUrl $ngrokUrl
-            $normGwAfter = if ($stAfter.root) { [System.IO.Path]::GetFullPath($stAfter.root).TrimEnd('\') } else { "" }
-            if ($switchExit -ne 0 -or $normGwAfter -ine $normRoot) {
-                Write-Output (Write-ShortJson -Ok:$false -ExitCode 21 -Status "workspace_mismatch" -Extra @{ expected = $normRoot; actual = $normGwAfter })
+            if (-not ($st.gateway_ok -and $st.ngrok_ok -and $st.cdp_ok)) {
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 21 -Status "services_not_ready" -Extra @{ status_detail = $st })
                 exit 21
             }
-        }
 
+            $normRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
+            $normGwRoot = if ($st.root) { [System.IO.Path]::GetFullPath($st.root).TrimEnd('\') } else { "" }
+            if ($normGwRoot -ine $normRoot) {
+                $ErrorActionPreference = "Continue"
+                & $gemlatchExe workspace set $normRoot --port $Port | Out-Null
+                $switchExit = $LASTEXITCODE
+                $ErrorActionPreference = "Stop"
+                $stAfter = Get-GemStatus -ProxyHost $proxyHost -ProxyPort $ProxyPort -Port $Port -CdpPort $CdpPort -NgrokUrl $ngrokUrl
+                $normGwAfter = if ($stAfter.root) { [System.IO.Path]::GetFullPath($stAfter.root).TrimEnd('\') } else { "" }
+                if ($switchExit -ne 0 -or $normGwAfter -ine $normRoot) {
+                    Write-Output (Write-ShortJson -Ok:$false -ExitCode 21 -Status "workspace_mismatch" -Extra @{ expected = $normRoot; actual = $normGwAfter })
+                    exit 21
+                }
+            }
+        }
         $remBeforePrep = Get-RemainingSec -Sw $totalSw -BudgetSec $TimeoutSec
         if ($remBeforePrep -lt 30) {
             Write-Output (Write-ShortJson -Ok:$false -ExitCode 124 -Status "budget_exceeded" -Extra @{ stage = "before_prepare"; duration_ms = [int]$totalSw.ElapsedMilliseconds })
             exit 124
         }
+        if ((Get-QuietListener $CdpPort) -ne $quietPid) {throw "quiet_owner_changed"}
         $prepBudgetMs = [Math]::Min(35000, [Math]::Max(8000, ($remBeforePrep - 25) * 1000))
         $ErrorActionPreference = "Continue"
         $routeText = if ($WebModel -eq 'auto') { $Prompt.Substring(0, [Math]::Min(1801, $Prompt.Length)) } else { '' }
-        $prepRaw = ($routeText | & node $prepareScript $CdpPort --timeout-ms $prepBudgetMs --model $WebModel --inputs $normalizedContextFiles.Count --min-chars $MinChars 2>&1) -join "`n"
+        $freshArgs = @()
+        if ($BackgroundText) { $freshArgs = @("--fresh") }
+        $prepRaw = ($routeText | & node $prepareScript $CdpPort --timeout-ms $prepBudgetMs --model $WebModel --inputs $normalizedContextFiles.Count --min-chars $MinChars @freshArgs 2>&1) -join "`n"
         $prepExit = $LASTEXITCODE
         $ErrorActionPreference = "Stop"
         if ($prepExit -ne 0) {
@@ -398,33 +385,48 @@ try {
             exit 124
         }
         $delBudgetSec = $remForDel - 25
-
         $delArgs = [System.Collections.Generic.List[string]]::new()
-        $delArgs.AddRange([string[]]@("delegate", "--task-file", $taskSpecFile, "--mention", $Mention, "--web-model", $WebModel, "--format", "json", "--port", "$Port", "--cdp-port", "$CdpPort", "--timeout-sec", "$delBudgetSec", "--report-path", $reportPath))
-        if ($Template) { $delArgs.AddRange([string[]]@("--template", $Template)) }
-        if ($AllowTextSentinel) { $delArgs.Add("--allow-text-sentinel") }
-        foreach ($cf in $normalizedContextFiles) { if ($cf) { $delArgs.AddRange([string[]]@("--context-file", $cf)) } }
-        foreach ($att in $Attach) { if ($att) { $delArgs.AddRange([string[]]@("--attach", $att)) } }
-        if ($AttachAny) { $delArgs.Add("--attach-any") }
 
-        Push-Location $pkgDir
-        $ErrorActionPreference = "Continue"
-        try {
-            $delOut = (& $gemlatchExe @delArgs 2>&1)
-            $delExit = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = "Stop"
-            Pop-Location
-        }
+        if ($BackgroundText) {
+            if (!$prepared.created_tab -or !$prepared.tab_id -or (Get-QuietListener $CdpPort) -ne $quietPid) {throw 'background_identity'}
+            $pending = @{status='send_unknown';target_id=$prepared.tab_id} | ConvertTo-Json -Compress
+            [IO.File]::WriteAllText($reportPath,$pending,[Text.UTF8Encoding]::new($false))
+            $raw = & node (Join-Path $scriptDir 'background-text.mjs') $CdpPort $prepared.tab_id $taskSpecFile ($delBudgetSec*1000)
+            if ($LASTEXITCODE -ne 0) {
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status 'background_send_unknown' -Extra @{report_path=$reportPath;meta_path=$metaPath})
+                exit 22
+            }
+            $repObj = $raw | ConvertFrom-Json
+            $chatUrl = $repObj.chat_url
+            $delExit = 0
+            [IO.File]::WriteAllText($reportPath,$raw,[Text.UTF8Encoding]::new($false))
+        } else {
+            $delArgs.AddRange([string[]]@("delegate", "--task-file", $taskSpecFile, "--mention", $Mention, "--web-model", $WebModel, "--format", "json", "--port", "$Port", "--cdp-port", "$CdpPort", "--timeout-sec", "$delBudgetSec", "--report-path", $reportPath))
+            if ($Template) { $delArgs.AddRange([string[]]@("--template", $Template)) }
+            if ($AllowTextSentinel) { $delArgs.Add("--allow-text-sentinel") }
+            foreach ($cf in $normalizedContextFiles) { if ($cf) { $delArgs.AddRange([string[]]@("--context-file", $cf)) } }
+            foreach ($att in $Attach) { if ($att) { $delArgs.AddRange([string[]]@("--attach", $att)) } }
+            if ($AttachAny) { $delArgs.Add("--attach-any") }
 
-        if (Test-Path -LiteralPath $reportPath) {
-            try { $repObj = Get-Content -Raw -Encoding UTF8 -LiteralPath $reportPath | ConvertFrom-Json } catch {}
+            Push-Location $pkgDir
+            $ErrorActionPreference = "Continue"
+            try {
+                $delOut = (& $gemlatchExe @delArgs 2>&1)
+                $delExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = "Stop"
+                Pop-Location
+            }
+
+            if (Test-Path -LiteralPath $reportPath) {
+                try { $repObj = Get-Content -Raw -Encoding UTF8 -LiteralPath $reportPath | ConvertFrom-Json } catch {}
+            }
+            if (-not $repObj) {
+                $jsonLine = ($delOut | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1)
+                if ($jsonLine) { try { $repObj = $jsonLine | ConvertFrom-Json } catch {} }
+            }
+            $chatUrl = if ($repObj -and $repObj.chat_url) { [string]$repObj.chat_url } else { "" }
         }
-        if (-not $repObj) {
-            $jsonLine = ($delOut | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1)
-            if ($jsonLine) { try { $repObj = $jsonLine | ConvertFrom-Json } catch {} }
-        }
-        $chatUrl = if ($repObj -and $repObj.chat_url) { [string]$repObj.chat_url } else { "" }
     }
 
     $partial = $null
@@ -441,7 +443,7 @@ try {
     if ($delExit -eq 0 -or $isRecoverMode) {
         $exitCode = 22
         $reason = 'missing_receipt'
-        $receiptValid = if ($isRecoverMode) { [bool]$chatUrl } else { [bool]($repObj -and $repObj.task_id -and $repObj.status -eq 'completed') }
+        $receiptValid = if ($isRecoverMode) { [bool]$chatUrl } elseif ($BackgroundText) { [bool]($chatUrl -and $repObj.status -eq 'sent') } else { [bool]($repObj -and $repObj.task_id -and $repObj.status -eq 'completed') }
         if ($receiptValid) {
             if (-not $OutFile) {
                 $verified = $true

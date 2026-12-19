@@ -1,4 +1,5 @@
 // 统一 CLI 封装：衔接 zero-pollution handoff 台账、doctor 体检与 run-gemlatch / run-swarm 派单。
+import { packText } from './background-text.mjs';
 import { modelPlan,calibration } from './model-policy.mjs';
 import { isolatedControl, waitDesktop, route, prepareDesktop, sendDesktop } from './desktop.mjs';
 import { loadJobMeta, makeJobId, validateSafeRelativeFiles } from './handoff.mjs';
@@ -44,6 +45,7 @@ function buildPsCommand(meta, opts = {}) {
   if (opts.configPath) params.push(`-ConfigPath ${psSingleQuote(resolve(opts.configPath))}`);
   params.push(`-Root ${psSingleQuote(meta.workdir)}`);
 
+  if(meta.backend==='background') params.push('-BackgroundText');
   if (isSwarm) {
     params.push(`-BatchFile ${psSingleQuote(meta.manifest_file)}`);
     if (meta.max_parallel) params.push(`-MaxParallel ${Number(meta.max_parallel)}`);
@@ -52,7 +54,7 @@ function buildPsCommand(meta, opts = {}) {
   } else {
     params.push(`-PromptFile ${psSingleQuote(meta.task_file)}`);
     params.push(`-OutFile ${psSingleQuote(meta.out_file)}`);
-    if (Array.isArray(opts.contextFiles) && opts.contextFiles.length > 0) {
+    if (meta.backend!=='background' && Array.isArray(opts.contextFiles) && opts.contextFiles.length > 0) {
       params.push(`-ContextFile ${psStringArray(opts.contextFiles)}`);
     }
     if (opts.minChars) params.push(`-MinChars ${Number(opts.minChars)}`);
@@ -98,13 +100,17 @@ export function prepareFromOptions(opts = {}) {
   const jobsDir = opts.jobsDir
     ? resolve(opts.jobsDir)
     : resolveDefaultJobsDir(opts.configPath || '', opts.workdir || '.');
-  const selection=modelPlan({...opts,prompt,tasks,model:opts.model || opts.webModel},backend);
+  const selection=modelPlan({...opts,prompt,tasks,model:opts.model || opts.webModel},backend==='background'?'web':backend);
 
   if(backend==='desktop') {
     const meta=prepareDesktop({...opts,prompt,selection},makeJobId(),jobsDir,validateSafeRelativeFiles(opts.contextFiles));
     return {meta,jobsDir};
   }
+  if(backend==='background'){
+    prompt=packText(prompt,opts.workdir||'.',validateSafeRelativeFiles(opts.contextFiles));
+  }
   const meta = createHandoffJob({
+    backend,
     selection,
     workdir: opts.workdir || process.cwd(),
     prompt,
@@ -133,7 +139,7 @@ export function runDelegate(opts = {}) {
   const { command, preview } = buildPsCommand(meta, {
     configPath: opts.configPath ? resolveConfigPath(opts.configPath) : '',
     contextFiles: opts.contextFiles || [],
-    minChars: opts.minChars,
+    minChars: opts.minChars || (meta.backend==='background'?1:undefined),
     requiredSection: opts.requiredSection || [],
     webModel: meta.model_sticky ? 'KeepLight' : meta.model,
     keepChat: Boolean(opts.keepChat),
@@ -160,6 +166,7 @@ export function runDelegate(opts = {}) {
     ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
     {
       encoding: 'utf8',
+      windowsHide: true,
       cwd: meta.workdir,
       timeout: Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 600000,
     }

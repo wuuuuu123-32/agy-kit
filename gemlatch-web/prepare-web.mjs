@@ -54,7 +54,7 @@ async function main() {
   }
 
   let createdTab = false;
-  let tab = pageTabs.find((t) => HOME_RE.test(t.url || ''));
+  let tab = !args.includes('--fresh') && pageTabs.find((t) => HOME_RE.test(t.url || ''));
   if (!tab) {
     if (skipNav) {
       console.log(JSON.stringify({ ok: false, reason: 'open_clean_gemini_home' }));
@@ -130,6 +130,8 @@ async function main() {
       process.exit(2);
     }
 
+    const normalize=label=>label.replace(/(Neon|Helium|Carbon)(High|Low|Medium|Auto)\b/ig,'$1 $2');
+    btnText=normalize(btnText);
     const target=plan.sticky && /\bHelium\b/i.test(btnText)?'Helium':plan.model;
     const selected=new RegExp('\\b'+target+'\\b','i');
     if(selected.test(btnText) && /\bHigh\b/i.test(btnText) && !/\b(Low|Medium|Auto)\b/i.test(btnText)){
@@ -143,7 +145,7 @@ async function main() {
     await sleep(600);
 
     const modelChecked = await evalJs(`(() => {
-      const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => /\\b${target}\\b/i.test(e.innerText||''));
+      const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => /\\b${target}(?=High|Low|Medium|Auto|\\b)/i.test(e.innerText||''));
       if (!el) return 'MISSING';
       const c = el.getAttribute('aria-checked') || el.getAttribute('aria-selected') || '';
       if (c !== 'true') el.click();
@@ -194,7 +196,7 @@ async function main() {
       })`)) || '{}'
     );
 
-    if (!selected.test(finalInfo.btn || '')) {
+    if (!selected.test(normalize(finalInfo.btn || ''))) {
       console.log(JSON.stringify({ ok: false, reason: 'model_not_confirmed', btn: finalInfo.btn || '' }));
       process.exit(3);
     }

@@ -255,7 +255,7 @@ export function createHandoffJob(opts = {}) {
       prompt.trim(),
       '',
     ].join('\n');
-    writeFileSync(taskFile, taskContent, 'utf8');
+    writeFileSync(taskFile, opts.backend==='background'?prompt:taskContent, 'utf8');
   } else {
     if (!Array.isArray(tasks) || !tasks.length) {
       throw new Error('swarm 模式需要非空 tasks 数组');
@@ -279,6 +279,7 @@ export function createHandoffJob(opts = {}) {
   const nowIso = new Date().toISOString();
   const meta = {
     job_id: jobId,
+    ...(opts.backend?{backend:opts.backend}:{}),
     ...(opts.selection?{model:opts.selection.model,model_reason:opts.selection.reason,model_sticky:opts.selection.sticky,
       thinking:mode==='swarm'?'client_managed':'High'}:{}),
     mode,

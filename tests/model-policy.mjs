@@ -17,7 +17,7 @@ if(process.argv[2]){
     click(){clicks++;if(name==='High')high=true;else if(['Neon','Helium'].includes(name))current=name;}});
   globalThis.document={body:{click(){}},dispatchEvent(){},documentElement:{lang:'en'},
     querySelectorAll(selector){
-      if(selector==='button')return [item(current+(high?' High':''))];
+      if(selector==='button')return [item(current+(high?'High':''))];
       return ['Neon','Helium','Thinking level',...(mode==='missing'?[]:['High'])].map(item);
     }};
   globalThis.KeyboardEvent=class {};

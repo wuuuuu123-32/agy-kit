@@ -13,11 +13,17 @@ export function route(o) {
   check(!o.localOnly,'local_only 禁止云端派单');
   const backend = o.backend ?? 'web';
   const policy = o.foregroundPolicy ?? 'never';
-  check(['web','auto','desktop'].includes(backend) && ['never','isolated','active_only','idle_only','allow'].includes(policy),'无效的后端或前台策略');
+  check(['web','background','auto','desktop'].includes(backend) && ['never','isolated','active_only','idle_only','allow'].includes(policy),'无效的后端或前台策略');
   check(formats.includes(o.outputType ?? 'md'),'不支持该交付类型');
   const office = ['docx','xlsx'].includes(o.outputType);
+  const inline = backend==='auto' && !office && !o.contextFiles?.length && !o.template &&
+    !o.tasks && !o.tasksFile && (!o.mode || o.mode==='single') && !o.allowTextSentinel;
+  if(backend==='background' || inline){
+    check(!office && !o.tasks && !o.tasksFile && (!o.mode||o.mode==='single'),'后台直发仅支持单路文本');
+    return 'background';
+  }
   const desktop = backend === 'desktop' || (backend === 'auto' && !o.tasks && o.mode !== 'swarm' &&
-    process.env.AGY_DESKTOP_ROOT && (office || o.contextFiles?.length >= 2));
+    process.env.AGY_DESKTOP_ROOT && (office || (policy==='isolated' && o.contextFiles?.length >= 2)));
   if (!desktop) {
     check(!office,'指定格式或模型需要可用的桌面后端');
     return 'web';

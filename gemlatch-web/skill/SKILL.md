@@ -6,8 +6,14 @@ description: 允许等待的独立长文初稿（预计新增 ≥8000 字）或�
 
 ### 桌面任务（实验）
 
-仅在明确要求桌面交接且允许云端处理时用 CLI 的 --backend desktop。专用空目录由 AGY_DESKTOP_ROOT 指定，命名 agy-desktop-加至少四位唯一英文或数字后缀。仅指定必要的 --context-file。禁止挂载项目根、台账或敏感材料。Office 可能经 Drive。--local-only 拒绝两条云路径。
+仅在明确要求桌面交接且允许云端处理时用 CLI 的 --backend desktop。专用空目录由 AGY_DESKTOP_ROOT 指定，命名 agy-desktop-加至少四位唯一英文或数字后缀。仅指定必要的 --context-file。禁止挂载项目根、台账或敏感材料。Office 可能经 Drive。--local-only 拒绝所有云路径。
 默认 never。awaiting_user 表示已备好材料、未发送。不要擅自设置 AGY_DESKTOP_UI、唤起窗口、点击授权、改走网页或重复派单。用 wait <job_id> 或 status 按原工作区复查；artifact_verified 仍需人工或 High 内容复核。
+
+### 个人 Gemini App 与后台任务共存
+
+允许云端派单且个人 App 可能在用时，保留它的窗口和进程。独立文本优先用下方脚本目录中的 gemlatch-cli.mjs delegate --backend auto --workdir <目录> --prompt-file <指令文件>。需要读仓库、工具调用或 Swarm 时明确用 --backend web。不要把仓库工具请求当纯文本派发。
+明确允许将材料正文发往云端时可用 --backend background 加逐个 --context-file，限 UTF-8 的 md、txt、csv、tsv，合计含指令和包装不超过 96 KiB。设 --min-chars 和 --required-section 核验长交付。默认成功后尝试清理本次新对话，需留存加 --keep-chat。同账号历史和额度可能共享。
+使用已登录专用无头 Chrome 和已就绪的代理。冲突或未登录时报告原因，禁止弹窗或启动可见的设置脚本。background_send_unknown 仅用原报告恢复，禁止重新发送。仅原生 App 能做的 Office 任务保留桌面交接，禁止接管个人窗口。
 
 ### 静默及选模
 

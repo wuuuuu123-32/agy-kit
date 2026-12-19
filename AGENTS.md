@@ -2,6 +2,7 @@
 
 > 平台：Windows + Node.js 24+ + PowerShell 5.1 / 7+｜仓库：`https://github.com/wuuuuu123-32/agy-kit`｜设计详情与验收见 [UPDATE-PLAN.md](UPDATE-PLAN.md)、[ACCEPTANCE.md](ACCEPTANCE.md)、[v1.6.0 升级方案](UPDATE-PLAN-v1.6.0.md) 与 [v1.6.0 验收](ACCEPTANCE-v1.6.0.md)。
 > [v1.7.0 开发版](UPDATE-PLAN-v1.7.0.md) 已增加可选桌面任务。默认只准备文件，禁止自行启用 UI、弹前或重派。独立桌面与自动选模见 [静默方案](MODEL-QUIET-v1.7.md)。见 [验收边界](ACCEPTANCE-v1.7.0.md)。
+> 个人 App 与后台网页共存见 [共存方案与实测](COEXIST-v1.7.md)。禁止借用个人窗口、在代理缺失时拉起可见客户端、失败后自动改道或重派。
 > 网页基线：`v1.6.0-dev`（P0–P3 已联调并本机部署，新增零污染 `.gemini-handoff/` 交接 CLI/MCP 与 `agy-health.mjs` 只读体检；P4–P5 待评估）。
 
 ## 一、核心设计哲学

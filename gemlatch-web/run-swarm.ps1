@@ -326,6 +326,12 @@ try {
     }
 
     $st = Get-SwarmStatus -ProxyHost $proxyHost -ProxyPort $ProxyPort -Port $Port -CdpPort $CdpPort -NgrokUrl $ngrokUrl
+    if (!$SkipServiceEnsure) {
+        . (Join-Path $scriptDir 'quiet-browser.ps1')
+        if (!$st.proxy_ok) {throw 'quiet_proxy_unavailable'}
+        $quietPid=Start-QuietBrowser $CdpPort $chromeProfile $chromeExe $proxyHost $ProxyPort
+        $st.cdp_ok=$true
+    }
     if ($st.gateway_ok) {
         if (-not (Test-SemverAtLeast -Actual $st.gateway_version -Required "0.7.2") -or (-not $st.gateway_delegate) -or ($st.gateway_tools -lt 14)) {
             Write-Output (Write-SwarmJson -Ok:$false -ExitCode 21 -Status "gateway_version_mismatch" -Extra @{
@@ -341,25 +347,6 @@ try {
         Write-Output (Write-SwarmJson -Ok:$false -ExitCode 21 -Status "services_not_ready" -Extra @{ status_detail = $st })
         exit 21
     } else {
-        if (-not $st.proxy_ok) {
-            if ($proxyExe -and (Test-Path -LiteralPath $proxyExe)) {
-                Start-Process -FilePath $proxyExe | Out-Null
-                $delayMs = 250
-                $proxyEnd = $totalSw.Elapsed.TotalSeconds + 12
-                while ($totalSw.Elapsed.TotalSeconds -lt $proxyEnd) {
-                    Start-Sleep -Milliseconds $delayMs
-                    $delayMs = [Math]::Min(1000, $delayMs * 2)
-                    $probe = Get-SwarmStatus -ProxyOnly -ProxyHost $proxyHost -ProxyPort $ProxyPort -Port $Port -CdpPort $CdpPort -NgrokUrl $ngrokUrl
-                    $st.proxy_ok = $probe.proxy_ok
-                    if ($st.proxy_ok) { break }
-                }
-            }
-            if (-not $st.proxy_ok) {
-                Write-Output (Write-SwarmJson -Ok:$false -ExitCode 20 -Status "proxy_unavailable" -Extra @{ proxy_port = $ProxyPort })
-                exit 20
-            }
-        }
-
         $gemOut = Join-Path $runtimeDir "gemlatch-stdout.log"
         $gemErr = Join-Path $runtimeDir "gemlatch-stderr.log"
         $gemArgStr = Format-WinArg -ArgsList @("--root", $Root, "--allowlist", $allowlist, "--key-file", $keyFile, "--host", "127.0.0.1", "--port", "$Port", "--enable-delegate")
@@ -379,20 +366,6 @@ try {
                 if ($null -ne $oldAll) { $env:ALL_PROXY = $oldAll }
             }
         }
-        if (-not $st.cdp_ok) {
-            $chromeArgStr = Format-WinArg -ArgsList @(
-                "--remote-debugging-port=$CdpPort",
-                "--user-data-dir=$chromeProfile",
-                "--proxy-server=http://${proxyHost}:$ProxyPort",
-                "--proxy-bypass-list=localhost;127.0.0.1;<local>",
-                "--lang=en-US",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "https://gemini.google.com/app?hl=en"
-            )
-            Start-Process -FilePath $chromeExe -ArgumentList $chromeArgStr | Out-Null
-        }
-
         $delayMs = 250
         $svcWaitEnd = $totalSw.Elapsed.TotalSeconds + 20
         while ($totalSw.Elapsed.TotalSeconds -lt $svcWaitEnd) {
@@ -463,6 +436,7 @@ try {
     elseif ($StopOnError) { $useStopOnError = $true }
     elseif ($manifestCheck) { $useStopOnError = [bool]$manifestCheck.stop_on_error }
 
+    if (!$SkipServiceEnsure -and (Get-QuietListener $CdpPort) -ne $quietPid) {throw 'quiet_owner_changed'}
     $batchArgs = [System.Collections.Generic.List[string]]::new()
     $batchArgs.Add("delegate-batch")
     if ($BatchFile) {

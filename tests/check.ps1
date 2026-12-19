@@ -234,5 +234,6 @@ foreach ($script in 'dispatch-desktop.ps1','verify-office.ps1','isolated.ps1') {
 }
 node --test tests/desktop.mjs
 if ($LASTEXITCODE) { throw 'desktop tests failed' }
+& ./tests/quiet-browser.ps1
 node tests/model-policy.mjs
 if ($LASTEXITCODE) { throw 'model policy tests failed' }

@@ -1,3 +1,4 @@
+import {packText} from '../gemlatch-web/background-text.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync,mkdtempSync,writeFileSync,readFileSync,existsSync,rmSync,symlinkSync } from 'node:fs';
@@ -16,8 +17,13 @@ test.after(()=>rmSync(tmp,{recursive:true,force:true,maxRetries:3}));
 const opts={backend:'desktop',workdir,jobsDir,prompt:'仅测试材料甲'};
 test('默认保留网页，隐私禁止优先于两种后端',()=>{
   assert.equal(route({}),'web');
+  assert.equal(route({backend:'auto',prompt:'sample'}),'background');
+  for(const extra of [{template:'recon'},{mode:'swarm'},{allowTextSentinel:true},{contextFiles:['a.md']}])
+    assert.equal(route({backend:'auto',...extra}),'web');
   assert.equal(route({backend:'auto',outputType:'xlsx'}),'desktop');
-  for(const backend of ['auto','web','desktop']) assert.throws(()=>runDelegate({...opts,backend,localOnly:true}));
+  assert.equal(route({backend:'auto',contextFiles:['a.md','b.md']}),'web');
+  assert.equal(route({backend:'desktop',contextFiles:['a.md','b.md']}),'desktop');
+  for(const backend of ['auto','web','desktop','background']) assert.throws(()=>runDelegate({...opts,backend,localOnly:true}));
   for(const p of ['../x.md','config.json','.env','notes/x.txt','x.txt:stream.txt']) {
     assert.throws(()=>runDelegate({...opts,contextFiles:[p]}));
   }
@@ -47,6 +53,17 @@ function fixture(outputType) {
   const done=join(job.handoff_dir,'DONE.json');
   return {job,receipt,done,status:()=>inspectJobStatus(job.job_id,jobsDir),read:()=>readJobResult(job.job_id,jobsDir)};
 }
+test('无窗口直发仅打包明确选择的 UTF-8 纯文本',()=>{
+  writeFileSync(join(workdir,'test.txt'),'示例');
+  assert.equal(route({backend:'background'}),'background');
+  assert.ok(packText('核对',workdir,['test.txt']).includes('示例'));
+  for(const path of ['../a.txt','secret.txt','linked/fake.md','config.json'])assert.throws(()=>packText('test',workdir,[path]));
+  assert.throws(()=>packText('x'.repeat(100000),workdir,[]));
+  const r=runDelegate({...opts,backend:'background',dryRun:true,contextFiles:['test.txt']});
+  assert.match(r.command_preview,/-BackgroundText/);
+  assert.doesNotMatch(r.command_preview,/-ContextFile/);
+  assert.ok(!readFileSync(r.job.task_file,'utf8').includes(workdir));
+});
 test('静默交接、混单拒绝、重复读取重新验收',()=>{
   const a=fixture('md'), b=fixture('md');
   assert.equal(a.status().ready,false);

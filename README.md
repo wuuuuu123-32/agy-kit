@@ -2,6 +2,8 @@
 
 ### v1.7.0 开发版 · 静默与选模
 
+可以保持 Gemini App 打开。AGY 在独立的无窗口 Chrome 中执行网页任务。用 `--backend auto` 派发独立文本，用 `--backend background` 显式附带少量非敏感文本。需要仓库工具时选 `web`。原生任务模式仍受实例保护限制。见 [共存方案与实测](COEXIST-v1.7.md)。
+
 见 [技术方案与验收](MODEL-QUIET-v1.7.md)。单路网页启用 Helium / Neon 自动选模，独立核对 High。桌面任务模式不显示思考等级，仅核验模型。桌面允许选择 isolated，在单独的 Win32 桌面内驱动 Gemini。普通桌面已有 Gemini 时不会强制退出或抢占。
 
 ### 桌面静默交接
@@ -20,7 +22,7 @@ node $cli status $r.job.job_id
 
 - 等待期间可在方便时自行告诉 Gemini「仅处理指定编号子目录中的 TASK.md」，将编号替换为上一步的 job_id。Gemini 不会自动消费目录。等待超时保留材料，status 随时复查。jobs 是派单台账，最新产物状态以 status 为准。read 对 Markdown 返回正文，对 Office 仅返回路径、摘要及大小。
 - 默认 never 不启动或操作 Gemini。实验策略需 AGY_DESKTOP_UI 和 --foreground-policy 同时指定相同值。active_only 要求 Gemini 已在前台，idle_only 要求至少空闲 60 秒，allow 允许弹前。后两种可能打断用户。全部拒绝还原最小化窗口、复用非空输入框，不会自动重试。send_unknown 须查原单。
-- --backend auto 在配置目录且单任务指定 docx、xlsx 或至少两份材料时选择桌面，其他情况沿用网页，Office 缺环境时拒绝。要求严格不打扰请明确使用 desktop 和 never，网页启动浏览器也可能弹窗。--local-only 在准备前拒绝云交接。--dry-run 桌面只验证输入并生成台账。
+- 配好桌面目录后，auto 对 Office 或显式 isolated 且至少两份材料的单路任务选择桌面。Office 缺环境时拒绝。--local-only 在准备前拒绝云交接。--dry-run 桌面只验证输入并生成台账。
 - 每单最多 16 个工作区相对文件（单份 8 MiB，合计 16 MiB）。共享目录的任务可互见，禁止放入隐私资料。文件存放在任务子目录，未自动删除。任务交给 Gemini 后可能上传云端并经 Drive 中转。
 
 v1.6.0 演进中（P0–P3 已完成并验证，P4–P5 待评估），见 [GemLatch 0.7.2 升级方案](UPDATE-PLAN-v1.6.0.md) 与 [分阶段验收](ACCEPTANCE-v1.6.0.md)。已支持只读双路并发派单（`plan-swarm.mjs` + `run-swarm.ps1`）。
