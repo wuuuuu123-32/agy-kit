@@ -1,7 +1,7 @@
 // 统一 CLI 封装：衔接 zero-pollution handoff 台账、doctor 体检与 run-gemlatch / run-swarm 派单。
 import { packText } from './background-text.mjs';
 import { modelPlan,calibration } from './model-policy.mjs';
-import { isolatedControl, waitDesktop, route, prepareDesktop, sendDesktop } from './desktop.mjs';
+import { relayControl, isolatedControl, waitDesktop, route, prepareDesktop, sendDesktop } from './desktop.mjs';
 import { loadJobMeta, makeJobId, validateSafeRelativeFiles } from './handoff.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -134,7 +134,7 @@ export function runDelegate(opts = {}) {
     const start=performance.now();
     const status=sendDesktop(meta);
     const job=updateJobMeta(meta.job_id,{status,duration_ms:Math.round(performance.now()-start)},jobsDir);
-    return {ok:['submitted','awaiting_user'].includes(status),submitted:status==='submitted',status,job};
+    return {ok:['queued','submitted','awaiting_user'].includes(status),submitted:status==='submitted',status,job};
   }
   const { command, preview } = buildPsCommand(meta, {
     configPath: opts.configPath ? resolveConfigPath(opts.configPath) : '',
@@ -307,6 +307,7 @@ export async function runCli(argv) {
     : resolveDefaultJobsDir(opts.configPath || '', opts.workdir || '.');
 
   switch (command) {
+    case 'relay': return relayControl(positional[0]);
     case 'isolated': return isolatedControl(positional[0]);
     case 'calibrate': {
       const pairs=JSON.parse(stripBom(readFileSync(positional[0],'utf8')));
@@ -334,7 +335,7 @@ export async function runCli(argv) {
       return readJobResult(jobId, jobsDir, { maxChars: opts.maxChars || 16000 });
     }
     default:
-      throw new Error('用法: gemlatch-cli.mjs <doctor|calibrate|prepare|delegate|jobs|status|wait|read> [选项]');
+      throw new Error('用法: gemlatch-cli.mjs <relay|doctor|calibrate|prepare|delegate|jobs|status|wait|read> [选项]');
   }
 }
 

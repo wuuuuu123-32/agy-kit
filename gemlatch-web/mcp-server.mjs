@@ -61,7 +61,7 @@ export const TOOLS = [
       properties: {
         workdir: { type: 'string', description: '目标工作区根目录' },
         backend: { type:'string', enum:['web','desktop','background','auto'] },
-        foreground_policy: { type:'string', enum:['never','isolated','active_only','idle_only','allow'], description:'桌面默认 never，仅准备文件，禁止弹前' },
+        foreground_policy: { type:'string', enum:['never','relay','isolated','active_only','idle_only','allow'], description:'relay 仅向已配置的原生任务队列写文件，不能启动窗口。未配置时默认 never' },
         output_type: { type:'string', enum:['md','docx','xlsx'] },
         model: { type:'string', enum:['auto','Helium','氦','Neon','Carbon'] },
         local_only: { type:'boolean', description:'为真时禁止两种云端交接' },
@@ -86,7 +86,7 @@ export const TOOLS = [
       properties: {
         workdir: { type: 'string', description: '目标工作区根目录' },
         backend: { type:'string', enum:['web','desktop','background','auto'] },
-        foreground_policy: { type:'string', enum:['never','isolated','active_only','idle_only','allow'], description:'桌面默认 never，仅准备文件，禁止弹前' },
+        foreground_policy: { type:'string', enum:['never','relay','isolated','active_only','idle_only','allow'], description:'relay 仅向已配置的原生任务队列写文件，不能启动窗口。未配置时默认 never' },
         output_type: { type:'string', enum:['md','docx','xlsx'] },
         model: { type:'string', enum:['auto','Helium','氦','Neon','Carbon'] },
         local_only: { type:'boolean', description:'为真时禁止两种云端交接' },

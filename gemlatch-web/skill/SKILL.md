@@ -9,6 +9,10 @@ description: 允许等待的独立长文初稿（预计新增 ≥8000 字）或�
 仅在明确要求桌面交接且允许云端处理时用 CLI 的 --backend desktop。专用空目录由 AGY_DESKTOP_ROOT 指定，命名 agy-desktop-加至少四位唯一英文或数字后缀。仅指定必要的 --context-file。禁止挂载项目根、台账或敏感材料。Office 可能经 Drive。--local-only 拒绝所有云路径。
 默认 never。awaiting_user 表示已备好材料、未发送。不要擅自设置 AGY_DESKTOP_UI、唤起窗口、点击授权、改走网页或重复派单。用 wait <job_id> 或 status 按原工作区复查；artifact_verified 仍需人工或 High 内容复核。
 
+### 原生任务接力优先
+
+用户要求 Gemini App 任务模式与本地文件夹时只用 desktop，禁止自行转到 background 或 web。AGY_DESKTOP_UI=relay 且 AGY_DESKTOP_ROOT 指向本轮已初始化目录时，使用 delegate --backend desktop 发布文件，queued 只表示入队。由用户在空闲时显式允许一次 CLI relay arm。禁止自动启动、重试、改动 ARMED 或操作个人窗口。后续只用文件交接，尽快排队，用 wait、status 和 read 核对回执。每轮默认两单，沿用同一模型和上下文。未接单、已超时或需新一轮时报告状态，绝不自行唤醒。仅当用户允许网页时才使用下节。
+
 ### 个人 Gemini App 与后台任务共存
 
 允许云端派单且个人 App 可能在用时，保留它的窗口和进程。独立文本优先用下方脚本目录中的 gemlatch-cli.mjs delegate --backend auto --workdir <目录> --prompt-file <指令文件>。需要读仓库、工具调用或 Swarm 时明确用 --backend web。不要把仓库工具请求当纯文本派发。

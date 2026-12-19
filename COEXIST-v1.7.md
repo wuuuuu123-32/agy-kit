@@ -1,5 +1,7 @@
 # 个人 Gemini App 与 AGY 后台任务共存
 
+[同用户原生任务接力与实测](NATIVE-RELAY-v1.7.md) 支持一次显式启动后通过本地文件夹静默续单。默认每轮两单，禁止自动唤起或重派。
+
 ## 分工
 
 个人 App 由用户控制。AGY 的网页任务使用独立 Chrome 配置目录、无窗口进程、静音与禁通知参数。参考 [Chrome Headless](https://developer.chrome.com/docs/chromium/headless)。不恢复、移动、最小化或关闭个人窗口，不发系统按键。派单前检查本机调试端口的进程、可执行文件、配置目录与启动参数。冲突时停止，不自动打开登录页或代理软件。

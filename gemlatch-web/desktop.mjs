@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { watch, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { readdirSync, renameSync, watch, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -11,19 +11,21 @@ function check(ok, message) { if (!ok) throw Error(message); }
 
 export function route(o) {
   check(!o.localOnly,'local_only 禁止云端派单');
-  const backend = o.backend ?? 'web';
+  const backend = o.backend ?? (process.env.AGY_DESKTOP_UI==='relay' || o.foregroundPolicy==='relay'?'desktop':'web');
   const policy = o.foregroundPolicy ?? 'never';
-  check(['web','background','auto','desktop'].includes(backend) && ['never','isolated','active_only','idle_only','allow'].includes(policy),'无效的后端或前台策略');
+  check(['web','background','auto','desktop'].includes(backend) && ['never','relay','isolated','active_only','idle_only','allow'].includes(policy),'无效的后端或前台策略');
   check(formats.includes(o.outputType ?? 'md'),'不支持该交付类型');
   const office = ['docx','xlsx'].includes(o.outputType);
-  const inline = backend==='auto' && !office && !o.contextFiles?.length && !o.template &&
+  if(policy==='relay') check(['desktop','auto'].includes(backend),'relay 仅支持原生桌面');
+  const queued=policy==='relay' || (!o.foregroundPolicy && process.env.AGY_DESKTOP_UI==='relay');
+  const inline = !queued && backend==='auto' && !office && !o.contextFiles?.length && !o.template &&
     !o.tasks && !o.tasksFile && (!o.mode || o.mode==='single') && !o.allowTextSentinel;
   if(backend==='background' || inline){
     check(!office && !o.tasks && !o.tasksFile && (!o.mode||o.mode==='single'),'后台直发仅支持单路文本');
     return 'background';
   }
-  const desktop = backend === 'desktop' || (backend === 'auto' && !o.tasks && o.mode !== 'swarm' &&
-    process.env.AGY_DESKTOP_ROOT && (office || (policy==='isolated' && o.contextFiles?.length >= 2)));
+  const desktop = backend === 'desktop' || (backend === 'auto' && (queued || !o.tasks && o.mode !== 'swarm' &&
+    process.env.AGY_DESKTOP_ROOT && (office || (policy==='isolated' && o.contextFiles?.length >= 2))));
   if (!desktop) {
     check(!office,'指定格式或模型需要可用的桌面后端');
     return 'web';
@@ -78,8 +80,20 @@ export function prepareDesktop(o, id, jobsDir, paths) {
   const meta={job_id:id,backend:'desktop',mode:'single',status:o.dryRun?'dry_run':'prepared',
     handoff_dir:dir,task_file:join(dir,'TASK.md'),out_file:join(dir,'output',output),
     receipt_hash:digest(token),model:o.selection.model,model_reason:o.selection.reason,model_sticky:o.selection.sticky,
-    thinking:'not_exposed',foreground_policy:o.foregroundPolicy??(process.env.AGY_DESKTOP_UI==='isolated'?'isolated':'never'),
+    thinking:'not_exposed',foreground_policy:o.foregroundPolicy??(['isolated','relay'].includes(process.env.AGY_DESKTOP_UI)?process.env.AGY_DESKTOP_UI:'never'),
     context_files_count:paths.length,created_at:new Date().toISOString(),updated_at:new Date().toISOString()};
+  if(meta.foreground_policy==='relay' && !o.dryRun) {
+    const round=relayRoot();
+    const {jobs}=checkRelayOpen(round);
+    if(jobs.length){
+      const first=JSON.parse(file(join(round,'slot-1.json'),1024));
+      check(['Helium','Neon','Carbon'].includes(first.model),'首单模型无效');
+      check(meta.model_reason!=='manual' || meta.model===first.model,'本轮无法切换模型');
+      meta.model=first.model;
+      meta.model_reason='relay_inherited';
+      meta.model_sticky=false;
+    }
+  }
   mkdirSync(jobsDir,{recursive:true});
   if(!o.dryRun){
     mkdirSync(dir);
@@ -112,6 +126,7 @@ export function sendDesktop(meta) {
   // 仅本机进程环境能放开窗口操作，模型传参不能独自解除静默。
   if(meta.foreground_policy==='never' || process.env.AGY_DESKTOP_UI !== meta.foreground_policy)
     return 'awaiting_user';
+  if(meta.foreground_policy==='relay') return publishRelay(meta);
   const model=meta.model_sticky?'KeepLight':meta.model==='Helium'?'氦':meta.model;
   const args=[meta.job_id,dirname(meta.handoff_dir),model,meta.foreground_policy];
   const r=meta.foreground_policy==='isolated'?privateHost('dispatch',args):ps('dispatch-desktop.ps1',args);
@@ -149,11 +164,15 @@ export async function waitDesktop(meta,ms) {
 
 export function inspectDesktop(meta,read=false,limit=16000) {
   const info={...meta,ok:true,ready:false};
-  if(!['submitted','send_unknown','dispatching','awaiting_user','prepared','not_ready','not_idle','busy'].includes(meta.status)) return read?{...info,ok:false}:info;
+  if(!['queued','submitted','send_unknown','dispatching','awaiting_user','prepared','not_ready','not_idle','busy'].includes(meta.status)) return read?{...info,ok:false}:info;
   const dir=meta.handoff_dir, path=meta.out_file;
   const done=join(dir,'DONE.json');
   try {
     check(basename(dir)===meta.job_id && within(dir,path) && plain(dir).isDirectory(),'目录不符');
+    if(meta.status==='queued' && !existsSync(done)){
+      const stopped=existsSync(join(dirname(dir),'STOP'));
+      return {...info,ok:!read,status:stopped || Date.now()-Date.parse(meta.updated_at)>600000?'needs_review':'queued'};
+    }
     if(!existsSync(done)) return {...info,ok:!read,status:Date.now()-Date.parse(meta.updated_at)>600000?'needs_review':meta.status};
     const raw=file(done,8192);
     const receipt=JSON.parse(raw.toString('utf8').replace(/^\uFEFF/,''));
@@ -173,4 +192,70 @@ export function inspectDesktop(meta,read=false,limit=16000) {
     return {...info,status:'artifact_verified',ready:true,bytes:data.length,sha256:digest(data),
       ...(read && md?{content:text.slice(0,n),truncated:text.length>n}:{})};
   } catch { return {...info,ok:false,status:'needs_review'}; }
+}
+
+function relayRoot() {
+  const root=process.env.AGY_DESKTOP_ROOT;
+  check(process.env.AGY_DESKTOP_UI==='relay' && root && isAbsolute(root) &&
+    /^agy-desktop-[a-z0-9_-]{4,}$/i.test(basename(root)) && plain(root).isDirectory(),'需配置本轮独立目录和 relay');
+  return resolve(root);
+}
+function relayState(root) {
+  const config=JSON.parse(file(join(root,'relay.json'),1024));
+  check(config.version===1 && [2,3,4,5,6,7,8].includes(config.limit),'接力配置异常');
+  const jobs=readdirSync(root).filter(n=>/^READY-gl_\d{8}_\d{6}_[a-f0-9]{6}\.json$/.test(n));
+  return {jobs,limit:config.limit};
+}
+function checkRelayOpen(root) {
+  const state=relayState(root);
+  check(!existsSync(join(root,'STOP')) && state.jobs.length<state.limit,'本轮已停止或已满');
+  const armed=join(root,'ARMED');
+  if(existsSync(armed)){
+    check(Date.now()-plain(armed).mtimeMs<600000,'启动已超过十分钟，请检查原任务');
+    const done=state.jobs.map(name=>join(root,name.slice(6,-5),'DONE.json'));
+    if(done.length && done.every(path=>existsSync(path))){
+      check(Date.now()-Math.max(...done.map(p=>plain(p).mtimeMs))<120000,'空闲接力已过期');
+    }
+  }
+  return state;
+}
+function publishRelay(meta) {
+  const root=relayRoot();
+  check(resolve(dirname(meta.handoff_dir))===root,'本轮目录不符');
+  const {jobs}=checkRelayOpen(root);
+  const target=join(root,'READY-'+meta.job_id+'.json');
+  check(!existsSync(target),'禁止重发');
+  // 独占编号，冲突或崩溃时不得覆盖上一单。
+  const slot=join(root,'slot-'+(jobs.length+1)+'.json');
+  writeFileSync(slot,JSON.stringify({job_id:meta.job_id,model:meta.model}),{flag:'wx'});
+  const temp=join(meta.handoff_dir,'publishing');
+  writeFileSync(temp,JSON.stringify({job_id:meta.job_id}),{flag:'wx'});
+  renameSync(temp,target);
+  return 'queued';
+}
+export function relayControl(action) {
+  const root=relayRoot();
+  if(action==='init'){
+    const limit=Number(process.env.AGY_RELAY_LIMIT||2);
+    check(Number.isInteger(limit) && limit>=2 && limit<=8 && !readdirSync(root).length,'每轮需空目录，单数限 2 至 8');
+    writeFileSync(join(root,'relay.json'),JSON.stringify({version:1,limit}),{flag:'wx'});
+    return {ok:true,status:'initialized',limit};
+  }
+  const {jobs,limit}=relayState(root);
+  if(action==='stop'){
+    if(!existsSync(join(root,'STOP'))) writeFileSync(join(root,'STOP'),'stop',{flag:'wx'});
+    return {ok:true,status:'stop_requested'};
+  }
+  check(action==='arm' && process.env.AGY_RELAY_ARM==='once','首次启动需本机明确允许一次操作窗口');
+  check(jobs.length && !existsSync(join(root,'STOP')) && !existsSync(join(root,'ARMED')),'无任务、已停止或已尝试启动');
+  check(jobs.every(n=>!existsSync(join(root,n.slice(6,-5),'DONE.json'))),'禁止重新启动已执行的任务');
+  const first=JSON.parse(file(join(root,'slot-1.json'),1024));
+  check(jobs.includes('READY-'+first.job_id+'.json') && ['Neon','Helium','Carbon'].includes(first.model),'首单异常');
+  const folder=dirname(root);
+  check(/^agy-desktop-[a-z0-9_-]{4,}$/i.test(basename(folder)) && plain(folder).isDirectory(),'只允许挂载专用父目录');
+  writeFileSync(join(root,'ARMED'),first.job_id,{flag:'wx'});
+  const r=ps('dispatch-desktop.ps1',[first.job_id,folder,first.model==='Helium'?'氦':first.model,'relay',basename(root),String(limit)]);
+  const ok=r.status===0 && r.stdout.trim()==='SENT';
+  if(!ok && !existsSync(join(root,'STOP'))) writeFileSync(join(root,'STOP'),'review',{flag:'wx'});
+  return {ok,status:ok?'relay_started':r.status===18?'not_ready':'send_unknown'};
 }

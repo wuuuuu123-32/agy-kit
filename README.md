@@ -1,5 +1,7 @@
 # agy-kit — Antigravity 自动化套件与个人插件合集
 
+[同用户原生任务接力与实测](NATIVE-RELAY-v1.7.md) 支持一次显式启动后通过本地文件夹静默续单。默认每轮两单，禁止自动唤起或重派。
+
 ### v1.7.0 开发版 · 静默与选模
 
 可以保持 Gemini App 打开。AGY 在独立的无窗口 Chrome 中执行网页任务。用 `--backend auto` 派发独立文本，用 `--backend background` 显式附带少量非敏感文本。需要仓库工具时选 `web`。原生任务模式仍受实例保护限制。见 [共存方案与实测](COEXIST-v1.7.md)。

@@ -94,3 +94,50 @@ test('伪 Office 不能作为文本返回',()=>{
   writeFileSync(a.done,JSON.stringify(a.receipt));
   assert.equal(a.read().ok,false);
 });
+test('原生接力仅发布文件，首单回执后才创建第二单，不自动唤起 UI',async()=>{
+  const round=join(root,'agy-desktop-round1');
+  mkdirSync(round);
+  const original={...process.env};
+  try {
+    process.env.AGY_DESKTOP_ROOT=round;
+    process.env.AGY_DESKTOP_UI='relay';
+    delete process.env.AGY_RELAY_ARM;
+    delete process.env.AGY_RELAY_LIMIT;
+    const relay=cmd=>runCli(['relay',cmd]);
+    assert.equal((await relay('init')).limit,2);
+    await assert.rejects(relay('init'));
+    assert.equal(route({}),'desktop');
+    assert.equal(route({backend:'auto'}),'desktop');
+    assert.throws(()=>route({backend:'web',foregroundPolicy:'relay'}));
+    assert.throws(()=>runDelegate({...opts,localOnly:true}));
+    const a=runDelegate({...opts,backend:'auto',model:'Neon',contextFiles:['材料.txt']});
+    assert.equal(a.status,'queued');
+    assert.equal(a.submitted,false);
+    assert.equal(a.job.backend,'desktop');
+    assert.deepEqual(JSON.parse(readFileSync(join(round,'READY-'+a.job.job_id+'.json'))),{job_id:a.job.job_id});
+    assert.throws(()=>sendDesktop(a.job));
+    await assert.rejects(relay('arm'));
+    assert.ok(!existsSync(join(round,'ARMED')));
+    const finish=job=>{
+      const receipt=JSON.parse(readFileSync(job.task_file,'utf8').trim().split('\n').at(-1));
+      writeFileSync(job.out_file,'合成结果');
+      writeFileSync(join(job.handoff_dir,'DONE.json'),JSON.stringify(receipt));
+      assert.equal(readJobResult(job.job_id,jobsDir).content,'合成结果');
+    };
+    finish(a.job);
+    assert.throws(()=>runDelegate({...opts,model:'Helium'}));
+    const b=runDelegate({...opts,prompt:'提取内容'});
+    assert.equal(b.job.model_reason,'relay_inherited');
+    assert.equal(b.job.model,'Neon');
+    assert.equal(inspectJobStatus(b.job.job_id,jobsDir).status,'queued');
+    assert.throws(()=>runDelegate(opts));
+    finish(b.job);
+    assert.equal((await relay('stop')).status,'stop_requested');
+    assert.ok(!existsSync(join(round,'ARMED')));
+    assert.throws(()=>runDelegate(opts));
+  } finally {
+    for(const k of ['AGY_DESKTOP_ROOT','AGY_DESKTOP_UI','AGY_RELAY_ARM','AGY_RELAY_LIMIT']){
+      if(original[k]===undefined)delete process.env[k];else process.env[k]=original[k];
+    }
+  }
+});
