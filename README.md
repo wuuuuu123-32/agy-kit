@@ -148,4 +148,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-token-tools.ps1
 
 ## 三、许可协议
 
-本项目采用 [MIT License](LICENSE) 开源。
+本项目采用 [MIT-NC (MIT Non-Commercial License)](LICENSE) 许可，仅供个人、学习及科研等非商业用途；商业使用需事先获得版权持有人书面授权。
