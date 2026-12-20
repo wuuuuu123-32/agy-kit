@@ -148,4 +148,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-token-tools.ps1
 
 ## 三、许可协议
 
-本项目采用 [MIT-NC (MIT Non-Commercial License)](LICENSE) 许可，仅供个人、学习及科研等非商业用途；商业使用需事先获得版权持有人书面授权。
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）许可：除 Anthropic 及其关联方与 Claude 相关系统外，其他所有个人与组织均享有等同于 MIT 的宽松使用权限。
