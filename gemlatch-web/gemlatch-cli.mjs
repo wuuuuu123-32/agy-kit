@@ -3,8 +3,9 @@ import { packText } from './background-text.mjs';
 import { modelPlan,calibration } from './model-policy.mjs';
 import { relayControl, isolatedControl, inspectDesktop, waitDesktop, route, prepareDesktop, sendDesktop } from './desktop.mjs';
 import { loadJobMeta, makeJobId, validateSafeRelativeFiles } from './handoff.mjs';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, lstatSync } from 'node:fs';
+import net from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -22,6 +23,124 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 
 function stripBom(text) {
   return typeof text === 'string' && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+function redactText(input, maxLen = 240) {
+  let s = String(input ?? '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  s = s.replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '<email>');
+  s = s.replace(/https?:\/\/[a-z0-9.-]+\.ngrok(?:-free)?\.(?:app|io|dev)\S*/gi, '<ngrok-url>');
+  s = s.replace(/(?:ghp_[A-Za-z0-9]{12,}|sk-[A-Za-z0-9]{12,}|AIza[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._-]{10,})/g, '<secret>');
+  s = s.replace(/[A-Za-z]:\\(?:Users|Windows|Program Files|AppData)[^\s"',;)]*/gi, '<path>');
+  s = s.replace(/\/(?:Users|home)\/[^\s"',;)]*/g, '<path>');
+  return s.length > maxLen ? s.slice(0, maxLen) + '…' : s;
+}
+
+export function sanitizeDetail(raw) {
+  if (raw == null) return { error_reason: '', detail: '', hint: '' };
+  const rawStr = typeof raw === 'string' ? raw.trim() : JSON.stringify(raw);
+  if (!rawStr) return { error_reason: '', detail: '', hint: '' };
+  let errorReason = '';
+  let hint = '';
+  let parsed = null;
+  try {
+    parsed = typeof raw === 'object' ? raw : JSON.parse(rawStr);
+  } catch {
+    const start = rawStr.indexOf('{');
+    const end = rawStr.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try { parsed = JSON.parse(rawStr.slice(start, end + 1)); } catch {}
+    }
+  }
+  if (parsed && typeof parsed === 'object') {
+    const cand = String(parsed.reason || parsed.error_reason || parsed.error || '').trim();
+    if (/^[a-z0-9_.:-]{2,64}$/i.test(cand)) errorReason = cand;
+    if (typeof parsed.hint === 'string' && parsed.hint.trim()) {
+      hint = redactText(parsed.hint, 160);
+    }
+  }
+  const detail = redactText(rawStr, 240);
+  if (!errorReason && /^(quiet_proxy_unavailable|quiet_profile_busy|not_logged_in|model_option_missing|model_button_not_found|prepare_timeout)\b/i.test(detail)) {
+    errorReason = detail.split(/[\s:]/)[0];
+  }
+  return { error_reason: errorReason, detail, hint };
+}
+
+function checkTcpPort(host, port, timeoutMs = 1500) {
+  return new Promise((done) => {
+    const sock = net.createConnection({ host, port: Number(port) });
+    let finished = false;
+    const finish = (ok) => {
+      if (finished) return;
+      finished = true;
+      try { sock.destroy(); } catch {}
+      done(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once('connect', () => finish(true));
+    sock.once('timeout', () => finish(false));
+    sock.once('error', () => finish(false));
+  });
+}
+
+async function openAuthWindow(opts) {
+  if (!opts.confirmUi) {
+    return {
+      ok: false,
+      status: 'confirmation_required',
+      hint: '该命令会弹出可见 Chrome 登录窗口，仅限人工在终端执行：加 --confirm-ui 确认',
+    };
+  }
+  const cfgPath = resolveConfigPath(opts.configPath || '');
+  if (!cfgPath || !existsSync(cfgPath)) {
+    return { ok: false, status: 'config_missing', hint: '未找到 gemlatch-web config.json' };
+  }
+  const cfg = JSON.parse(stripBom(readFileSync(cfgPath, 'utf8')));
+  const chromeExe = cfg.chromeExe || '';
+  const profileDir = cfg.chromeProfileDir || '';
+  const proxyHost = cfg.proxyHost || '127.0.0.1';
+  const proxyPort = Number(cfg.proxyPort || 0);
+  if (!chromeExe || !existsSync(chromeExe)) {
+    return { ok: false, status: 'chrome_missing', hint: 'config.json 中的 chromeExe 不存在' };
+  }
+  if (!profileDir || !existsSync(profileDir)) {
+    return { ok: false, status: 'profile_missing', hint: 'config.json 中的 chromeProfileDir 不存在' };
+  }
+  if (proxyPort > 0) {
+    const proxyOk = await checkTcpPort(proxyHost, proxyPort);
+    if (!proxyOk) {
+      return { ok: false, status: 'proxy_unavailable', hint: '本地代理端口不可达，请先启动代理' };
+    }
+  }
+  const canon = resolve(profileDir).replace(/\\+$/, '');
+  const escaped = canon.replace(/'/g, "''");
+  const psCheck = `$p='${escaped}'; $re=[regex]::Escape($p); @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.Replace('/','\\').Replace('"','') -match "(?:^|\\s)--user-data-dir=$re\\\\?(?:\\s|$)" }).Count`;
+  const busyRes = spawnSync(resolveShellExe(), ['-NoProfile', '-Command', psCheck], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 8000,
+  });
+  const busyCount = Number(String(busyRes.stdout || '').trim());
+  if (Number.isFinite(busyCount) && busyCount > 0) {
+    return { ok: false, status: 'profile_busy', hint: '专用 Chrome 配置正在运行中，请先关闭后重试' };
+  }
+  const launchArgs = [
+    `--user-data-dir=${canon}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+  ];
+  if (proxyPort > 0) {
+    launchArgs.push(`--proxy-server=http://${proxyHost}:${proxyPort}`);
+    launchArgs.push('--proxy-bypass-list=localhost;127.0.0.1;<local>');
+  }
+  launchArgs.push('https://gemini.google.com/app?hl=en');
+  const child = spawn(chromeExe, launchArgs, {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: false,
+  });
+  child.unref();
+  return { ok: true, status: 'auth_window_opened', profile_ready: true };
 }
 
 function psSingleQuote(value) {
@@ -177,22 +296,23 @@ export function runDelegate(opts = {}) {
   const ok = Boolean(parsed ? parsed.ok : exitCode === 0);
   const status = parsed?.status || (ok ? 'completed' : 'delegate_failed');
   const reportPath = parsed?.summary_path || parsed?.report_path || null;
+  const diagSource = !ok ? (parsed?.detail || parsed?.error || proc.stderr || '') : '';
+  const diag = diagSource ? sanitizeDetail(diagSource) : { error_reason: '', detail: '', hint: '' };
 
-  const updated = updateJobMeta(
-    meta.job_id,
-    {
-      status,
-      exit_code: exitCode,
-      report_path: reportPath,
-      batch_id: parsed?.batch_id || meta.batch_id,
-      duration_ms: parsed?.duration_ms,
-      succeeded: parsed?.succeeded,
-      failed: parsed?.failed,
-    },
-    jobsDir
-  );
+  const metaPatch = {
+    status,
+    exit_code: exitCode,
+    report_path: reportPath,
+    batch_id: parsed?.batch_id || meta.batch_id,
+    duration_ms: parsed?.duration_ms,
+    succeeded: parsed?.succeeded,
+    failed: parsed?.failed,
+  };
+  if (diag.error_reason) metaPatch.error_reason = diag.error_reason;
+  if (diag.detail) metaPatch.detail = diag.detail;
+  const updated = updateJobMeta(meta.job_id, metaPatch, jobsDir);
 
-  return {
+  const result = {
     ok,
     dry_run: false,
     exit_code: exitCode,
@@ -200,6 +320,10 @@ export function runDelegate(opts = {}) {
     job: updated,
     report_path: reportPath,
   };
+  if (diag.error_reason) result.error_reason = diag.error_reason;
+  if (diag.detail) result.detail = diag.detail;
+  if (diag.hint) result.hint = diag.hint;
+  return result;
 }
 
 export function parseCliArgs(argv) {
@@ -293,6 +417,9 @@ export function parseCliArgs(argv) {
       case 'no-stop-on-error':
         opts.noStopOnError = true;
         break;
+      case 'confirm-ui':
+        opts.confirmUi = true;
+        break;
       default:
         throw new Error(`未知参数: --${key}`);
     }
@@ -352,6 +479,8 @@ export async function runCli(argv) {
       const pairs=JSON.parse(stripBom(readFileSync(positional[0],'utf8')));
       return {ok:true,net_ms:calibration(pairs),pairs:pairs.length};
     }
+    case 'auth-open':
+      return await openAuthWindow(opts);
     case 'doctor':
       return await runDoctor({ configPath: opts.configPath || '' });
     case 'prepare': {
@@ -375,7 +504,7 @@ export async function runCli(argv) {
       return readJobResult(jobId, jobsDir, { maxChars: opts.maxChars || 16000 });
     }
     default:
-      throw new Error('用法: gemlatch-cli.mjs <relay|doctor|calibrate|prepare|delegate|jobs|status|wait|recover|read> [选项]');
+      throw new Error('用法: gemlatch-cli.mjs <relay|doctor|auth-open|calibrate|prepare|delegate|jobs|status|wait|recover|read> [选项]');
   }
 }
 

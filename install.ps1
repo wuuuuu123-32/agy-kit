@@ -5,7 +5,8 @@ param(
     [switch]$SkipGemlatch,
     [switch]$SkipPlugins,
     [switch]$SkipMailboxNotify,
-    [switch]$InstallGlobalRuleTemplate
+    [switch]$InstallGlobalRuleTemplate,
+    [switch]$RegisterGemlatchMcp
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,7 +22,7 @@ $scriptsDst = Join-Path $TargetRoot "scripts"
 $benchDst = Join-Path $scriptsDst "bench"
 New-Item -ItemType Directory -Force -Path $pluginsDst, $skillsDst, $scriptsDst, $benchDst | Out-Null
 
-foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-brief.mjs", "agy-map.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
+foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
     $srcScript = Join-Path $repoRoot ("scripts\" + $sf)
     if (Test-Path -LiteralPath $srcScript) {
         Copy-Item -LiteralPath $srcScript -Destination (Join-Path $scriptsDst $sf) -Force
@@ -98,8 +99,37 @@ if ($InstallGlobalRuleTemplate) {
     }
 }
 
+if ($RegisterGemlatchMcp -and -not $SkipGemlatch) {
+    $mcpCfgPath = Join-Path $TargetRoot "mcp_config.json"
+    $glMcpScript = (Join-Path $skillsDst "gemlatch-web\scripts\mcp-server.mjs") -replace '\\', '/'
+    $mcpObj = $null
+    if (Test-Path -LiteralPath $mcpCfgPath) {
+        $rawMcp = [IO.File]::ReadAllText($mcpCfgPath, [System.Text.Encoding]::UTF8)
+        if ($rawMcp.Trim()) {
+            $mcpObj = $rawMcp | ConvertFrom-Json
+        }
+    }
+    if (-not $mcpObj) {
+        $mcpObj = [PSCustomObject]@{ mcpServers = [PSCustomObject]@{} }
+    } elseif (-not $mcpObj.PSObject.Properties['mcpServers'] -or -not $mcpObj.mcpServers) {
+        $mcpObj | Add-Member -NotePropertyName 'mcpServers' -NotePropertyValue ([PSCustomObject]@{}) -Force
+    }
+    $glEntry = [PSCustomObject]@{
+        command = 'node'
+        args    = @($glMcpScript)
+    }
+    if ($mcpObj.mcpServers.PSObject.Properties['gemlatch']) {
+        $mcpObj.mcpServers.gemlatch = $glEntry
+    } else {
+        $mcpObj.mcpServers | Add-Member -NotePropertyName 'gemlatch' -NotePropertyValue $glEntry
+    }
+    $jsonOut = ($mcpObj | ConvertTo-Json -Depth 12) + "`n"
+    [IO.File]::WriteAllText($mcpCfgPath, $jsonOut, [System.Text.UTF8Encoding]::new($false))
+    Write-Host "[mcp] Registered gemlatch -> $mcpCfgPath" -ForegroundColor Green
+}
+
 $requiredChecks = New-Object System.Collections.Generic.List[string]
-foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-brief.mjs", "agy-map.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
+foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
     $requiredChecks.Add((Join-Path $scriptsDst $sf))
 }
 foreach ($bf in @("agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {

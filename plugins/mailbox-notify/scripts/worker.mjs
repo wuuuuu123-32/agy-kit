@@ -13,10 +13,33 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..');
 const STATE_DIR = process.env.PLUGIN_DATA || path.join(PLUGIN_ROOT, '.state');
 const LOG_FILE = path.join(STATE_DIR, 'notify.log');
 
+const DEFAULT_LOG_MAX_BYTES = Number(process.env.AGY_NOTIFY_LOG_MAX_BYTES) || 256 * 1024;
+
+export function rotateLogIfNeeded(logFile, maxBytes = DEFAULT_LOG_MAX_BYTES, keepBytes = Math.max(1024, Math.floor(maxBytes / 2))) {
+  try {
+    const st = fs.statSync(logFile);
+    if (!st.isFile() || st.size <= maxBytes) return false;
+    const buf = fs.readFileSync(logFile);
+    let start = Math.max(0, buf.length - keepBytes);
+    if (start > 0) {
+      const nl = buf.indexOf(10, start);
+      if (nl >= 0 && nl + 1 < buf.length) start = nl + 1;
+    }
+    fs.copyFileSync(logFile, `${logFile}.1`);
+    const tmp = `${logFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, buf.subarray(start));
+    fs.renameSync(tmp, logFile);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function log(msg) {
   try {
     fs.mkdirSync(STATE_DIR, { recursive: true });
     fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${msg}\n`, 'utf8');
+    rotateLogIfNeeded(LOG_FILE);
   } catch {}
 }
 
@@ -198,6 +221,8 @@ async function main() {
   else if (mode === 'wait') await runWait(args[0], args[1], args[2]);
 }
 
-main().catch((e) => {
-  log(`Worker error: ${e?.stack || e?.message || e}`);
-});
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  main().catch((e) => {
+    log(`Worker error: ${e?.stack || e?.message || e}`);
+  });
+}

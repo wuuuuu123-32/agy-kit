@@ -1,6 +1,6 @@
 // 严格只读的 Antigravity 环境体检脚本：不修改/删除任何文件，不触碰 *.db，不输出敏感密钥。
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import os from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -315,11 +315,131 @@ function checkLargeTaskLogs(geminiHome, thresholdMb = 5) {
   };
 }
 
+function readTailText(filePath, maxBytes = 4096) {
+  let fd = -1;
+  try {
+    const st = statSync(filePath);
+    const readBytes = Math.min(st.size, maxBytes);
+    if (readBytes <= 0) return { size: st.size, text: '' };
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.alloc(readBytes);
+    readSync(fd, buf, 0, readBytes, st.size - readBytes);
+    return { size: st.size, text: buf.toString('utf8') };
+  } catch {
+    return { size: 0, text: '' };
+  } finally {
+    if (fd >= 0) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+function checkChannels(geminiHome, env = process.env) {
+  const issues = [];
+  const mailboxDir = join(geminiHome, 'config', 'plugins', 'mailbox-notify');
+  const mailbox = {
+    installed: existsSync(mailboxDir),
+    status: 'not_installed',
+    upstream_ok: null,
+    smart_digest: null,
+    recent_error: '',
+    log_kb: 0,
+  };
+  if (mailbox.installed) {
+    mailbox.status = 'ok';
+    const upstreamDir = env.AGY_MAILBOX_NOTIFY_DIR || resolve(mailboxDir, '..');
+    mailbox.upstream_ok = existsSync(join(upstreamDir, 'index.js'));
+    if (!mailbox.upstream_ok) {
+      mailbox.status = 'warn';
+      issues.push('mailbox_upstream_missing');
+    }
+    const mbCfg = readJsonSafe(join(mailboxDir, 'config.json'));
+    if (mbCfg && typeof mbCfg === 'object') {
+      if (typeof mbCfg.smartDigest === 'boolean') mailbox.smart_digest = mbCfg.smartDigest;
+    }
+    const logCandidates = [
+      join(geminiHome, 'antigravity', 'plugin_data', 'mailbox-notify', 'notify.log'),
+      join(mailboxDir, '.state', 'notify.log'),
+    ];
+    for (const lp of logCandidates) {
+      if (!existsSync(lp)) continue;
+      const tail = readTailText(lp, 4096);
+      mailbox.log_kb = Number((tail.size / 1024).toFixed(1));
+      const recentLines = tail.text.split(/\r?\n/).filter(Boolean).slice(-10);
+      if (recentLines.some((l) => /Missing dsh-mailbox-notify/i.test(l))) {
+        mailbox.recent_error = 'missing_upstream';
+        mailbox.status = 'warn';
+        issues.push('mailbox_recent_missing_upstream');
+      } else if (recentLines.some((l) => /Worker error/i.test(l))) {
+        mailbox.recent_error = 'worker_error';
+        mailbox.status = 'warn';
+        issues.push('mailbox_recent_worker_error');
+      }
+      if (tail.size > 256 * 1024) {
+        issues.push('mailbox_log_large');
+        if (mailbox.status === 'ok') mailbox.status = 'warn';
+      }
+      break;
+    }
+  }
+
+  const desktopRoot = String(env.AGY_DESKTOP_ROOT || '').trim();
+  const desktopUi = String(env.AGY_DESKTOP_UI || '').trim();
+  const desktop = {
+    root_configured: Boolean(desktopRoot),
+    root_valid: null,
+    global_relay_warning: desktopUi === 'relay',
+    status: 'ok',
+  };
+  if (desktopRoot) {
+    const validName = /^agy-desktop-[a-z0-9_-]{4,}$/i.test(basename(desktopRoot));
+    desktop.root_valid = validName && existsSync(desktopRoot);
+    if (!desktop.root_valid) {
+      desktop.status = 'warn';
+      issues.push('desktop_root_invalid');
+    }
+  }
+  if (desktop.global_relay_warning) {
+    desktop.status = 'warn';
+    issues.push('desktop_ui_global_relay');
+  }
+
+  const gemlatchSkillScript = join(geminiHome, 'config', 'skills', 'gemlatch-web', 'scripts', 'mcp-server.mjs');
+  const gemlatchMcp = {
+    skill_installed: existsSync(gemlatchSkillScript),
+    registered: false,
+    script_exists: false,
+    status: 'ok',
+  };
+  const mcpCandidates = [
+    join(geminiHome, 'config', 'mcp_config.json'),
+    join(geminiHome, 'antigravity', 'mcp_config.json'),
+  ];
+  for (const mp of mcpCandidates) {
+    const obj = readJsonSafe(mp);
+    const gl = obj?.mcpServers?.gemlatch;
+    if (gl && typeof gl === 'object') {
+      gemlatchMcp.registered = true;
+      const targetArg = Array.isArray(gl.args) ? String(gl.args[0] || '') : '';
+      gemlatchMcp.script_exists = targetArg ? existsSync(targetArg) : false;
+      break;
+    }
+  }
+  if (gemlatchMcp.registered && !gemlatchMcp.script_exists) {
+    gemlatchMcp.status = 'warn';
+    issues.push('gemlatch_mcp_broken_path');
+  }
+
+  const status = [mailbox.status, desktop.status, gemlatchMcp.status].includes('warn') ? 'warn' : 'ok';
+  return { status, issues, mailbox_notify: mailbox, desktop_relay: desktop, gemlatch_mcp: gemlatchMcp };
+}
+
 export function runHealthAudit({
   workspace = process.cwd(),
   geminiHome = join(os.homedir(), '.gemini'),
   logMb = 5,
   skipVersion = false,
+  env = process.env,
 } = {}) {
   const absWorkspace = resolve(workspace);
   const absGeminiHome = resolve(geminiHome);
@@ -328,8 +448,9 @@ export function runHealthAudit({
   const rules = checkRuleFiles(absGeminiHome, absWorkspace);
   const ecosystem = checkSkillsMcpHooks(absGeminiHome);
   const taskLogs = checkLargeTaskLogs(absGeminiHome, logMb);
+  const channels = checkChannels(absGeminiHome, env);
 
-  const statuses = [versions.status, rules.status, ecosystem.status, taskLogs.status];
+  const statuses = [versions.status, rules.status, ecosystem.status, taskLogs.status, channels.status];
   const overallStatus = statuses.includes('critical')
     ? 'critical'
     : statuses.includes('warn')
@@ -346,6 +467,7 @@ export function runHealthAudit({
     rules,
     ecosystem,
     task_logs: taskLogs,
+    channels,
   };
 }
 
@@ -401,6 +523,26 @@ export function formatPrettyReport(rep) {
     }
   } else {
     lines.push(`   - 无超过 ${rep.task_logs.threshold_mb} MB 的大日志文件`);
+  }
+  if (rep.channels) {
+    lines.push('');
+    lines.push(`5. 核心通道与插件就绪检查 (${badge(rep.channels.status)})`);
+    const mb = rep.channels.mailbox_notify;
+    if (!mb.installed) {
+      lines.push('   - mailbox-notify: 未安装');
+    } else {
+      lines.push(
+        `   - mailbox-notify: 上游=${mb.upstream_ok ? '正常' : '缺失'}, smartDigest=${mb.smart_digest === null ? '默认(关)' : mb.smart_digest}, 日志=${mb.log_kb} KB${mb.recent_error ? `, 近期告警=${mb.recent_error}` : ''}`
+      );
+    }
+    const dt = rep.channels.desktop_relay;
+    lines.push(
+      `   - 桌面接力: AGY_DESKTOP_ROOT=${dt.root_configured ? (dt.root_valid ? '有效' : '无效') : '未配置'}${dt.global_relay_warning ? '（告警: 全局 AGY_DESKTOP_UI=relay 会劫持 --backend auto）' : ''}`
+    );
+    const gm = rep.channels.gemlatch_mcp;
+    lines.push(
+      `   - gemlatch MCP: ${gm.registered ? (gm.script_exists ? '已注册' : '路径失效') : gm.skill_installed ? '未注册（可用 install.ps1 -RegisterGemlatchMcp 注册）' : '未安装'}`
+    );
   }
   return lines.join('\n');
 }

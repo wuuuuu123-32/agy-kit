@@ -15,13 +15,21 @@ async function dashboard(root,from,until){
   const start=s=>Date.parse(s+'T00:00:00+08:00');
   if(!(start(from)<start(until))||day(start(from))!==from||day(start(until))!==until)throw Error('日期无效');
   const total=group(),dims={date:new Map(),model:new Map(),session:new Map(),task:new Map()};
+  const heavyTools=[];
+  const cacheDrops={count:0,model_switch_count:0,samples:[]};
   const qc={logs:0,unreadable:0,malformed:0,duplicates:0,missingTime:0};
+  const safeToolName=v=>{
+    const raw=typeof v==='string'?v.trim():'';
+    if(!raw)return '未知';
+    return /^[a-z][a-z0-9_.:-]{0,48}$/i.test(raw)?raw:'tool-'+alias(raw);
+  };
+  const safeModelName=v=>typeof v!=='string'?'未知':/^(gemini|claude|gpt|o[1-9])[-.a-z0-9]{0,60}$/i.test(v)?v:'模型-'+alias(v);
   for(const entry of fs.readdirSync(root,{withFileTypes:true})){
     if(!entry.isDirectory())continue;
     const file=path.join(root,entry.name,'.system_generated','logs','transcript_full.jsonl');
     if(!fs.existsSync(file))continue;
     const session=alias(entry.name),seen=new Set();
-    let task='未知',previous;
+    let task='未知',previous,prevPlanner=null;
     try{
       const lines=createInterface({input:fs.createReadStream(file,{encoding:'utf8'}),crlfDelay:Infinity});
       for await(const line of lines){
@@ -41,10 +49,39 @@ async function dashboard(root,from,until){
             g.matched++;g.toolChars=(g.toolChars??0)+len;
             g.estimatedToolTokens=(g.estimatedToolTokens??0)+Math.ceil(len/4);
           }
+          heavyTools.push({
+            date:previous.date,
+            session,
+            model:previous.model,
+            tool:previous.tool,
+            chars:len,
+            estimatedToolTokens:Math.ceil(len/4),
+          });
         }
         previous=null;
         if(r.type!=='PLANNER_RESPONSE'||t<start(from)||t>=start(until))continue;
-        const model=typeof r.model!=='string'?'未知':/^(gemini|claude|gpt|o[1-9])[-.a-z0-9]{0,60}$/i.test(r.model)?r.model:'模型-'+alias(r.model);
+        const model=safeModelName(r.model);
+        if(prevPlanner && t>=prevPlanner.t && (t-prevPlanner.t)<120000 && prevPlanner.context>=80000 && r.cache_read_tokens===0){
+          const switched=prevPlanner.model!==model;
+          cacheDrops.count++;
+          if(switched)cacheDrops.model_switch_count++;
+          if(cacheDrops.samples.length<10){
+            cacheDrops.samples.push({
+              date:day(t),
+              session,
+              prev_model:prevPlanner.model,
+              model,
+              prev_context:prevPlanner.context,
+              gap_sec:Math.round((t-prevPlanner.t)/1000),
+              switched,
+            });
+          }
+        }
+        if(valid(r.input_tokens)&&valid(r.cache_read_tokens)){
+          prevPlanner={t,model,context:r.input_tokens+r.cache_read_tokens};
+        } else {
+          prevPlanner=null;
+        }
         const groups=[total];
         for(const [dim,value] of Object.entries({date:day(t),session,task,model})){
           if(!dims[dim].has(value))dims[dim].set(value,group());
@@ -56,12 +93,34 @@ async function dashboard(root,from,until){
           if(fields.every(k=>valid(r[k])))g.complete++;
           fields.forEach((k,i)=>{if(valid(r[k])){g[k]=(g[k]??0)+r[k];g.known[i]++;}});
         }
-        if(calls===1&&valid(r.step_index))previous={step:r.step_index,groups};
+        if(calls===1&&valid(r.step_index)){
+          const tc=r.tool_calls[0];
+          const tool=safeToolName(tc?.name||tc?.function?.name);
+          previous={step:r.step_index,groups,date:day(t),model,tool};
+        }
       }
       qc.logs++;
     }catch{qc.unreadable++;}
   }
-  return {from,until,quota:null,qc,total,...Object.fromEntries(Object.entries(dims).map(([k,v])=>[k,Object.fromEntries([...v].sort(([a],[b])=>a.localeCompare(b)))]))};
+  heavyTools.sort((a,b)=>b.estimatedToolTokens-a.estimatedToolTokens);
+  const diagnostics={
+    heavy_tools:heavyTools.slice(0,10),
+    cache_drops:cacheDrops,
+  };
+  return {from,until,quota:null,qc,total,...Object.fromEntries(Object.entries(dims).map(([k,v])=>[k,Object.fromEntries([...v].sort(([a],[b])=>a.localeCompare(b)))])),diagnostics};
+}
+function diagHtml(diag){
+  if(!diag)return '';
+  const heavy=(diag.heavy_tools||[]).length
+    ?'<div><table><thead><tr><th>日期</th><th>会话</th><th>模型</th><th>工具</th><th>返回字符</th><th>估算 Token</th></tr></thead><tbody>'+
+      diag.heavy_tools.map(x=>'<tr>'+[x.date,x.session,x.model,x.tool,x.chars.toLocaleString('en-US'),x.estimatedToolTokens.toLocaleString('en-US')].map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'
+    :'<p>暂无高耗单工具记录。</p>';
+  const cd=diag.cache_drops||{count:0,model_switch_count:0,samples:[]};
+  const drops=(cd.samples||[]).length
+    ?'<div><table><thead><tr><th>日期</th><th>会话</th><th>前模型</th><th>当前模型</th><th>前上下文</th><th>间隔(秒)</th><th>切模型</th></tr></thead><tbody>'+
+      cd.samples.map(x=>'<tr>'+[x.date,x.session,x.prev_model,x.model,x.prev_context.toLocaleString('en-US'),x.gap_sec,x.switched?'是':'否'].map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'
+    :'<p>未检测到 ≥80K 上下文且 &lt;120s 的缓存归零事件。</p>';
+  return '<details open><summary>诊断洞察 · 高耗工具 Top-10 与缓存断崖 ('+cd.count+' 次 / 切模型 '+cd.model_switch_count+' 次)</summary>'+heavy+drops+'</details>';
 }
 function html(data){
   function table(items){
@@ -74,6 +133,7 @@ function html(data){
     '<style>body{font:15px/1.6 system-ui;color:#173149;background:#f3f6f7;max-width:1200px;margin:4% auto;padding:0 16px}div{overflow:auto;background:white;border-radius:12px;margin:12px 0}table{border-collapse:collapse;width:100%;white-space:nowrap}td,th{padding:10px;text-align:right;border-bottom:1px solid #e2eaee}td:first-child,th:first-child{text-align:left}th{color:#106660}summary{cursor:pointer;font-weight:bold;padding:10px 0}</style>'+
     '<h1>AGY · Token 用量</h1>'+data.from+' 至 '+data.until+' 前（东八区） · 官方剩余额度未知'+table({'已知合计':data.total})+
     '<p>括号为有记录轮次 / 总轮次。工具按调用时间归属，仅匹配相邻单次返回，每 4 字符粗估 1 Token，不叠加到输入。任务按最近一次用户输入划分。</p>'+
+    diagHtml(data.diagnostics)+
     Object.entries({date:'日期',model:'模型',session:'会话',task:'任务'}).map(([k,v])=>'<details '+(['date','model'].includes(k)?'open':'')+'><summary>'+v+' · '+Object.keys(data[k]).length+'</summary>'+table(data[k])+'</details>').join('')+
     '<p>全日志检查 · 读取 '+data.qc.logs+' · 无法读完 '+data.qc.unreadable+' · 损坏行 '+data.qc.malformed+' · 重复 '+data.qc.duplicates+' · 缺时间 '+data.qc.missingTime+'</p></html>';
 }
