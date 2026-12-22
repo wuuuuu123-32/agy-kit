@@ -6,14 +6,141 @@ param(
     [switch]$SkipPlugins,
     [switch]$SkipMailboxNotify,
     [switch]$InstallGlobalRuleTemplate,
+    [switch]$SyncGlobalRules,
+    [switch]$RollbackRules,
+    [string]$BackupFile = "",
     [switch]$RegisterGemlatchMcp
 )
 
 $ErrorActionPreference = "Stop"
 
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$ruleBeginMarker = "<!-- AGY-KIT:BEGIN -->"
+$ruleEndMarker = "<!-- AGY-KIT:END -->"
+
+function Read-Utf8NoBom([string]$Path) {
+    $raw = [IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+    if ($raw.Length -gt 0 -and $raw[0] -eq [char]0xFEFF) {
+        return $raw.Substring(1)
+    }
+    return $raw
+}
+
+function Write-Utf8NoBom([string]$Path, [string]$Content) {
+    $parent = Split-Path -Parent $Path
+    if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    [IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
+}
+
+function Get-ManagedRuleBlock([string]$TemplatePath) {
+    if (-not (Test-Path -LiteralPath $TemplatePath)) {
+        throw "Rule template not found: $TemplatePath"
+    }
+    $tpl = Read-Utf8NoBom $TemplatePath
+    $bMatches = [regex]::Matches($tpl, [regex]::Escape($ruleBeginMarker))
+    $eMatches = [regex]::Matches($tpl, [regex]::Escape($ruleEndMarker))
+    if ($bMatches.Count -ne 1 -or $eMatches.Count -ne 1) {
+        throw "Rule template markers invalid (expected exactly 1 BEGIN and 1 END): $TemplatePath"
+    }
+    $bIdx = $bMatches[0].Index
+    $eIdx = $eMatches[0].Index
+    if ($eIdx -le $bIdx) {
+        throw "Rule template markers out of order: $TemplatePath"
+    }
+    return $tpl.Substring($bIdx, ($eIdx + $ruleEndMarker.Length) - $bIdx)
+}
+
+function Sync-GlobalRulesFile([string]$RuleDst, [string]$TemplatePath) {
+    $block = Get-ManagedRuleBlock $TemplatePath
+    if (-not (Test-Path -LiteralPath $RuleDst)) {
+        $tplRaw = Read-Utf8NoBom $TemplatePath
+        Write-Utf8NoBom $RuleDst $tplRaw
+        $newBytes = $utf8NoBom.GetByteCount($tplRaw)
+        Write-Host "[rule] Installed template with managed block -> $RuleDst ($newBytes bytes)" -ForegroundColor Green
+        return
+    }
+
+    $orig = Read-Utf8NoBom $RuleDst
+    $bMatches = [regex]::Matches($orig, [regex]::Escape($ruleBeginMarker))
+    $eMatches = [regex]::Matches($orig, [regex]::Escape($ruleEndMarker))
+    if ($bMatches.Count -gt 1 -or $eMatches.Count -gt 1 -or ($bMatches.Count -ne $eMatches.Count)) {
+        throw "Refusing to overwrite $RuleDst : malformed AGY-KIT markers (BEGIN=$($bMatches.Count), END=$($eMatches.Count)). Fix markers manually or restore from backup."
+    }
+
+    $merged = ""
+    $action = ""
+    $eol = if ($orig.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $blockNorm = if ($eol -eq "`r`n") { ($block -replace "`r?`n", "`r`n") } else { ($block -replace "`r`n", "`n") }
+    if ($bMatches.Count -eq 1) {
+        $bIdx = $bMatches[0].Index
+        $eIdx = $eMatches[0].Index
+        if ($eIdx -le $bIdx) {
+            throw "Refusing to overwrite $RuleDst : AGY-KIT:END appears before AGY-KIT:BEGIN."
+        }
+        $before = $orig.Substring(0, $bIdx)
+        $after = $orig.Substring($eIdx + $ruleEndMarker.Length)
+        $merged = $before + $blockNorm + $after
+        $action = "updated"
+    } else {
+        $trimmed = $orig.TrimEnd("`r", "`n")
+        $merged = if ($trimmed.Length -gt 0) { $trimmed + $eol + $eol + $blockNorm + $eol } else { $blockNorm + $eol }
+        $action = "appended"
+    }
+
+    $origBytes = $utf8NoBom.GetByteCount($orig)
+    $mergedBytes = $utf8NoBom.GetByteCount($merged)
+    if ($orig -ceq $merged) {
+        Write-Host "[rule] Managed block already up to date ($mergedBytes bytes)" -ForegroundColor Green
+        return
+    }
+
+    $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss-fff")
+    $bakPath = "$RuleDst.bak.$stamp"
+    Write-Utf8NoBom $bakPath $orig
+    Write-Utf8NoBom $RuleDst $merged
+    Write-Host "[rule] Synced managed block ($action): $origBytes -> $mergedBytes bytes | backup: $bakPath" -ForegroundColor Green
+    if ($mergedBytes -gt 15360) {
+        Write-Host "[rule] WARNING: $RuleDst exceeds 15 KB ($mergedBytes bytes); consider trimming to avoid 24 KB truncation." -ForegroundColor Yellow
+    }
+}
+
+function Restore-GlobalRulesBackup([string]$RuleDst, [string]$TargetRootDir, [string]$ExplicitBackup) {
+    $chosen = $ExplicitBackup
+    if (-not $chosen) {
+        $cands = @(Get-ChildItem -LiteralPath $TargetRootDir -Filter "GEMINI.md.bak.*" -File -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+        if ($cands.Count -eq 0) {
+            throw "No GEMINI.md.bak.* backups found in $TargetRootDir"
+        }
+        $chosen = $cands[0].FullName
+    }
+    if (-not (Test-Path -LiteralPath $chosen -PathType Leaf)) {
+        throw "Backup file not found: $chosen"
+    }
+    $bakContent = Read-Utf8NoBom $chosen
+    if (Test-Path -LiteralPath $RuleDst) {
+        $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss-fff")
+        $preBak = "$RuleDst.pre-rollback.$stamp"
+        Write-Utf8NoBom $preBak (Read-Utf8NoBom $RuleDst)
+        Write-Host "[rule] Saved current file before rollback -> $preBak" -ForegroundColor Yellow
+    }
+    Write-Utf8NoBom $RuleDst $bakContent
+    $restoredBytes = $utf8NoBom.GetByteCount($bakContent)
+    $verifyBytes = $utf8NoBom.GetByteCount((Read-Utf8NoBom $RuleDst))
+    if ($restoredBytes -ne $verifyBytes) {
+        throw "Rollback verification failed: byte count mismatch ($restoredBytes vs $verifyBytes)"
+    }
+    Write-Host "[rule] Rolled back $RuleDst from $chosen ($verifyBytes bytes)" -ForegroundColor Green
+}
+
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $TargetRoot) {
     $TargetRoot = Join-Path $env:USERPROFILE ".gemini\config"
+}
+
+if ($RollbackRules) {
+    $ruleDst = Join-Path $TargetRoot "GEMINI.md"
+    Restore-GlobalRulesBackup $ruleDst $TargetRoot $BackupFile
+    exit 0
 }
 
 $pluginsDst = Join-Path $TargetRoot "plugins"
@@ -89,10 +216,14 @@ if (-not $SkipPlugins) {
     }
 }
 
-if ($InstallGlobalRuleTemplate) {
+if ($SyncGlobalRules) {
+    $ruleDst = Join-Path $TargetRoot "GEMINI.md"
+    $tplPath = Join-Path $repoRoot "rules\GEMINI.example.md"
+    Sync-GlobalRulesFile $ruleDst $tplPath
+} elseif ($InstallGlobalRuleTemplate) {
     $ruleDst = Join-Path $TargetRoot "GEMINI.md"
     if (Test-Path $ruleDst) {
-        Write-Host "[rule] $ruleDst already exists; skipped overwriting. See rules\GEMINI.example.md to merge manually." -ForegroundColor Yellow
+        Write-Host "[rule] $ruleDst already exists; skipped overwriting. Use -SyncGlobalRules to incrementally update the AGY-KIT managed block, or see rules\GEMINI.example.md." -ForegroundColor Yellow
     } else {
         Copy-Item (Join-Path $repoRoot "rules\GEMINI.example.md") $ruleDst
         Write-Host "[rule] Installed template -> $ruleDst" -ForegroundColor Green
@@ -143,12 +274,18 @@ if (-not $SkipGemlatch) {
 foreach ($pName in $installedPlugins) {
     $requiredChecks.Add((Join-Path $pluginsDst ($pName + "\plugin.json")))
 }
-if ($InstallGlobalRuleTemplate) {
+if ($InstallGlobalRuleTemplate -or $SyncGlobalRules) {
     $requiredChecks.Add((Join-Path $TargetRoot "GEMINI.md"))
 }
 foreach ($chk in $requiredChecks) {
     if (-not (Test-Path -LiteralPath $chk)) {
         throw "Install integrity check failed: missing $chk"
+    }
+}
+if ($SyncGlobalRules) {
+    $syncedRuleText = Read-Utf8NoBom (Join-Path $TargetRoot "GEMINI.md")
+    if (-not $syncedRuleText.Contains($ruleBeginMarker) -or -not $syncedRuleText.Contains($ruleEndMarker)) {
+        throw "Install integrity check failed: missing AGY-KIT managed block markers in GEMINI.md"
     }
 }
 

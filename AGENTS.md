@@ -1,6 +1,6 @@
 # agy-kit 新接手 Agent 研发指南
 
-[v1.8.0 更新方案](UPDATE-PLAN-v1.8.0.md) · [分阶段验收](ACCEPTANCE-v1.8.0.md)
+[v1.9.0 更新方案](UPDATE-PLAN-v1.9.0.md) · [v1.8.0 更新方案](UPDATE-PLAN-v1.8.0.md) · [分阶段验收](ACCEPTANCE-v1.8.0.md)
 
 [同用户原生任务接力与实测](NATIVE-RELAY-v1.7.md) 支持一次显式启动后通过本地文件夹静默续单。新队列默认不限制单数，依赖原生任务仍在执行。用 `relay status` 查文件活动，只有本机显式设置 `AGY_RELAY_RESTART=idle` 才允许新单触发空闲恢复，禁止盲目重派。
 
@@ -46,6 +46,12 @@
 5. **GemLatch 失败恢复与共享锁契约**：`run-gemlatch.ps1` 与 `run-swarm.ps1` 共享 `$runtimeDir/runner.lock`（冲突返回 `exit 16`），`run-swarm.ps1` 强制校验网关 `>= 0.7.2` 且 `tools >= 14` 并在 `finally` 还原工作根。单路提取失败（`exit 22`）保留原 `-OutFile` 与网页会话，优先用 `-RecoverFromReport <report_json>` 重提不重派；覆盖前 `[IO.File]::Replace` 留 `.bak` 并校验 `AGY_END` 哨兵；预算守卫只在派单前强截断，派单后给提取留宽限。
 6. **检索与桌面缓存红线**：`personal-memory` 中文短词维持子串匹配（禁用 FTS5 trigram，因 `<3` 字符失效）；`desktop-control` **禁止**默认开启 UIA 控件树短期缓存，每次操作现测界面并清空临时映射，提速靠按需常驻 PS 5.1 进程与批处理/局部截图。
 7. **规则瘦身、脱敏与语言**：全局/项目 `GEMINI.md` / `AGENTS.md` 务必控制在 **`< 15 KB`**（超 `24 KB` 会被截断）；所有提交、日志、台账及输出严禁包含 `config.json`、`skills-map.json`、`notes/`、`secret.key`、`ngrokUrl`、邮箱、API Token 或原始提示词正文；统一使用简体中文。
+
+### Non-goals（明确不做清单）
+- 不接入 Cookie 导出与私有协议逆向后端、多账号轮换、代理池或非官方思考强度开关。
+- 不自动注册公共第三方中转，不默认开启 GemLatch `Web Lead`，不引入常驻 ConPTY。
+- 不通过 UIA 自动激活个人窗口，不删除归属不明对话，不因发送超时自动重派。
+- 不新增通配高频热路径 Hook，不为省 Token 牺牲复杂任务质量，不增加外部 npm 依赖，不做 DSH 联动。
 
 ## 四、回归测试、体检与发版流程
 

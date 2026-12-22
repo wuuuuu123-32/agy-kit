@@ -48,6 +48,8 @@ node tests/agy-map.mjs "$d/full/scripts/agy-map.mjs"
 Assert-True ($LASTEXITCODE -eq 0) 'agy-map failed'
 node --test tests/v181-enhancements.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v181 enhancements failed'
+node --test tests/v190-step1.mjs
+Assert-True ($LASTEXITCODE -eq 0) 'v190 step1 tests failed'
 'PASS install core/full + scripts + selected'
 
 # 2) token-guard v2: 68KB tail, dedup, phase reset (280->55 and 220->135), 1M cache, overwrite head-hash, 4MB+ cold start, RTK strict flags
