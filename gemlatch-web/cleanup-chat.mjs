@@ -1,7 +1,23 @@
 // Deletes ONLY a specific Gemini Web chat by its exact hex chat_id (from gemlatch delegate chat_url).
-// Usage: node cleanup-chat.mjs <chat_id_or_url> [cdp_port]
-const rawArg = (process.argv[2] || '').trim();
-const cdpPort = process.argv[3] || '9222';
+// Usage: node cleanup-chat.mjs <chat_id_or_url> [cdp_port] [--target-id <id>]
+const rawCliArgs = process.argv.slice(2);
+let expectedTargetId = '';
+const posArgs = [];
+for (let i = 0; i < rawCliArgs.length; i++) {
+  const a = rawCliArgs[i];
+  if (a === '--target-id' && rawCliArgs[i + 1]) {
+    expectedTargetId = String(rawCliArgs[i + 1]).trim();
+    i++;
+    continue;
+  }
+  if (a.startsWith('--target-id=')) {
+    expectedTargetId = a.slice('--target-id='.length).trim();
+    continue;
+  }
+  posArgs.push(a);
+}
+const rawArg = (posArgs[0] || '').trim();
+const cdpPort = posArgs[1] || '9222';
 
 const m = rawArg.match(/^(?:https:\/\/gemini\.google\.com\/app\/)?([0-9a-f]{12,32})(?:[?#].*)?$/i);
 if (!m) {
@@ -26,6 +42,10 @@ async function main() {
   if (!tab) {
     console.log(JSON.stringify({ ok: false, reason: hits.length > 1 ? 'duplicate_gemini_tab' : 'no_gemini_tab', count: hits.length }));
     process.exit(1);
+  }
+  if (expectedTargetId && String(tab.id || '') !== expectedTargetId) {
+    console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: 'target_id_mismatch' }));
+    process.exit(2);
   }
 
   const ws = new WebSocket(tab.webSocketDebuggerUrl);
@@ -61,8 +81,6 @@ async function main() {
   };
 
   try {
-    await send('Page.bringToFront', {}, 3000).catch(() => {});
-
     await evalJs(`(() => {
       const openBtn = document.querySelector('button[aria-label="Open sidebar"], button[aria-label="Main menu"]');
       if (openBtn && openBtn.offsetParent !== null) openBtn.click();
@@ -116,9 +134,14 @@ async function main() {
 
     await sleep(400);
 
-    // Click Delete ONLY inside a unique visible overlay menu panel
+    // Click Delete ONLY inside a unique visible overlay menu panel (also re-verify no pre-existing dialog)
     const clickedDel = await evalJs(`(() => {
       if (location.pathname !== '/app/${chatId}') return 'MISMATCH';
+      const preDialogs = [...document.querySelectorAll('.cdk-overlay-container [role="dialog"], mat-dialog-container, .mdc-dialog--open')].filter((d) => {
+        const r = d.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      if (preDialogs.length > 0) return 'BUSY_PRE_DIALOG';
       const menus = [...document.querySelectorAll('.cdk-overlay-container [role="menu"], .cdk-overlay-container .mat-mdc-menu-panel, [role="menu"]')].filter((m) => {
         const r = m.getBoundingClientRect();
         return r.width > 0 && r.height > 0;

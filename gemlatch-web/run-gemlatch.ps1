@@ -91,18 +91,30 @@ function Get-GemStatus {
     return [PSCustomObject]@{ proxy_ok = $proxyOk; gateway_ok = $gwOk; ngrok_ok = $ngrokOk; cdp_ok = $cdpOk; root = $gwRoot; version = $gwVer; tools = $gwTools }
 }
 
-function Get-CdpChatIds {
+function Get-CdpChatSnapshot {
     param([int]$CdpPort)
     $ids = New-Object System.Collections.Generic.List[string]
     try {
         $tabs = Invoke-RestMethod "http://127.0.0.1:$CdpPort/json/list" -TimeoutSec 2
-        foreach ($t in $tabs) {
-            if ($t.type -eq 'page' -and $t.url -match '^https://gemini\.google\.com/app/([0-9a-f]{12,32})([?#].*)?$') {
+        if ($null -eq $tabs) {
+            return [PSCustomObject]@{ ok = $false; ids = @() }
+        }
+        $tabArr = @($tabs)
+        foreach ($t in $tabArr) {
+            if ($t -and $t.type -eq 'page' -and $t.url -match '^https://gemini\.google\.com/app/([0-9a-f]{12,32})([?#].*)?$') {
                 $ids.Add($Matches[1].ToLowerInvariant())
             }
         }
-    } catch {}
-    return @($ids | Select-Object -Unique)
+        return [PSCustomObject]@{ ok = $true; ids = @($ids | Select-Object -Unique) }
+    } catch {
+        return [PSCustomObject]@{ ok = $false; ids = @() }
+    }
+}
+
+function Get-CdpChatIds {
+    param([int]$CdpPort)
+    $snap = Get-CdpChatSnapshot -CdpPort $CdpPort
+    return @($snap.ids)
 }
 
 function ConvertTo-WorkspaceRelativeContextFile {
@@ -190,6 +202,8 @@ try {
     $repObj = $null
     $delExit = 0
     $beforeChatIds = @()
+    $beforeChatIdsVerified = $false
+    $cleanupTargetId = ""
 
     if ($isRecoverMode) {
         . (Join-Path $scriptDir 'quiet-browser.ps1')
@@ -222,9 +236,18 @@ try {
             if ($metaObj.min_chars -and -not $PSBoundParameters.ContainsKey('MinChars')) { $MinChars = [int]$metaObj.min_chars }
             if ($metaObj.required_section -and -not $PSBoundParameters.ContainsKey('RequiredSection')) { $RequiredSection = @($metaObj.required_section) }
             if ($metaObj.before_chat_ids) { $beforeChatIds = @($metaObj.before_chat_ids) }
+            if ($metaObj.PSObject.Properties['before_chat_ids_verified'] -and $metaObj.before_chat_ids_verified -eq $true) {
+                $beforeChatIdsVerified = $true
+            }
+            if ($metaObj.PSObject.Properties['target_id'] -and $metaObj.target_id) {
+                $cleanupTargetId = [string]$metaObj.target_id
+            }
             if (-not $repObj -and $metaObj.report_path -and (Test-Path -LiteralPath $metaObj.report_path)) {
                 try { $repObj = Get-Content -Raw -Encoding UTF8 -LiteralPath $metaObj.report_path | ConvertFrom-Json } catch {}
             }
+        }
+        if (-not $cleanupTargetId -and $repObj -and $repObj.PSObject.Properties['target_id'] -and $repObj.target_id) {
+            $cleanupTargetId = [string]$repObj.target_id
         }
         if (-not $tsTag -or -not $OutFile) {
             Write-Output (Write-ShortJson -Ok:$false -ExitCode 10 -Status "recover_missing_metadata" -Extra @{ report_path = $reportPath })
@@ -239,9 +262,13 @@ try {
             }
             $chatUrl=$matchesTab[0].url
         }
-        if (-not $chatUrl -and $beforeChatIds.Count -ge 0) {
-            $nowIds = Get-CdpChatIds -CdpPort $CdpPort
-            $addedIds = @($nowIds | Where-Object { $_ -notin $beforeChatIds })
+        if (-not $chatUrl -and $beforeChatIdsVerified) {
+            $nowSnap = Get-CdpChatSnapshot -CdpPort $CdpPort
+            if (-not $nowSnap.ok) {
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status "recover_chat_unverified" -Extra @{ report_path = $reportPath })
+                exit 22
+            }
+            $addedIds = @($nowSnap.ids | Where-Object { $_ -notin $beforeChatIds })
             if ($addedIds.Count -eq 1) {
                 $chatUrl = "https://gemini.google.com/app/" + $addedIds[0]
             } else {
@@ -358,7 +385,12 @@ try {
             exit 13
         }
         $WebModel = $prepared.model
-        $beforeChatIds = Get-CdpChatIds -CdpPort $CdpPort
+        $beforeSnap = Get-CdpChatSnapshot -CdpPort $CdpPort
+        $beforeChatIds = @($beforeSnap.ids)
+        $beforeChatIdsVerified = [bool]$beforeSnap.ok
+        if ($prepared.PSObject.Properties['tab_id'] -and $prepared.tab_id) {
+            $cleanupTargetId = [string]$prepared.tab_id
+        }
 
         if ($OutFile) {
             $Prompt += "`nReturn the entire Markdown in the final response. End the body with this exact standalone line before any GEMLATCH_DONE sentinel:`nAGY_END: $tsTag"
@@ -367,15 +399,17 @@ try {
         [System.IO.File]::WriteAllText($taskSpecFile, $Prompt, (New-Object System.Text.UTF8Encoding($false)))
 
         $metaRecord = [ordered]@{
-            selected_model   = $WebModel
-            thinking_level   = 'High'
-            run_id           = $tsTag
-            out_file         = if ($OutFile) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile) } else { "" }
-            min_chars        = $MinChars
-            required_section = @($RequiredSection)
-            report_path      = $reportPath
-            before_chat_ids  = @($beforeChatIds)
-            created_at       = (Get-Date).ToString('o')
+            selected_model           = $WebModel
+            thinking_level           = 'High'
+            run_id                   = $tsTag
+            out_file                 = if ($OutFile) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile) } else { "" }
+            min_chars                = $MinChars
+            required_section         = @($RequiredSection)
+            report_path              = $reportPath
+            before_chat_ids          = @($beforeChatIds)
+            before_chat_ids_verified = $beforeChatIdsVerified
+            target_id                = $cleanupTargetId
+            created_at               = (Get-Date).ToString('o')
         }
         [System.IO.File]::WriteAllText($metaPath, ($metaRecord | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
 
@@ -436,6 +470,7 @@ try {
     $reason = 'delegate_failed'
     $chatCleaned = $false
     $cleanupMs = 0
+    $cleanupSkippedReason = ''
     $method = 'none'
     $exitCode = $delExit
     $isNewChat = $false
@@ -450,7 +485,12 @@ try {
                 $method = 'report'
             } elseif ($chatUrl -match '^https://gemini\.google\.com/app/([0-9a-f]{12,32})([?#].*)?$') {
                 $chatHexId = $Matches[1].ToLowerInvariant()
-                $isNewChat = ($chatHexId -notin $beforeChatIds)
+                if ($beforeChatIdsVerified) {
+                    $isNewChat = ($chatHexId -notin $beforeChatIds)
+                } else {
+                    $isNewChat = $false
+                    $cleanupSkippedReason = 'unverified_chat_ownership'
+                }
                 $absOutFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile)
                 $outDir = Split-Path -Parent $absOutFile
                 if ($outDir) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
@@ -492,27 +532,39 @@ try {
     if ($verified) {
         $exitCode = 0
         $reason = 'completed'
-        if ($OutFile -and (-not $KeepChat) -and $isNewChat) {
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            $ErrorActionPreference = "Continue"
-            $null = & node $cleanupScript $chatUrl $CdpPort 2>&1
-            $chatCleaned = ($LASTEXITCODE -eq 0)
-            $ErrorActionPreference = "Stop"
-            $cleanupMs = [int]$sw.ElapsedMilliseconds
+        if ($OutFile -and (-not $KeepChat)) {
+            if ($isNewChat -and $beforeChatIdsVerified) {
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                $ErrorActionPreference = "Continue"
+                $cleanArgs = @($cleanupScript, $chatUrl, $CdpPort)
+                if ($cleanupTargetId) {
+                    $cleanArgs += @('--target-id', $cleanupTargetId)
+                }
+                $null = & node @cleanArgs 2>&1
+                $chatCleaned = ($LASTEXITCODE -eq 0)
+                $ErrorActionPreference = "Stop"
+                $cleanupMs = [int]$sw.ElapsedMilliseconds
+            } elseif (-not $beforeChatIdsVerified) {
+                $cleanupSkippedReason = 'unverified_chat_ownership'
+            } elseif (-not $cleanupSkippedReason) {
+                $cleanupSkippedReason = 'existing_chat_preserved'
+            }
         }
     }
 
     $resultObj = [ordered]@{
-        ok            = $verified
-        exit_code     = $exitCode
-        delegate_exit = $delExit
-        status        = $reason
-        out_file      = $absOutFile
-        out_chars     = $outChars
-        extract_method = $method
-        is_new_chat   = $isNewChat
-        chat_cleaned  = $chatCleaned
-        cleanup_ms    = $cleanupMs
+        ok                       = $verified
+        exit_code                = $exitCode
+        delegate_exit            = $delExit
+        status                   = $reason
+        out_file                 = $absOutFile
+        out_chars                = $outChars
+        extract_method           = $method
+        is_new_chat              = $isNewChat
+        before_chat_ids_verified = [bool]$beforeChatIdsVerified
+        chat_cleaned             = $chatCleaned
+        cleanup_skipped_reason   = $cleanupSkippedReason
+        cleanup_ms               = $cleanupMs
         meta_path     = $metaPath
         report_path   = $reportPath
         duration_ms   = [int]$totalSw.ElapsedMilliseconds

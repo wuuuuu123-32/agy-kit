@@ -50,6 +50,8 @@ node --test tests/v181-enhancements.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v181 enhancements failed'
 node --test tests/v190-step1.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v190 step1 tests failed'
+node --test tests/v190-step2.mjs
+Assert-True ($LASTEXITCODE -eq 0) 'v190 step2 tests failed'
 'PASS install core/full + scripts + selected'
 
 # 2) token-guard v2: 68KB tail, dedup, phase reset (280->55 and 220->135), 1M cache, overwrite head-hash, 4MB+ cold start, RTK strict flags
@@ -168,14 +170,15 @@ Assert-True ($tailIdx -gt 0) 'runner tail marker not found'
 $tail = $src.Substring($tailIdx)
 ([IO.File]::ReadAllText("$PSScriptRoot/runner.fixture", [Text.UTF8Encoding]::new($false)) + "`n" + $tail) | Set-Content -Encoding UTF8 "$d/test.ps1"
 
-foreach ($case in 'missing', 'freeze', 'empty', 'short', 'truncated', 'section', 'oldchat', 'recover', 'valid', 'expired', 'grace') {
+foreach ($case in 'missing', 'freeze', 'empty', 'short', 'truncated', 'section', 'oldchat', 'unverified', 'recover', 'valid', 'expired', 'grace') {
     [IO.File]::WriteAllText("$d/$case.md", "old`n", [Text.UTF8Encoding]::new($false))
     $res = (& "$d/test.ps1" $case) | ConvertFrom-Json
-    $pass = ($case -eq 'valid' -or $case -eq 'recover' -or $case -eq 'oldchat' -or $case -eq 'grace')
+    $pass = ($case -eq 'valid' -or $case -eq 'recover' -or $case -eq 'oldchat' -or $case -eq 'unverified' -or $case -eq 'grace')
     Assert-True ($res.ok -eq $pass) "runner ok mismatch: $case"
     if ($case -eq 'expired') { Assert-True ($res.status -eq 'extract_budget_exhausted' -and $res.exit_code -eq 22) 'expired recovery' }
     $expectedClean = ($case -eq 'valid' -or $case -eq 'recover')
     Assert-True ($res.chat_cleaned -eq $expectedClean) "runner cleanup mismatch: $case"
+    if ($case -eq 'unverified') { Assert-True ($res.cleanup_skipped_reason -eq 'unverified_chat_ownership') 'unverified skip reason mismatch' }
     $nowOld = ((Get-Content -Encoding UTF8 "$d/$case.md" -Raw).Trim() -eq 'old')
     Assert-True ($nowOld -ne $pass) "file replace mismatch: $case"
 }

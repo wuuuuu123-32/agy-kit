@@ -986,19 +986,23 @@ export function checkEffective({
     const extDst = join(glScriptsDir, 'extract-last-reply.mjs');
     const clnDst = join(glScriptsDir, 'cleanup-chat.mjs');
     const bgDst = join(glScriptsDir, 'background-text.mjs');
+    const runGlDst = join(glScriptsDir, 'run-gemlatch.ps1');
     const cmp = compareFilePairs([
       { label: 'background-text.mjs', src: srcIfRepo('gemlatch-web/background-text.mjs'), dst: bgDst },
       { label: 'extract-last-reply.mjs', src: srcIfRepo('gemlatch-web/extract-last-reply.mjs'), dst: extDst },
       { label: 'cleanup-chat.mjs', src: srcIfRepo('gemlatch-web/cleanup-chat.mjs'), dst: clnDst },
+      { label: 'run-gemlatch.ps1', src: srcIfRepo('gemlatch-web/run-gemlatch.ps1'), dst: runGlDst },
     ]);
     const extFocus = hasDefaultBringToFront(extDst);
     const clnFocus = hasDefaultBringToFront(clnDst);
     const focusFree = extFocus === false && clnFocus === false;
+    const runGlText = readTextSafe(runGlDst) || '';
+    const ownershipGuard = /before_chat_ids_verified/.test(runGlText) && /Get-CdpChatSnapshot/.test(runGlText);
     const hasRule = ruleHasKeyword(/--backend (auto|background)|gemlatch-cli\.mjs/);
     const missingRule = cmp.installedAll && !hasRule;
     const l2 = cmp.installedAll && hasRule;
     const l3 = l2;
-    const l4 = l3 && focusFree && (manualVerifyOk('gemlatch_quiet_background') || focusFree);
+    const l4 = l3 && focusFree && ownershipGuard;
     const u = trScan.usage.gemlatch_quiet_background;
     const gaps = [];
     if (cmp.mismatched.length) gaps.push(`副本与仓库哈希不一致: ${cmp.mismatched.join(', ')}`);
@@ -1006,6 +1010,9 @@ export function checkEffective({
     if (extFocus === true || clnFocus === true) {
       const files = [extFocus === true ? 'extract-last-reply.mjs' : '', clnFocus === true ? 'cleanup-chat.mjs' : ''].filter(Boolean);
       gaps.push(`默认路径仍含 Page.bringToFront: ${files.join(', ')}（待 Step 2 移除）`);
+    }
+    if (cmp.installedAll && !ownershipGuard) {
+      gaps.push('run-gemlatch.ps1 缺少归属证据链基础防误删(before_chat_ids_verified/Get-CdpChatSnapshot)');
     }
     modules.push(makeModule({
       id: 'gemlatch_quiet_background',
@@ -1019,9 +1026,9 @@ export function checkEffective({
       missingRule,
       recentCalls: u.calls,
       lastUsedAt: u.lastTs > 0 ? new Date(u.lastTs).toISOString() : null,
-      detail: `bring_to_front_extract=${extFocus}, bring_to_front_cleanup=${clnFocus}`,
+      detail: `bring_to_front_extract=${extFocus}, bring_to_front_cleanup=${clnFocus}, ownership_guard=${ownershipGuard}`,
       gap: gaps.length ? gaps.join('；') : null,
-      gapKind: (extFocus === true || clnFocus === true || cmp.mismatched.length) ? 'needs_attention' : undefined,
+      gapKind: (extFocus === true || clnFocus === true || !ownershipGuard || cmp.mismatched.length) ? 'needs_attention' : undefined,
     }));
   }
 

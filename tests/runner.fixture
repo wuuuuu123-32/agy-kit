@@ -18,6 +18,8 @@ try {
     $KeepChat = ($case -eq 'grace')
     $isRecoverMode = ($case -eq 'recover')
     $beforeChatIds = if ($case -eq 'oldchat') { @('1111111111111111') } else { @() }
+    $beforeChatIdsVerified = ($case -ne 'unverified')
+    $cleanupTargetId = ''
     $reportPath = "$PSScriptRoot\run_$case.json"
     $metaPath = "$PSScriptRoot\meta_$case.json"
     function Write-ShortJson([bool]$Ok, [int]$ExitCode, [string]$Status, [hashtable]$Extra = @{}) {
@@ -40,7 +42,8 @@ try {
                 'grace'     { 'chapter complete' }
                 'valid'     { 'chapter complete' }
                 'recover'   { 'chapter complete' }
-                'oldchat'   { 'chapter complete' }
+                'oldchat'    { 'chapter complete' }
+                'unverified' { 'chapter complete' }
                 'short'     { 'x' }
                 'truncated' { 'chapter [summary truncated]' }
                 default     { 'missing heading' }

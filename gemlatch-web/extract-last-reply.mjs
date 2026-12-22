@@ -112,8 +112,7 @@ async function main() {
     });
 
   try {
-    await send('Page.bringToFront', {}, 3000).catch(() => {});
-    await sleep(250);
+    await sleep(150);
 
     {
       let finished = false;
