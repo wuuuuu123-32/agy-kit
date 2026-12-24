@@ -280,7 +280,10 @@ async function main() {
       const box=inbox(STATE_DIR);
       try{
         if(reason==='USER_CANCELED')box.read(convId);
-        else if(box.add(convId,started))spawnWorker(['digest']);
+        else{
+          const titleSnippet = (state.lastUserInput || '未命名对话').replace(/\s+/g, ' ').trim().slice(0, 40);
+          if(box.add(convId,started,titleSnippet))spawnWorker(['digest']);
+        }
       }finally{box.close();}
     }else if (kind) {
       const payloadFile = path.join(STATE_DIR, `job-${safeId(convId)}-${now}.json`);

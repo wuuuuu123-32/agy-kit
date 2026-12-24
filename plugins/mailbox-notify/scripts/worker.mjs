@@ -190,6 +190,28 @@ async function runWait(stateFile, callId, timeoutMsStr) {
   await deliver(cfg, subject, lines.join('\n'));
 }
 
+export function formatDigestMail(cfg, n, titles = []) {
+  const items = (Array.isArray(titles) ? titles : [])
+    .map(t => String(t || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  const displayList = items.length ? items : Array.from({ length: n }, () => '未命名对话');
+  const uniqueForSubject = [...new Set(displayList)];
+  const subjectSummary = uniqueForSubject.length === 1
+    ? uniqueForSubject[0]
+    : `${uniqueForSubject.slice(0, 2).join('、')}${uniqueForSubject.length > 2 ? ` 等${n}项` : ''}`;
+  const subject = `${cfg.mailTag} 完成汇总 · ${n} · ${subjectSummary.slice(0, 60)}`;
+  const maxShow = 10;
+  const bodyLines = [
+    `共 ${n} 项任务完成：`,
+    ...displayList.slice(0, maxShow).map((t, i) => `${i + 1}. ${t}`),
+    ...(displayList.length > maxShow ? [`... 另有 ${displayList.length - maxShow} 项`] : []),
+    '',
+    '请在本机查看。',
+    ...(cfg.link ? [`远程查看: ${cfg.link}`] : []),
+  ];
+  return { subject, text: bodyLines.join('\n') };
+}
+
 async function digest(mode,id){
   const {inbox}=await import('./digest.mjs');
   const box=inbox(STATE_DIR);
@@ -207,9 +229,10 @@ async function digest(mode,id){
         cfg=loadConfig();
       }
     }
-    await box.flush(cfg,async n=>{
+    await box.flush(cfg,async (n,titles)=>{
       if(!['mail','both','ntfy'].includes(cfg.channel)||cfg.channel==='ntfy'&&!cfg.ntfy?.topic)throw Error('通知通道未配置');
-      await deliver({...cfg,cleanupOld:false},cfg.mailTag+' 完成汇总 · '+n,'共 '+n+' 项任务完成，请在本机查看。');
+      const { subject, text } = formatDigestMail(cfg, n, titles);
+      await deliver(cfg, subject, text);
     });
   }finally{box.close();}
 }

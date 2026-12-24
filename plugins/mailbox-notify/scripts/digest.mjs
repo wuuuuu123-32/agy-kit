@@ -9,12 +9,17 @@ export function inbox(dir){
   fs.mkdirSync(dir,{recursive:true});
   const db=new DatabaseSync(path.join(dir,'digest.sqlite'),{timeout:3000});
   db.exec("CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY, conv TEXT, stamp INTEGER, state TEXT)");
+  const cols=db.prepare('PRAGMA table_info(events)').all();
+  if(!cols.some(c=>c.name==='title')){
+    db.exec("ALTER TABLE events ADD COLUMN title TEXT NOT NULL DEFAULT ''");
+  }
   const set=db.prepare('UPDATE events SET state=? WHERE id=?');
-  const insert=db.prepare("INSERT OR IGNORE INTO events VALUES(?,?,?,'pending')");
+  const insert=db.prepare("INSERT OR IGNORE INTO events(id, conv, stamp, state, title) VALUES(?,?,?,'pending',?)");
   return {
-    add(conv,start){
+    add(conv,start,title=''){
       if(!conv||!Number.isSafeInteger(start)||start<=0)return false;
-      return insert.run(hash(JSON.stringify([conv,start])),hash(conv),start).changes===1;
+      const cleanTitle=String(title||'').replace(/\s+/g,' ').trim().slice(0,40);
+      return insert.run(hash(JSON.stringify([conv,start])),hash(conv),start,cleanTitle).changes===1;
     },
     read(conv,at=Date.now()){
       db.prepare("UPDATE events SET state='read' WHERE conv=? AND stamp<=? AND state='pending'").run(hash(conv),at);
@@ -27,12 +32,12 @@ export function inbox(dir){
       let batch;
       db.exec('BEGIN IMMEDIATE');
       try{
-        batch=db.prepare("SELECT id FROM events WHERE state='pending'").all();
+        batch=db.prepare("SELECT id, title FROM events WHERE state='pending' ORDER BY stamp ASC").all();
         for(const {id} of batch)set.run('review',id);
         db.exec('COMMIT');
       }catch(e){db.exec('ROLLBACK');throw e;}
       if(!batch.length)return 0;
-      await deliver(batch.length);
+      await deliver(batch.length,batch.map(r=>r.title||''));
       for(const {id} of batch)set.run('sent',id);
       return batch.length;
     },
