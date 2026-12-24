@@ -1,12 +1,12 @@
 ---
 name: gemlatch-web
-description: 允许等待的独立长文初稿（预计新增 ≥8000 字）或过滤后仍需大量跨材料综合时，使用同步单命令派单。
+description: 预计新增合计 ≥8000 字独立长稿/多日讲义初稿、大量跨材料综合或原生 Office/本地文件夹任务时，自发判断并派单（无需用户口头点名）。
 ---
 `prepare-web.mjs` 会复用干净 `/app?hl=en` 首页或新开专用空白标签页，不覆盖旧对话；禁止 `--detach`、自动点击权限卡或盲目重复派单。High 保留复杂推导与验收；短稿、急用与局部改动直接本地处理。
 
 ### 桌面任务（实验）
 
-仅在明确要求桌面交接且允许云端处理时用 CLI 的 --backend desktop。专用空目录由 AGY_DESKTOP_ROOT 指定，命名 agy-desktop-加至少四位唯一英文或数字后缀。仅指定必要的 --context-file。禁止挂载项目根、台账或敏感材料。Office 可能经 Drive。--local-only 拒绝所有云路径。
+遇到原生 Office（`.docx`/`.xlsx`）或需要 Gemini App 本地文件夹整理的任务时，Agent 应自发使用 CLI 的 `--backend desktop`（无需用户口头点名），前提是允许云端处理。专用空目录由 AGY_DESKTOP_ROOT 指定，命名 agy-desktop-加至少四位唯一英文或数字后缀。仅指定必要的 --context-file。禁止挂载项目根、台账或敏感材料。Office 可能经 Drive。--local-only 拒绝所有云路径。
 默认 never。awaiting_user 表示已备好材料、未发送。不要擅自设置 AGY_DESKTOP_UI、唤起窗口、点击授权、改走网页或重复派单。用 wait <job_id> 或 status 按原工作区复查；artifact_verified 仍需人工或 High 内容复核。
 
 ### 原生任务接力优先
@@ -14,6 +14,8 @@ description: 允许等待的独立长文初稿（预计新增 ≥8000 字）或�
 用户要求 Gemini App 任务模式与本地文件夹时只用 desktop，禁止自行转到 background 或 web。AGY_DESKTOP_UI=relay 且 AGY_DESKTOP_ROOT 指向本轮已初始化目录时，使用 delegate --backend desktop 发布文件，queued 只表示入队。由用户在空闲时显式允许一次 CLI relay arm。禁止自行设置启动或恢复权限、重试、改动 ARMED 或操作个人窗口。若本机已启用 AGY_RELAY_RESTART=idle，可由新单触发一次空闲恢复。restart_pending 时用 relay status 复查，禁止重复派单。后续只用文件交接，尽快排队，用 wait、status 和 read 核对回执。新版 relay init 默认不限制单数，沿用同一模型和上下文。用 relay status 查回执文件与 PULSE.json 活动，recent_activity 仅表示近期文件变化。stale 或 unconfirmed 时不能承诺接单，stop_requested 时停止派发。ended 只在本机明确允许空闲恢复且没有 STOP 时可派新单。请勿把排队、心跳或文件数量当成交付。未接单、已超时或需新一轮时报告状态，绝不自行唤醒。仅当用户允许网页时才使用下节。
 
 ### 个人 Gemini App 与后台任务共存
+
+凡预计新增合计 ≥8,000 字的长稿或学习包 Markdown+LaTeX 正文初稿，即使需要拆成多份文件，也应自发先调 `gemlatch-cli.mjs doctor` 核验并优先走 `--backend background` 或 `--backend web`，严禁以“含 LaTeX / 拆多文件”为由改用大批 `Model: inherit` 原生子代理绕过；未登录时报告原因并提示用户运行 `auth-open --confirm-ui`，禁止自行弹窗。
 
 允许云端派单且个人 App 可能在用时，保留它的窗口和进程。独立文本优先用下方脚本目录中的 gemlatch-cli.mjs delegate --backend auto --workdir <目录> --prompt-file <指令文件>。需要读仓库、工具调用或 Swarm 时明确用 --backend web。不要把仓库工具请求当纯文本派发。
 明确允许将材料正文发往云端时可用 --backend background 加逐个 --context-file，限 UTF-8 的 md、txt、csv、tsv，合计含指令和包装不超过 96 KiB。设 --min-chars 和 --required-section 核验长交付。默认成功后尝试清理本次新对话，需留存加 --keep-chat。同账号历史和额度可能共享。
