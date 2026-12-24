@@ -481,6 +481,73 @@ function inspectRunnerLockState(keyFilePath) {
   }
 }
 
+export function evaluateGatewayHealth(
+  healthJson,
+  { requireDelegate = true, minTools = 14, minVersion = '0.7.2' } = {}
+) {
+  if (!healthJson || typeof healthJson !== 'object') {
+    return { ok: false, reason: 'not_running', delegate: false, version: '', tools: 0, root: '', version_ok: false };
+  }
+  const statusOk = healthJson.status === 'ok';
+  const delegate = Boolean(healthJson.delegate);
+  const version = healthJson.version ? String(healthJson.version) : '';
+  const tools =
+    healthJson.tools !== undefined && healthJson.tools !== null ? Number(healthJson.tools) : 0;
+  const root = healthJson.root ? String(healthJson.root) : '';
+  const versionOk =
+    statusOk &&
+    (!requireDelegate || delegate) &&
+    tools >= minTools &&
+    testSemverAtLeast(version, minVersion);
+  const ok = statusOk && (!requireDelegate || delegate);
+  return {
+    ok,
+    reason: ok ? 'ok' : 'gateway_mismatch',
+    delegate,
+    version,
+    tools,
+    root,
+    version_ok: versionOk,
+  };
+}
+
+export function evaluateNgrokTunnels(tunnelsJson, { expectedUrl = '', targetPort = 3006 } = {}) {
+  if (!tunnelsJson || !Array.isArray(tunnelsJson.tunnels)) {
+    return { ok: false, reason: 'not_running', matched_public_url: '', matched_addr: '' };
+  }
+  if (tunnelsJson.tunnels.length === 0) {
+    return { ok: false, reason: 'no_tunnels', matched_public_url: '', matched_addr: '' };
+  }
+  const port = Number(targetPort);
+  const addrRe = new RegExp(`^(https?:\\/\\/)?(127\\.0\\.0\\.1|localhost|\\[::1\\]):${port}$`, 'i');
+  const normUrl = (u) => String(u || '').trim().replace(/\/+$/, '').toLowerCase();
+  const exp = normUrl(expectedUrl);
+
+  let urlMatched = false;
+  for (const t of tunnelsJson.tunnels) {
+    const pub = normUrl(t?.public_url);
+    const addr = String(t?.config?.addr || '').trim().replace(/\/+$/, '');
+    const isUrlOk = !exp || pub === exp;
+    if (isUrlOk) {
+      urlMatched = true;
+      if (addrRe.test(addr)) {
+        return {
+          ok: true,
+          reason: 'ok',
+          matched_public_url: String(t?.public_url || '').trim().replace(/\/+$/, ''),
+          matched_addr: addr,
+        };
+      }
+    }
+  }
+  return {
+    ok: false,
+    reason: exp && !urlMatched ? 'url_mismatch' : 'port_mismatch',
+    matched_public_url: '',
+    matched_addr: '',
+  };
+}
+
 export async function runDoctor({
   configPath = '',
   timeoutMs = 1500,
@@ -520,35 +587,23 @@ export async function runDoctor({
     probeJson(effCdpUrl, timeoutMs),
   ]);
 
+  const gwEval = evaluateGatewayHealth(healthJson, {
+    requireDelegate: true,
+    minTools: 14,
+    minVersion: '0.7.2',
+  });
   const gatewayOk = Boolean(healthJson && healthJson.status === 'ok');
-  const gatewayDelegate = Boolean(healthJson && healthJson.delegate);
-  const gatewayVersion = healthJson && healthJson.version ? String(healthJson.version) : '';
-  const gatewayTools =
-    healthJson && healthJson.tools !== undefined && healthJson.tools !== null
-      ? Number(healthJson.tools)
-      : 0;
-  const gatewayRoot = healthJson && healthJson.root ? String(healthJson.root) : '';
-  const gatewayVersionOk =
-    gatewayOk &&
-    gatewayDelegate &&
-    gatewayTools >= 14 &&
-    testSemverAtLeast(gatewayVersion, '0.7.2');
+  const gatewayDelegate = gwEval.delegate;
+  const gatewayVersion = gwEval.version;
+  const gatewayTools = gwEval.tools;
+  const gatewayRoot = gwEval.root;
+  const gatewayVersionOk = gwEval.version_ok;
 
-  let ngrokOk = false;
-  if (tunnelsJson && Array.isArray(tunnelsJson.tunnels)) {
-    const portSuffixRe = new RegExp(`:${gwPort}/?$`);
-    if (hasNgrokUrl) {
-      const targetUrl = String(cfg.ngrokUrl).trim().replace(/\/+$/, '');
-      ngrokOk = tunnelsJson.tunnels.some(
-        (t) =>
-          typeof t?.public_url === 'string' &&
-          t.public_url.trim().replace(/\/+$/, '') === targetUrl &&
-          portSuffixRe.test(String(t?.config?.addr || ''))
-      );
-    } else {
-      ngrokOk = tunnelsJson.tunnels.some((t) => portSuffixRe.test(String(t?.config?.addr || '')));
-    }
-  }
+  const ngrokEval = evaluateNgrokTunnels(tunnelsJson, {
+    expectedUrl: hasNgrokUrl ? String(cfg.ngrokUrl).trim() : '',
+    targetPort: gwPort,
+  });
+  const ngrokOk = ngrokEval.ok;
 
   const cdpOk = Boolean(cdpJson && cdpJson.Browser);
   const runnerLockState = inspectRunnerLockState(cfg?.keyFile || '');
@@ -560,12 +615,14 @@ export async function runDoctor({
     has_ngrok_url: hasNgrokUrl,
     proxy_ok: proxyOk,
     gateway_ok: gatewayOk,
+    gateway_reason: gwEval.reason,
     gateway_version: gatewayVersion,
     gateway_tools: gatewayTools,
     gateway_delegate: gatewayDelegate,
     gateway_version_ok: gatewayVersionOk,
     gateway_root: gatewayRoot,
     ngrok_ok: ngrokOk,
+    ngrok_reason: ngrokEval.reason,
     cdp_ok: cdpOk,
     runner_lock_state: runnerLockState,
   };

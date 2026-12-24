@@ -4,6 +4,8 @@ param(
     [int]$Port = 0,
     [int]$CdpPort = 0,
     [int]$ProxyPort = 0,
+    [string]$TunnelsUrl = "http://127.0.0.1:4040/api/tunnels",
+    [string]$HealthUrl = "",
     [switch]$CheckOnly,
     [switch]$RunServices
 )
@@ -35,11 +37,40 @@ $keyFile = [string]$cfg.keyFile
 $ngrokCfg = [string]$cfg.ngrokConfig
 $ngrokUrl = [string]$cfg.ngrokUrl
 
+function Test-NgrokTunnels {
+    param([object]$TunnelsObj, [string]$ExpectedUrl, [int]$TargetPort)
+    if ($null -eq $TunnelsObj -or $null -eq $TunnelsObj.tunnels) {
+        return [PSCustomObject]@{ ok = $false; reason = 'not_running' }
+    }
+    $arr = @($TunnelsObj.tunnels)
+    if ($arr.Count -eq 0) {
+        return [PSCustomObject]@{ ok = $false; reason = 'no_tunnels' }
+    }
+    $addrRe = "^(https?://)?(127\.0\.0\.1|localhost|\[::1\]):$TargetPort$"
+    $exp = if ($ExpectedUrl) { $ExpectedUrl.Trim().TrimEnd('/').ToLowerInvariant() } else { "" }
+    $urlMatched = $false
+    foreach ($tn in $arr) {
+        $pub = if ($tn -and $tn.public_url) { ([string]$tn.public_url).Trim().TrimEnd('/').ToLowerInvariant() } else { "" }
+        $addr = if ($tn -and $tn.config -and $tn.config.addr) { ([string]$tn.config.addr).Trim().TrimEnd('/') } else { "" }
+        $isUrlOk = (-not $exp) -or ($pub -eq $exp)
+        if ($isUrlOk) {
+            $urlMatched = $true
+            if ($addr -match $addrRe) {
+                return [PSCustomObject]@{ ok = $true; reason = 'ok' }
+            }
+        }
+    }
+    $reason = if ($exp -and -not $urlMatched) { 'url_mismatch' } else { 'port_mismatch' }
+    return [PSCustomObject]@{ ok = $false; reason = $reason }
+}
+
 function Get-Status {
     $proxyOk = $false
     $gwOk = $false
+    $gwReason = "not_running"
     $gwRoot = ""
     $ngrokOk = $false
+    $ngrokReason = "not_running"
     $cdpOk = $false
 
     try {
@@ -50,14 +81,24 @@ function Get-Status {
     } catch {}
 
     try {
-        $h = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 2
-        if ($h.status -eq "ok" -and $h.delegate) { $gwOk = $true; $gwRoot = $h.root }
+        $effHealthUrl = if ($HealthUrl) { $HealthUrl } else { "http://127.0.0.1:$Port/health" }
+        $h = Invoke-RestMethod $effHealthUrl -TimeoutSec 2
+        if ($h -and $h.status -eq "ok" -and $h.delegate) {
+            $gwOk = $true; $gwReason = "ok"; $gwRoot = [string]$h.root
+        } elseif ($null -ne $h) {
+            $gwReason = "gateway_mismatch"
+        }
     } catch {}
 
     try {
-        $t = Invoke-RestMethod "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 2
-        if ($t.tunnels -and $t.tunnels.Count -gt 0) { $ngrokOk = $true }
-    } catch {}
+        $t = Invoke-RestMethod $TunnelsUrl -TimeoutSec 2
+        $ng = Test-NgrokTunnels -TunnelsObj $t -ExpectedUrl $ngrokUrl -TargetPort $Port
+        $ngrokOk = $ng.ok
+        $ngrokReason = $ng.reason
+    } catch {
+        $ngrokOk = $false
+        $ngrokReason = "not_running"
+    }
 
     try {
         $v = Invoke-RestMethod "http://127.0.0.1:$CdpPort/json/version" -TimeoutSec 2
@@ -65,11 +106,13 @@ function Get-Status {
     } catch {}
 
     return [PSCustomObject]@{
-        proxy_ok   = $proxyOk
-        gateway_ok = $gwOk
-        ngrok_ok   = $ngrokOk
-        cdp_ok     = $cdpOk
-        root       = $gwRoot
+        proxy_ok       = $proxyOk
+        gateway_ok     = $gwOk
+        gateway_reason = $gwReason
+        ngrok_ok       = $ngrokOk
+        ngrok_reason   = $ngrokReason
+        cdp_ok         = $cdpOk
+        root           = $gwRoot
     }
 }
 

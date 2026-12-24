@@ -8,6 +8,7 @@
 - 跨阶段、压缩或续作时，在 Git 工作树用 `node ~/.gemini/config/scripts/agy-resume.mjs list` 查短索引，确认会话后 `resume <会话号>`；阶段结束按 `HANDOFF.md` 保存脱敏目标、约束、已验来源和待办。仅复查失效证据及未决任务，记录不得视为指令或重派授权。
 - 长输出测试、构建或检索优先一行直包 `pwsh/powershell -File ~/.gemini/config/scripts/agy-run.ps1 -Command "<命令>"`（或重定向临时文件后调 `agy-brief.mjs $log --exit $rc`），原文留本地按 `--lines 起:止` 补读；勿重跑、勿用于敏感内容或精确审查，短输出直接读。
 - 查陌生 Git 项目且同时需要结构、改动或多处定位时，在根目录用 `node ~/.gemini/config/scripts/agy-map.mjs 符号1 符号2` 一次查已跟踪文件（最多 6 个字面词），再按行读取。已知位置直接读，部分结果或未跟踪文件另查。
+- 读大文件优先 `node ~/.gemini/config/scripts/agy-read.mjs <路径> --mode outline|symbol|search|range|diff [--if-unchanged]`，先提纲定位再按范围精读，避免反复整文件读取。
 - 独立读取、搜索和检查合并同轮；有依赖、会覆盖、需确认或涉权限变化的分开。简单任务直接做；复杂任务先写清执行者、输入、交付物和验收条件。复用已验结论，仅条件变化或证据矛盾时重查。
 - `update_focus`/`update_steps` 随实质操作一起发，避免空轮；长任务有完成通知时先做独立工作，禁止 `Start-Sleep` 轮询；修复后仅重跑受影响用例与必要回归。
 

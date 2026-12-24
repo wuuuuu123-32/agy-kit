@@ -10,7 +10,7 @@ foreach ($p in 'core', 'full') {
     foreach ($f in 'run-gemlatch.ps1', 'run-swarm.ps1', 'plan-swarm.mjs', 'handoff.mjs', 'gemlatch-cli.mjs', 'mcp-server.mjs', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
         Assert-True (Test-Path "$d/$p/skills/gemlatch-web/scripts/$f") "missing gemlatch $f in $p"
     }
-    foreach ($sf in 'diagnose.ps1', 'agy-energy.ps1', 'agy-resume.mjs', 'agy-brief.mjs', 'agy-run.ps1', 'agy-map.mjs', 'agy-health.mjs', 'page-qa.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
+    foreach ($sf in 'diagnose.ps1', 'agy-energy.ps1', 'agy-resume.mjs', 'agy-brief.mjs', 'agy-run.ps1', 'agy-map.mjs', 'agy-read.mjs', 'agy-health.mjs', 'page-qa.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
         Assert-True (Test-Path "$d/$p/scripts/$sf") "missing script $sf in $p"
     }
     foreach ($bf in 'agy-dashboard.cjs', 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
@@ -52,6 +52,14 @@ node --test tests/v190-step1.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v190 step1 tests failed'
 node --test tests/v190-step2.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v190 step2 tests failed'
+node --test tests/v190-step3.mjs
+Assert-True ($LASTEXITCODE -eq 0) 'v190 step3 tests failed'
+node --test tests/v190-step4.mjs
+Assert-True ($LASTEXITCODE -eq 0) 'v190 step4 tests failed'
+node --test tests/v190-step5.mjs
+Assert-True ($LASTEXITCODE -eq 0) 'v190 step5 tests failed'
+node --test tests/v190-step6.mjs
+Assert-True ($LASTEXITCODE -eq 0) 'v190 step6 tests failed'
 'PASS install core/full + scripts + selected'
 
 # 2) token-guard v2: 68KB tail, dedup, phase reset (280->55 and 220->135), 1M cache, overwrite head-hash, 4MB+ cold start, RTK strict flags

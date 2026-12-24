@@ -63,6 +63,14 @@ function hashHead(fd, len) {
   return createHash('sha256').update(buf).digest('hex').slice(0, 12);
 }
 
+function safeModelName(v) {
+  if (typeof v !== 'string') return '';
+  const trimmed = v.trim();
+  if (!trimmed) return '';
+  if (/^(gemini|claude|gpt|o[1-9])[-.a-z0-9]{0,60}$/i.test(trimmed)) return trimmed;
+  return `model-${createHash('sha256').update(trimmed).digest('hex').slice(0, 8)}`;
+}
+
 function syncFileIdentity(file, stat, state) {
   const birth = Math.trunc(stat.birthtimeMs || 0);
   const fullLen = Math.min(256, stat.size);
@@ -85,6 +93,13 @@ function syncFileIdentity(file, stat, state) {
       }
       state.lastTs = Number(state.lastTs) || 0;
       state.lastIdleAlertTs = Number(state.lastIdleAlertTs) || 0;
+      state.lastModel = typeof state.lastModel === 'string' ? state.lastModel : '';
+      state.warmModel = typeof state.warmModel === 'string' ? state.warmModel : '';
+      state.modelSwitchDrops = Number(state.modelSwitchDrops) || 0;
+      state.lastDropTs = Number(state.lastDropTs) || 0;
+      state.lastDropReason = typeof state.lastDropReason === 'string' ? state.lastDropReason : '';
+      state.lastSwitchAlertTs = Number(state.lastSwitchAlertTs) || 0;
+      state.capabilityMode = 'detect_and_advise_only';
       return state;
     }
 
@@ -103,6 +118,13 @@ function syncFileIdentity(file, stat, state) {
       skippedHugeLines: 0,
       lastTs: 0,
       lastIdleAlertTs: 0,
+      lastModel: '',
+      warmModel: '',
+      modelSwitchDrops: 0,
+      lastDropTs: 0,
+      lastDropReason: '',
+      lastSwitchAlertTs: 0,
+      capabilityMode: 'detect_and_advise_only',
     };
     if (stat.size > COLD_START_MAX_BYTES) {
       next.offset = stat.size - COLD_START_MAX_BYTES;
@@ -168,9 +190,32 @@ function update(file, state) {
         const total = (Number(row.input_tokens) || 0) + cache;
         if (total <= 0) continue;
 
-        const peak = Math.max(state.peak || 0, state.total || 0);
+        const prevTotal = state.total || 0;
+        const prevTs = state.lastTs || 0;
+        const prevModel = state.lastModel || '';
+        const model = safeModelName(row.model);
+
+        const peak = Math.max(state.peak || 0, prevTotal);
         const steepCompactDrop = peak >= 100000 && total < peak * 0.55 && total < 100000;
         const moderateDrop = peak >= 100000 && total < peak * 0.7;
+
+        const ts = Date.parse(row.created_at);
+        const hasTs = Number.isFinite(ts) && ts > 0;
+        const withinSwitchWindow = !(hasTs && prevTs > 0) || (ts >= prevTs && ts - prevTs < 120000);
+        if (
+          !steepCompactDrop &&
+          prevTotal >= 80000 &&
+          prevModel &&
+          model &&
+          model !== prevModel &&
+          Number.isFinite(row.cache_read_tokens) &&
+          cache === 0 &&
+          withinSwitchWindow
+        ) {
+          state.modelSwitchDrops = (state.modelSwitchDrops || 0) + 1;
+          state.lastDropTs = hasTs ? ts : Date.now();
+          state.lastDropReason = `${prevModel}->${model}`;
+        }
 
         if (moderateDrop) {
           state.dropStreak = (state.dropStreak || 0) + 1;
@@ -186,21 +231,23 @@ function update(file, state) {
           state.peak = total;
           state.dropStreak = 0;
           state.lastIdleAlertTs = 0;
+          state.warmModel = '';
         } else {
           state.peak = Math.max(peak, total);
         }
 
-        const ts = Date.parse(row.created_at);
-        if (!Number.isFinite(ts) || ts <= 0 || ts < state.lastTs || ts - state.lastTs >= IDLE_ALERT_MS) {
+        if (!hasTs || ts < state.lastTs || ts - state.lastTs >= IDLE_ALERT_MS) {
           state.recent = [];
         }
-        state.lastTs = Number.isFinite(ts) && ts > 0 ? ts : 0;
+        state.lastTs = hasTs ? ts : 0;
         state.recent = [...(state.recent || []).slice(-3), {
           total, cached: Number.isFinite(row.cache_read_tokens) && cache >= 0 && cache <= total ? cache : null
         }];
         state.total = total;
         state.cache += cache;
         state.calls += 1;
+        if (model) state.lastModel = model;
+        if (total >= 80000 && cache > 0 && model) state.warmModel = model;
       }
       pos += n;
     }
@@ -232,6 +279,8 @@ function handlePreInvocation(input) {
   const idle = state.lastTs > 0 && Date.now() - state.lastTs >= IDLE_ALERT_MS;
   const idleDue = idle && state.total >= IDLE_ALERT_MIN_CTX && state.lastIdleAlertTs !== state.lastTs;
   if (idleDue) state.lastIdleAlertTs = state.lastTs;
+  const switchDropDue = state.lastDropTs > 0 && state.lastDropTs !== (state.lastSwitchAlertTs || 0);
+  if (switchDropDue) state.lastSwitchAlertTs = state.lastDropTs;
   if (before !== JSON.stringify(state)) writeJsonAtomic(file, state);
   if (notify || idleDue) {
     const k = n => Math.round(n / 1000) + 'K';
@@ -242,10 +291,18 @@ function handlePreInvocation(input) {
     const warm = !idle && known && ratio >= 0.85 && rows.at(-1).cached > 0 && !growing;
     const evidence = idle ? '静默较久，缓存待确认。' :
       known ? `近${rows.length}轮缓存读取占比${Math.round(ratio*100)}%。` : '近期缓存样本不足。';
-    const advice = warm && state.total < 220000 ? '同阶段优先保留上下文和模型。' :
+    const warmModelSuffix = state.warmModel ? `(${state.warmModel})` : '';
+    const advice = warm && state.total < 220000 ? `同阶段优先保留上下文和模型${warmModelSuffix}。` :
       (growing ? '上下文增长较快，先缩减工具输出。' : '') +
       '若换阶段或仍有多轮工作，先交接目标、证据和待办，再评估 /compact。';
-    const msg = `> **AGY** 当前 ${k(state.total)}，阶段缓存读取 ${k(state.cache)}。${evidence}${advice}收尾可跳过压缩。`;
+    const switchSuffix = switchDropDue
+      ? ` 检测到高上下文切模缓存归零(${state.lastDropReason})，本钩子仅检测与建议，请保持同模型或改用独立子代理。`
+      : '';
+    const msg = `> **AGY** 当前 ${k(state.total)}，阶段缓存读取 ${k(state.cache)}。${evidence}${advice}收尾可跳过压缩。${switchSuffix}`;
+    return { injectSteps: [{ systemMessage: { systemMessage: '', metadata: { user_markdown: msg } } }] };
+  }
+  if (switchDropDue) {
+    const msg = `> **AGY** 检测到高上下文切模导致缓存归零（${state.lastDropReason}，累计 ${state.modelSwitchDrops} 次）；本钩子仅做检测与建议，同阶段请保持原模型或改用独立子代理。`;
     return { injectSteps: [{ systemMessage: { systemMessage: '', metadata: { user_markdown: msg } } }] };
   }
   return {};

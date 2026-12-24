@@ -61,8 +61,8 @@ function Get-RemainingSec {
 }
 
 function Get-GemStatus {
-    param([switch]$ProxyOnly, [string]$ProxyHost, [int]$ProxyPort, [int]$Port, [int]$CdpPort, [string]$NgrokUrl)
-    $proxyOk = $false; $gwOk = $false; $gwRoot = ""; $gwVer = ""; $gwTools = 0; $ngrokOk = $false; $cdpOk = $false
+    param([switch]$ProxyOnly, [string]$ProxyHost, [int]$ProxyPort, [int]$Port, [int]$CdpPort, [string]$NgrokUrl, [string]$TunnelsUrl = "http://127.0.0.1:4040/api/tunnels", [string]$HealthUrl = "")
+    $proxyOk = $false; $gwOk = $false; $gwReason = "not_running"; $gwRoot = ""; $gwVer = ""; $gwTools = 0; $ngrokOk = $false; $ngrokReason = "not_running"; $cdpOk = $false
     try {
         $tcp = New-Object System.Net.Sockets.TcpClient
         $ar = $tcp.BeginConnect($ProxyHost, $ProxyPort, $null, $null)
@@ -71,24 +71,53 @@ function Get-GemStatus {
     } catch {}
     if ($ProxyOnly) { return @{ proxy_ok = $proxyOk } }
     try {
-        $resp = Invoke-WebRequest "http://127.0.0.1:$Port/health" -UseBasicParsing -TimeoutSec 2
+        $effHealthUrl = if ($HealthUrl) { $HealthUrl } else { "http://127.0.0.1:$Port/health" }
+        $resp = Invoke-WebRequest $effHealthUrl -UseBasicParsing -TimeoutSec 2
         $h = [System.Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray()) | ConvertFrom-Json
-        if ($h.status -eq "ok" -and $h.delegate) {
+        if ($h -and $h.status -eq "ok" -and $h.delegate) {
             $gwOk = $true
+            $gwReason = "ok"
             $gwRoot = [string]$h.root
             if ($h.version) { $gwVer = [string]$h.version }
             if ($null -ne $h.tools) { $gwTools = [int]$h.tools }
+        } elseif ($null -ne $h) {
+            $gwReason = "gateway_mismatch"
         }
     } catch {}
     try {
-        $t = Invoke-RestMethod "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 2
-        if ($t.tunnels | Where-Object { $_.public_url.TrimEnd('/') -eq $NgrokUrl.TrimEnd('/') -and $_.config.addr -match ":$Port/?$" }) { $ngrokOk = $true }
-    } catch {}
+        $t = Invoke-RestMethod $TunnelsUrl -TimeoutSec 2
+        if ($null -eq $t -or $null -eq $t.tunnels) {
+            $ngrokOk = $false; $ngrokReason = "not_running"
+        } else {
+            $arr = @($t.tunnels)
+            if ($arr.Count -eq 0) {
+                $ngrokOk = $false; $ngrokReason = "no_tunnels"
+            } else {
+                $addrRe = "^(https?://)?(127\.0\.0\.1|localhost|\[::1\]):$Port$"
+                $exp = if ($NgrokUrl) { $NgrokUrl.Trim().TrimEnd('/').ToLowerInvariant() } else { "" }
+                $urlMatched = $false
+                foreach ($tn in $arr) {
+                    $pub = if ($tn -and $tn.public_url) { ([string]$tn.public_url).Trim().TrimEnd('/').ToLowerInvariant() } else { "" }
+                    $addr = if ($tn -and $tn.config -and $tn.config.addr) { ([string]$tn.config.addr).Trim().TrimEnd('/') } else { "" }
+                    $isUrlOk = (-not $exp) -or ($pub -eq $exp)
+                    if ($isUrlOk) {
+                        $urlMatched = $true
+                        if ($addr -match $addrRe) { $ngrokOk = $true; $ngrokReason = "ok"; break }
+                    }
+                }
+                if (-not $ngrokOk) {
+                    $ngrokReason = if ($exp -and -not $urlMatched) { "url_mismatch" } else { "port_mismatch" }
+                }
+            }
+        }
+    } catch {
+        $ngrokOk = $false; $ngrokReason = "not_running"
+    }
     try {
         $v = Invoke-RestMethod "http://127.0.0.1:$CdpPort/json/version" -TimeoutSec 2
         if ($v.Browser) { $cdpOk = $true }
     } catch {}
-    return [PSCustomObject]@{ proxy_ok = $proxyOk; gateway_ok = $gwOk; ngrok_ok = $ngrokOk; cdp_ok = $cdpOk; root = $gwRoot; version = $gwVer; tools = $gwTools }
+    return [PSCustomObject]@{ proxy_ok = $proxyOk; gateway_ok = $gwOk; gateway_reason = $gwReason; ngrok_ok = $ngrokOk; ngrok_reason = $ngrokReason; cdp_ok = $cdpOk; root = $gwRoot; version = $gwVer; tools = $gwTools }
 }
 
 function Get-CdpChatSnapshot {
