@@ -4,48 +4,20 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { modelPlan } from './model-policy.mjs';
+import {
+  BUILD_AUTH_PROBE_JS,
+  LOGIN_URL_RE,
+  MODEL_BUTTON_SELECTOR_JS,
+  evaluateAuthState,
+} from './web-auth.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const HOME_RE = /^https:\/\/gemini\.google\.com\/app\/?(?:[?].*)?$/;
 const CLEAN_EN_RE = /^https:\/\/gemini\.google\.com\/app(\?hl=en)?\/?$/;
-const LOGIN_URL_RE = /accounts\.google\.com/i;
 const LOGIN_HINT = '专用 Chrome 配置未登录，请在终端执行 gemlatch-cli.mjs auth-open --confirm-ui 手动登录后重试';
 
-const GUEST_BANNER_RE = /Sign in to save your activity|登录即可保存活动记录/i;
-const SERVICE_LOGIN_RE = /ServiceLogin|v3\/signin|accounts\.google\.com/i;
-
 export function detectLoginBarrier(menuItems = [], target = '', pageInfo = {}) {
-  const url = String(pageInfo?.url || '');
-  if (LOGIN_URL_RE.test(url) || pageInfo?.hasSignIn === true) {
-    return { blocked: true, reason: 'not_logged_in', standard_error: 'auth_required' };
-  }
-  const hasGuestSignal =
-    pageInfo?.hasServiceLoginLink === true ||
-    pageInfo?.guestBanner === true ||
-    GUEST_BANNER_RE.test(String(pageInfo?.bannerText || '')) ||
-    SERVICE_LOGIN_RE.test(String(pageInfo?.signInHref || ''));
-  if (hasGuestSignal) {
-    return { blocked: true, reason: 'guest_session_blocked', standard_error: 'auth_required' };
-  }
-  const texts = (Array.isArray(menuItems) ? menuItems : [])
-    .map((item) => (typeof item === 'string' ? item : String(item?.text || '')))
-    .map((s) => s.replace(/\s+/g, ' ').trim())
-    .filter(Boolean);
-  if (texts.some((t) => /\bSign in\b/i.test(t))) {
-    return { blocked: true, reason: 'not_logged_in', standard_error: 'auth_required' };
-  }
-  const modelEntries = texts.filter((t) => /\b(Helium|Neon|Carbon)\b/i.test(t));
-  if (modelEntries.length > 0 && modelEntries.every((t) => /\block\b/i.test(t))) {
-    return { blocked: true, reason: 'not_logged_in', standard_error: 'auth_required' };
-  }
-  if (target) {
-    const tRe = new RegExp(`\\b${String(target).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
-    const targetEntry = modelEntries.find((t) => tRe.test(t));
-    if (targetEntry && /\block\b/i.test(targetEntry)) {
-      return { blocked: true, reason: 'not_logged_in', standard_error: 'auth_required' };
-    }
-  }
-  return { blocked: false, reason: '' };
+  return evaluateAuthState(pageInfo, menuItems, target);
 }
 
 async function openNewGeminiTab(port) {
@@ -89,6 +61,7 @@ async function main() {
     }
   }
 
+  const deadline = Date.now() + timeoutMs;
   const watchdog = setTimeout(() => {
     console.log(JSON.stringify({ ok: false, reason: 'prepare_timeout', timeout_ms: timeoutMs }));
     process.exit(13);
@@ -112,7 +85,7 @@ async function main() {
     }
     tab = await openNewGeminiTab(cdpPort);
     createdTab = true;
-    await sleep(3000);
+    await sleep(1500);
   }
 
   if (!tab || !tab.webSocketDebuggerUrl) {
@@ -121,15 +94,15 @@ async function main() {
   }
 
   const ws = new WebSocket(tab.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
+  await new Promise((resolveOpen, reject) => {
     const t = setTimeout(() => reject(new Error('ws_open_timeout')), 4000);
-    ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, { once: true });
+    ws.addEventListener('open', () => { clearTimeout(t); resolveOpen(); }, { once: true });
     ws.addEventListener('error', (e) => { clearTimeout(t); reject(e); }, { once: true });
   });
 
   let id = 1;
   const send = (method, params = {}, stepTimeoutMs = 5000) =>
-    new Promise((resolve, reject) => {
+    new Promise((resolveSend, reject) => {
       const cid = id++;
       const timer = setTimeout(() => {
         ws.removeEventListener('message', handler);
@@ -141,7 +114,7 @@ async function main() {
           clearTimeout(timer);
           ws.removeEventListener('message', handler);
           if (m.error) reject(new Error(m.error.message || JSON.stringify(m.error)));
-          else resolve(m.result);
+          else resolveSend(m.result);
         }
       };
       ws.addEventListener('message', handler);
@@ -155,76 +128,162 @@ async function main() {
 
   try {
     // 后台准备不主动激活页面。
-
     const isCleanEn = CLEAN_EN_RE.test(tab.url || '');
     if (!skipNav && !createdTab && !isCleanEn) {
       await send('Page.navigate', { url: 'https://gemini.google.com/app?hl=en' });
-      await sleep(3000);
+      await sleep(1500);
     }
 
-    const findBtnJs = `[...document.querySelectorAll('button')].find(x => x.offsetParent !== null && (/Hydrogen|Helium|Neon|Carbon|Auto/i.test((x.innerText||'').trim()) || /Open mode picker/i.test(x.getAttribute('aria-label')||'')))`;
+    const findBtnJs = MODEL_BUTTON_SELECTOR_JS;
+    const probeAuthAndReady = async () => {
+      const raw = await evalJs(BUILD_AUTH_PROBE_JS);
+      return JSON.parse(raw || '{}');
+    };
 
-    const probeGuestJs = `JSON.stringify((() => {
-      const vis = (el) => {
-        if (!el) return false;
-        if (typeof el.getBoundingClientRect === 'function') { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
-        if (typeof el.getClientRects === 'function') return el.getClientRects().length > 0;
-        return el.offsetParent !== null;
-      };
-      const signLinks = [...document.querySelectorAll('a[href*="ServiceLogin"],a[href*="v3/signin"],a[href*="accounts.google.com"]')].filter((el) => vis(el) && /ServiceLogin|v3\\/signin|accounts\\.google\\.com/i.test(el.getAttribute('href') || ''));
-      const bannerNodes = [...document.querySelectorAll('nav,header,aside,[role="banner"],[role="status"],[role="alert"],[class*="banner" i],[class*="sign-in" i],[class*="signin" i]')].filter(vis);
-      const bannerText = bannerNodes.map((n) => (n.innerText || '').trim()).join(' ').slice(0, 800);
-      return {
-        url: location.href,
-        lang: document.documentElement.lang,
-        hasServiceLoginLink: signLinks.length > 0,
-        signInHref: signLinks[0] ? (signLinks[0].getAttribute('href') || '') : '',
-        guestBanner: /Sign in to save your activity|登录即可保存活动记录/i.test(bannerText),
-        bannerText,
-      };
-    })())`;
-
+    // 新标签页有界等待：分别核验身份、模型按钮、编辑器与发送按钮。
+    let guestInfo = {};
     let btnText = '';
-    for (let i = 0; i < 20; i++) {
+    let authState = { auth_state: 'auth_unknown', blocked: true, reason: 'auth_unknown', standard_error: 'auth_unknown', conflict: false };
+    let recheckedUnknown = false;
+    const readyWaitEnd = Math.min(deadline - 8000, Date.now() + 20000);
+    while (true) {
       const curUrl = await evalJs('location.href');
       if (LOGIN_URL_RE.test(String(curUrl || ''))) {
-        console.log(JSON.stringify({ ok: false, reason: 'not_logged_in', error_code: 'auth_required', hint: LOGIN_HINT }));
+        authState = evaluateAuthState({ url: String(curUrl || '') });
+        console.log(JSON.stringify({
+          ok: false,
+          auth_state: authState.auth_state,
+          reason: 'not_logged_in',
+          detail_reason: authState.reason,
+          error_code: 'auth_required',
+          hint: LOGIN_HINT,
+        }));
         process.exit(4);
       }
-      btnText = await evalJs(`(() => {
-        const b = ${findBtnJs};
-        return b ? (b.innerText || b.getAttribute('aria-label') || '').trim() : '';
-      })()`);
-      if (btnText) break;
-      await sleep(1000);
+
+      guestInfo = await probeAuthAndReady();
+      authState = evaluateAuthState(guestInfo);
+
+      if (authState.auth_state === 'auth_required') {
+        console.log(JSON.stringify({
+          ok: false,
+          auth_state: 'auth_required',
+          reason: 'not_logged_in',
+          detail_reason: authState.reason,
+          error_code: 'auth_required',
+          hint: LOGIN_HINT,
+        }));
+        process.exit(4);
+      }
+
+      if (authState.auth_state === 'auth_unknown' && guestInfo.uiReady !== false) {
+        if (!recheckedUnknown && Date.now() + 1500 < deadline) {
+          recheckedUnknown = true;
+          await sleep(1500);
+          continue;
+        }
+        console.log(JSON.stringify({
+          ok: false,
+          auth_state: 'auth_unknown',
+          reason: 'auth_unknown',
+          detail_reason: authState.reason,
+          conflict: Boolean(authState.conflict),
+          error_code: 'auth_unknown',
+        }));
+        process.exit(4);
+      }
+
+      btnText = String(guestInfo.modelButtonText || '').trim();
+      const editorReady = guestInfo.hasEditor === true || guestInfo.editorSupported === false;
+      if (authState.auth_state === 'authenticated' && btnText && editorReady) {
+        break;
+      }
+      if (Date.now() >= readyWaitEnd) break;
+      await sleep(800);
     }
 
-    const guestInfo = JSON.parse((await evalJs(probeGuestJs)) || '{}');
-    const guestBarrier = detectLoginBarrier([], '', guestInfo);
-    if (guestBarrier.blocked) {
+    if (authState.auth_state === 'auth_unknown') {
+      if (!recheckedUnknown && Date.now() + 1500 < deadline) {
+        await sleep(1500);
+        guestInfo = await probeAuthAndReady();
+        authState = evaluateAuthState(guestInfo);
+      }
+      if (authState.auth_state === 'auth_required') {
+        console.log(JSON.stringify({
+          ok: false,
+          auth_state: 'auth_required',
+          reason: 'not_logged_in',
+          detail_reason: authState.reason,
+          error_code: 'auth_required',
+          hint: LOGIN_HINT,
+        }));
+        process.exit(4);
+      }
+      if (authState.auth_state === 'auth_unknown') {
+        console.log(JSON.stringify({
+          ok: false,
+          auth_state: 'auth_unknown',
+          reason: 'auth_unknown',
+          detail_reason: authState.reason,
+          conflict: Boolean(authState.conflict),
+          error_code: 'auth_unknown',
+        }));
+        process.exit(4);
+      }
+    }
+
+    const editorEnforced = guestInfo.editorSupported !== false;
+    const readiness = {
+      model_button: Boolean(btnText),
+      editor: editorEnforced ? Boolean(guestInfo.hasEditor) : null,
+      send_button: Boolean(guestInfo.hasSendButton),
+    };
+    const missingItems = [];
+    if (!readiness.model_button) missingItems.push('model_button');
+    if (editorEnforced && !readiness.editor) missingItems.push('editor');
+
+    if (!readiness.model_button) {
       console.log(JSON.stringify({
         ok: false,
-        reason: 'not_logged_in',
-        detail_reason: guestBarrier.reason,
-        error_code: guestBarrier.standard_error || 'auth_required',
-        hint: LOGIN_HINT,
+        auth_state: authState.auth_state,
+        reason: 'model_button_not_found',
+        missing_items: missingItems,
+        readiness,
+        page: { lang: guestInfo.lang || '' },
       }));
-      process.exit(4);
+      process.exit(2);
     }
-
-    if (!btnText) {
-      console.log(JSON.stringify({ ok: false, reason: 'model_button_not_found', page: { url: guestInfo.url, lang: guestInfo.lang } }));
+    if (editorEnforced && !readiness.editor) {
+      console.log(JSON.stringify({
+        ok: false,
+        auth_state: authState.auth_state,
+        reason: 'editor_not_ready',
+        missing_items: missingItems,
+        readiness,
+        page: { lang: guestInfo.lang || '' },
+      }));
       process.exit(2);
     }
 
-    const normalize=label=>label.replace(/(Neon|Helium|Carbon)(High|Low|Medium|Auto)\b/ig,'$1 $2');
-    btnText=normalize(btnText);
-    const target=plan.sticky && /\bHelium\b/i.test(btnText)?'Helium':plan.model;
-    const selected=new RegExp('\\b'+target+'\\b','i');
-    if(selected.test(btnText) && /\bHigh\b/i.test(btnText) && !/\b(Low|Medium|Auto)\b/i.test(btnText)){
+    const normalize = (label) => label.replace(/(Neon|Helium|Carbon)(High|Low|Medium|Auto)\b/ig, '$1 $2');
+    btnText = normalize(btnText);
+    const target = plan.sticky && /\bHelium\b/i.test(btnText) ? 'Helium' : plan.model;
+    const selected = new RegExp('\\b' + target + '\\b', 'i');
+    if (selected.test(btnText) && /\bHigh\b/i.test(btnText) && !/\b(Low|Medium|Auto)\b/i.test(btnText)) {
       console.log(JSON.stringify({
-        ok:true,tab_id:tab.id,created_tab:createdTab,model:target,high_confirmed:true,thinking:'ALREADY_HIGH',
-        requested_model:requested,selected_model:target,response_model:null,verification_level:'selection_only',model_mismatch:null
+        ok: true,
+        auth_state: 'authenticated',
+        tab_id: tab.id,
+        created_tab: createdTab,
+        model: target,
+        high_confirmed: true,
+        thinking: 'ALREADY_HIGH',
+        readiness,
+        requested_model: requested,
+        selected_model: target,
+        response_model: null,
+        verification_level: 'selection_only',
+        model_mismatch: null,
       }));
       return;
     }
@@ -240,7 +299,14 @@ async function main() {
     const pageUrl = await evalJs('location.href');
     const loginBarrier = detectLoginBarrier(menuTexts, target, { url: pageUrl });
     if (loginBarrier.blocked) {
-      console.log(JSON.stringify({ ok: false, reason: 'not_logged_in', hint: LOGIN_HINT }));
+      console.log(JSON.stringify({
+        ok: false,
+        auth_state: loginBarrier.auth_state,
+        reason: loginBarrier.auth_state === 'auth_unknown' ? 'auth_unknown' : 'not_logged_in',
+        detail_reason: loginBarrier.reason,
+        error_code: loginBarrier.standard_error || 'auth_required',
+        hint: loginBarrier.auth_state === 'auth_required' ? LOGIN_HINT : '',
+      }));
       process.exit(4);
     }
 
@@ -290,8 +356,7 @@ async function main() {
 
     const finalInfo = JSON.parse(
       (await evalJs(`JSON.stringify({
-        url: location.href,
-        lang: document.documentElement.lang,
+        lang: document.documentElement.lang || '',
         btn: ((${findBtnJs}?.innerText)||'').trim()
       })`)) || '{}'
     );
@@ -314,16 +379,20 @@ async function main() {
 
     console.log(JSON.stringify({
       ok: true,
+      auth_state: 'authenticated',
       tab_id: tab.id || '',
       created_tab: createdTab,
-      model: target, high_confirmed: true, selection: modelChecked,
+      model: target,
+      high_confirmed: true,
+      selection: modelChecked,
       thinking: highRes,
+      readiness,
       requested_model: requested,
       selected_model: target,
       response_model: null,
       verification_level: 'selection_only',
       model_mismatch: null,
-      ...finalInfo
+      lang: finalInfo.lang || '',
     }));
   } finally {
     try { ws.close(); } catch {}
@@ -335,7 +404,7 @@ if (
   (process.argv[1] === 'prepare-web.mjs' || pathToFileURL(resolve(process.argv[1])).href === import.meta.url)
 ) {
   main().catch((err) => {
-    console.log(JSON.stringify({ ok: false, reason: String(err) }));
+    console.log(JSON.stringify({ ok: false, reason: String(err?.message || err) }));
     process.exit(1);
   });
 }

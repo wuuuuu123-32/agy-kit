@@ -648,7 +648,8 @@
     box.textContent='';
     const query=taskEl('query').value.trim().toLowerCase();
     for(const r of taskRows){
-      const line=[r.source,r.state,r.id,r.name,r.at?new Date(r.at).toLocaleString():'时间未知'].filter(Boolean).join(' · ');
+      const flags=[r.stage&&r.stage!==r.state?'阶段:'+r.stage:'',r.reason?'原因:'+r.reason:'',r.can_recover?'可原单恢复':'',r.forbid_redispatch?'禁止重派':''].filter(Boolean);
+      const line=[r.source,r.state,r.id,r.name,...flags,r.at?new Date(r.at).toLocaleString():'时间未知'].filter(Boolean).join(' · ');
       if(!line.toLowerCase().includes(query))continue;
       const div=document.createElement('div');
       div.style.cssText='padding:10px 0;border-bottom:1px solid #8884';

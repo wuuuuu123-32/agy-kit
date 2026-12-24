@@ -6,8 +6,11 @@ const digest=x=>createHash('sha256').update(x).digest('hex');
 const base=new URL('../../../skills/gemlatch-web/scripts/',import.meta.url);
 const modules=fs.existsSync(base)?base:new URL('../../../gemlatch-web/',import.meta.url);
 const labels=new Map(Object.entries({queued:'排队',submitted:'已发送',dispatching:'发送中',send_unknown:'发送不明，需复核',
+  sent:'已取得会话地址，待核实',submitting:'提交中（禁止重派）',chat_bound:'已绑定会话，待核实',accepted:'已确认入队',
+  generating:'生成中',extracted:'已提取，待验收',verified:'已验收',
   running:'运行中',prepared:'已准备',awaiting_user:'等待确认',restart_pending:'等待恢复',delegate_failed:'异常',
   failed:'异常',needs_review:'需复核',completed:'等待验收',dry_run:'仅预演'}));
+const forbidRedispatchStates=new Set(['sent','submitting','chat_bound','accepted','generating','extracted','verified','send_unknown','background_send_unknown','needs_review','content_approved','completed']);
 
 export function safeFile(root,p){
   if(!root||!p||!path.isAbsolute(root)||!path.isAbsolute(p)||/^[/\\]{2}/.test(p)||p.slice(3).includes(':'))throw Error('路径无效');
@@ -52,6 +55,10 @@ export async function tasks(info,env=process.env){
         row.at=fs.statSync(p).mtimeMs;
         if(m.job_id!==id)throw Error();
         row.state=labels.get(m.status)||'未知';
+        row.stage=m.stage||m.status||'';
+        row.reason=m.extract_reason||m.error_reason||m.reason||'';
+        row.can_recover=Boolean(m.can_recover);
+        row.forbid_redispatch=Boolean(m.clicked===true||forbidRedispatchStates.has(String(m.stage||'').toLowerCase())||forbidRedispatchStates.has(String(m.status||'').toLowerCase()));
         let root=workspace;
         if(dir===jobs&&m.backend==='desktop'){
           row.source='桌面';

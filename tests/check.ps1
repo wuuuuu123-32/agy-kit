@@ -7,7 +7,7 @@ function Assert-True($v, $why) { if (-not $v) { throw $why } }
 # 1) Install core & full (including scripts/ and integrity verification)
 foreach ($p in 'core', 'full') {
     & ./install.ps1 -TargetRoot "$d/$p" -Profile $p -InstallGlobalRuleTemplate 6>$null
-    foreach ($f in 'run-gemlatch.ps1', 'run-swarm.ps1', 'plan-swarm.mjs', 'handoff.mjs', 'gemlatch-cli.mjs', 'mcp-server.mjs', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
+    foreach ($f in 'run-gemlatch.ps1', 'run-swarm.ps1', 'plan-swarm.mjs', 'web-auth.mjs', 'recover-chat.mjs', 'batch-ledger.mjs', 'handoff.mjs', 'gemlatch-cli.mjs', 'mcp-server.mjs', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
         Assert-True (Test-Path "$d/$p/skills/gemlatch-web/scripts/$f") "missing gemlatch $f in $p"
     }
     foreach ($sf in 'diagnose.ps1', 'agy-energy.ps1', 'agy-resume.mjs', 'agy-brief.mjs', 'agy-run.ps1', 'agy-map.mjs', 'agy-read.mjs', 'agy-health.mjs', 'page-qa.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
@@ -62,6 +62,8 @@ node --test tests/v190-step6.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v190 step6 tests failed'
 node --test tests/v191-community-and-core.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v191 community and core tests failed'
+node --test tests/v192-reliability-and-recovery.mjs
+Assert-True ($LASTEXITCODE -eq 0) 'v192 reliability and recovery tests failed'
 'PASS install core/full + scripts + selected'
 
 # 2) token-guard v2: 68KB tail, dedup, phase reset (280->55 and 220->135), 1M cache, overwrite head-hash, 4MB+ cold start, RTK strict flags
@@ -186,8 +188,9 @@ foreach ($case in 'missing', 'freeze', 'empty', 'short', 'truncated', 'section',
     $pass = ($case -eq 'valid' -or $case -eq 'recover' -or $case -eq 'oldchat' -or $case -eq 'unverified' -or $case -eq 'grace')
     Assert-True ($res.ok -eq $pass) "runner ok mismatch: $case"
     if ($case -eq 'expired') { Assert-True ($res.status -eq 'extract_budget_exhausted' -and $res.exit_code -eq 22) 'expired recovery' }
-    $expectedClean = ($case -eq 'valid' -or $case -eq 'recover')
+    $expectedClean = ($case -eq 'valid')
     Assert-True ($res.chat_cleaned -eq $expectedClean) "runner cleanup mismatch: $case"
+    if ($case -eq 'recover') { Assert-True ($res.cleanup_skipped_reason -eq 'recover_preserve_chat') 'recover must preserve chat' }
     if ($case -eq 'unverified') { Assert-True ($res.cleanup_skipped_reason -eq 'unverified_chat_ownership') 'unverified skip reason mismatch' }
     $nowOld = ((Get-Content -Encoding UTF8 "$d/$case.md" -Raw).Trim() -eq 'old')
     Assert-True ($nowOld -ne $pass) "file replace mismatch: $case"

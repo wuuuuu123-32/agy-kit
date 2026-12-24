@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$TargetRoot = "",
     [string[]]$Plugins = @(),
     [ValidateSet("core","full")][string]$Profile = "full",
@@ -9,7 +9,8 @@ param(
     [switch]$SyncGlobalRules,
     [switch]$RollbackRules,
     [string]$BackupFile = "",
-    [switch]$RegisterGemlatchMcp
+    [switch]$RegisterGemlatchMcp,
+    [switch]$ForceOverwriteDrifted
 )
 
 $ErrorActionPreference = "Stop"
@@ -143,6 +144,86 @@ if ($RollbackRules) {
     exit 0
 }
 
+function Get-FileSha256Hex([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [IO.File]::OpenRead($Path)
+    try {
+        $bytes = $sha.ComputeHash($fs)
+        return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $fs.Dispose()
+        $sha.Dispose()
+    }
+}
+
+function Load-InstallManifest([string]$ManifestPath) {
+    $map = @{}
+    if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) { return $map }
+    try {
+        $raw = Read-Utf8NoBom $ManifestPath
+        $obj = $raw | ConvertFrom-Json
+        if ($obj -and $obj.files) {
+            foreach ($prop in $obj.files.PSObject.Properties) {
+                $map[$prop.Name] = [string]$prop.Value
+            }
+        }
+    } catch {}
+    return $map
+}
+
+function Save-InstallManifest([string]$ManifestPath, [hashtable]$FilesMap) {
+    $sorted = [ordered]@{}
+    foreach ($k in ($FilesMap.Keys | Sort-Object)) {
+        $sorted[$k] = [string]$FilesMap[$k]
+    }
+    $payload = [ordered]@{
+        schema_version = 1
+        updated_at     = (Get-Date).ToString("o")
+        files          = $sorted
+    }
+    Write-Utf8NoBom $ManifestPath (($payload | ConvertTo-Json -Depth 6) + "`n")
+}
+
+$manifestPath = Join-Path $TargetRoot ".state\agy-install-manifest.json"
+$manifestFiles = Load-InstallManifest $manifestPath
+$driftStamp = (Get-Date).ToString("yyyyMMdd-HHmmss-fff")
+$driftBackupRoot = Join-Path $TargetRoot ".state\drift-backups\$driftStamp"
+$driftedSkipped = New-Object System.Collections.Generic.List[string]
+$driftedOverwritten = New-Object System.Collections.Generic.List[string]
+
+function Copy-ManagedFile {
+    param([string]$Src, [string]$Dst, [string]$RelKey)
+    if (-not (Test-Path -LiteralPath $Src -PathType Leaf)) { return }
+    $srcHash = Get-FileSha256Hex $Src
+    if (Test-Path -LiteralPath $Dst -PathType Leaf) {
+        $dstHash = Get-FileSha256Hex $Dst
+        if ($dstHash -eq $srcHash) {
+            $manifestFiles[$RelKey] = $srcHash
+            return
+        }
+        $lastHash = if ($manifestFiles.ContainsKey($RelKey)) { [string]$manifestFiles[$RelKey] } else { "" }
+        # 当目标文件与仓库不同且不同于上次部署哈希（或无历史部署清单）时，视为本地独立热修漂移
+        if ($dstHash -ne $lastHash) {
+            $bakFile = Join-Path $driftBackupRoot $RelKey
+            $bakParent = Split-Path -Parent $bakFile
+            if ($bakParent) { New-Item -ItemType Directory -Force -Path $bakParent | Out-Null }
+            Copy-Item -LiteralPath $Dst -Destination $bakFile -Force
+            if (-not $ForceOverwriteDrifted) {
+                $driftedSkipped.Add($RelKey)
+                Write-Host "[drift] Skipped locally modified file (backed up): $RelKey" -ForegroundColor Yellow
+                return
+            }
+            $driftedOverwritten.Add($RelKey)
+            Write-Host "[drift] Backed up and overwritten drifted file: $RelKey" -ForegroundColor Yellow
+        }
+    }
+    $dstParent = Split-Path -Parent $Dst
+    if ($dstParent) { New-Item -ItemType Directory -Force -Path $dstParent | Out-Null }
+    Copy-Item -LiteralPath $Src -Destination $Dst -Force
+    $manifestFiles[$RelKey] = $srcHash
+}
+
 $pluginsDst = Join-Path $TargetRoot "plugins"
 $skillsDst = Join-Path $TargetRoot "skills"
 $scriptsDst = Join-Path $TargetRoot "scripts"
@@ -152,13 +233,13 @@ New-Item -ItemType Directory -Force -Path $pluginsDst, $skillsDst, $scriptsDst, 
 foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
     $srcScript = Join-Path $repoRoot ("scripts\" + $sf)
     if (Test-Path -LiteralPath $srcScript) {
-        Copy-Item -LiteralPath $srcScript -Destination (Join-Path $scriptsDst $sf) -Force
+        Copy-ManagedFile -Src $srcScript -Dst (Join-Path $scriptsDst $sf) -RelKey ("scripts/" + $sf)
     }
 }
 foreach ($bf in @("agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
     $srcBench = Join-Path $repoRoot ("scripts\bench\" + $bf)
     if (Test-Path -LiteralPath $srcBench) {
-        Copy-Item -LiteralPath $srcBench -Destination (Join-Path $benchDst $bf) -Force
+        Copy-ManagedFile -Src $srcBench -Dst (Join-Path $benchDst $bf) -RelKey ("scripts/bench/" + $bf)
     }
 }
 
@@ -167,9 +248,9 @@ if (-not $SkipGemlatch) {
     $glScriptsDst = Join-Path $glSkillDst "scripts"
     New-Item -ItemType Directory -Force -Path $glScriptsDst | Out-Null
 
-    Copy-Item (Join-Path $repoRoot "gemlatch-web\skill\SKILL.md") (Join-Path $glSkillDst "SKILL.md") -Force
-    foreach ($f in @("run-gemlatch.ps1", "run-swarm.ps1", "plan-swarm.mjs", "model-policy.mjs", "isolated.ps1", "quiet-browser.ps1", "background-text.mjs", "desktop.mjs", "verify-office.ps1", "dispatch-desktop.ps1", "handoff.mjs", "gemlatch-cli.mjs", "mcp-server.mjs", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")) {
-        Copy-Item (Join-Path $repoRoot "gemlatch-web\$f") (Join-Path $glScriptsDst $f) -Force
+    Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\skill\SKILL.md") -Dst (Join-Path $glSkillDst "SKILL.md") -RelKey "skills/gemlatch-web/SKILL.md"
+    foreach ($f in @("run-gemlatch.ps1", "run-swarm.ps1", "plan-swarm.mjs", "model-policy.mjs", "isolated.ps1", "quiet-browser.ps1", "web-auth.mjs", "recover-chat.mjs", "batch-ledger.mjs", "background-text.mjs", "desktop.mjs", "verify-office.ps1", "dispatch-desktop.ps1", "handoff.mjs", "gemlatch-cli.mjs", "mcp-server.mjs", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")) {
+        Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\$f") -Dst (Join-Path $glScriptsDst $f) -RelKey ("skills/gemlatch-web/scripts/" + $f)
     }
 
     $cfgReal = Join-Path $glScriptsDst "config.json"
@@ -194,7 +275,7 @@ if (-not $SkipPlugins) {
             continue
         }
         if (Test-Path -LiteralPath (Join-Path $src "scripts/mcp-server.mjs")) {
-            Copy-Item -LiteralPath (Join-Path $pluginsSrc "mcp-frames.mjs") -Destination $pluginsDst -Force
+            Copy-ManagedFile -Src (Join-Path $pluginsSrc "mcp-frames.mjs") -Dst (Join-Path $pluginsDst "mcp-frames.mjs") -RelKey "plugins/mcp-frames.mjs"
         }
         $dst = Join-Path $pluginsDst $name
         New-Item -ItemType Directory -Force -Path $dst | Out-Null
@@ -205,10 +286,13 @@ if (-not $SkipPlugins) {
             $outFile = Join-Path $dst $rel
             New-Item -ItemType Directory -Force -Path (Split-Path $outFile) | Out-Null
             if ($_.Name -eq "mcp_config.json" -and (Test-Path -LiteralPath $outFile)) { return }
-            Copy-Item -LiteralPath $_.FullName -Destination $outFile -Force
             if ($_.Name -eq "mcp_config.json") {
+                Copy-Item -LiteralPath $_.FullName -Destination $outFile -Force
                 $txt = (Get-Content -Raw -Encoding UTF8 $outFile).Replace("__PLUGIN_ROOT__", ($dst -replace '\\', '/'))
                 [IO.File]::WriteAllText($outFile, $txt, [System.Text.UTF8Encoding]::new($false))
+            } else {
+                $relKey = ("plugins/" + $name + "/" + ($rel -replace '\\', '/'))
+                Copy-ManagedFile -Src $_.FullName -Dst $outFile -RelKey $relKey
             }
         }
         $installedPlugins += $name
@@ -267,7 +351,7 @@ foreach ($bf in @("agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-ho
     $requiredChecks.Add((Join-Path $benchDst $bf))
 }
 if (-not $SkipGemlatch) {
-    foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\run-swarm.ps1", "scripts\plan-swarm.mjs", "scripts\model-policy.mjs", "scripts\isolated.ps1", "scripts\quiet-browser.ps1", "scripts\background-text.mjs", "scripts\desktop.mjs", "scripts\verify-office.ps1", "scripts\dispatch-desktop.ps1", "scripts\handoff.mjs", "scripts\gemlatch-cli.mjs", "scripts\mcp-server.mjs", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
+    foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\run-swarm.ps1", "scripts\plan-swarm.mjs", "scripts\model-policy.mjs", "scripts\isolated.ps1", "scripts\quiet-browser.ps1", "scripts\web-auth.mjs", "scripts\recover-chat.mjs", "scripts\batch-ledger.mjs", "scripts\background-text.mjs", "scripts\desktop.mjs", "scripts\verify-office.ps1", "scripts\dispatch-desktop.ps1", "scripts\handoff.mjs", "scripts\gemlatch-cli.mjs", "scripts\mcp-server.mjs", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
         $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\" + $f)))
     }
 }
@@ -287,6 +371,14 @@ if ($SyncGlobalRules) {
     if (-not $syncedRuleText.Contains($ruleBeginMarker) -or -not $syncedRuleText.Contains($ruleEndMarker)) {
         throw "Install integrity check failed: missing AGY-KIT managed block markers in GEMINI.md"
     }
+}
+
+Save-InstallManifest $manifestPath $manifestFiles
+if ($driftedSkipped.Count -gt 0) {
+    Write-Host ("[drift] SUMMARY: skipped " + $driftedSkipped.Count + " drifted file(s): " + ($driftedSkipped -join ', ') + " | backup: " + $driftBackupRoot) -ForegroundColor Yellow
+}
+if ($driftedOverwritten.Count -gt 0) {
+    Write-Host ("[drift] SUMMARY: overwritten " + $driftedOverwritten.Count + " drifted file(s): " + ($driftedOverwritten -join ', ') + " | backup: " + $driftBackupRoot) -ForegroundColor Yellow
 }
 
 Write-Host ""

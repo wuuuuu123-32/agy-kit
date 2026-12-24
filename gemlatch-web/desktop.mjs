@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { openSync, closeSync, fstatSync, readSync, readdirSync, renameSync, watch, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, openSync, closeSync, fstatSync, readSync, readdirSync, renameSync, watch, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -376,6 +376,148 @@ export async function resumeRelay(id,dispatch=ps){
   }
   return 'needs_review';
 }
+
+const DESKTOP_DIR_NAME_RE = /^agy-desktop-[a-z0-9_-]{4,}$/i;
+
+export function inspectDesktopCompliance({ root = '', env = process.env, jobsDir = '' } = {}) {
+  const effectiveRoot = String(root || env.AGY_DESKTOP_ROOT || '').trim();
+  const envConfigured = Boolean(effectiveRoot);
+  const issues = [];
+  let dirExists = false;
+  let nameValid = false;
+  let notLink = false;
+  let writable = false;
+  let roundSubdir = false;
+  let hasStop = false;
+  let hasExit = false;
+  let hasRestart = false;
+  let hasArmed = false;
+  let pendingJobs = 0;
+
+  if (!effectiveRoot) {
+    issues.push('missing_root');
+  } else {
+    if (!isAbsolute(effectiveRoot)) issues.push('root_not_absolute');
+    nameValid = DESKTOP_DIR_NAME_RE.test(basename(effectiveRoot));
+    if (!nameValid) issues.push('invalid_dir_name');
+    if (existsSync(effectiveRoot)) {
+      dirExists = true;
+      try {
+        const st = plain(effectiveRoot);
+        notLink = st.isDirectory();
+        if (!notLink) issues.push('root_not_directory');
+      } catch {
+        notLink = false;
+        issues.push('symlink_or_redirect');
+      }
+      if (notLink) {
+        try {
+          accessSync(effectiveRoot, fsConstants.W_OK);
+          writable = true;
+        } catch {
+          issues.push('not_writable');
+        }
+        try {
+          const entries = readdirSync(effectiveRoot);
+          hasStop = entries.includes('STOP');
+          hasExit = entries.includes('EXIT.json');
+          hasRestart = entries.includes('RESTART.json');
+          hasArmed = entries.includes('ARMED');
+          roundSubdir = entries.includes('relay.json') || DESKTOP_DIR_NAME_RE.test(basename(dirname(effectiveRoot)));
+          for (const e of entries) {
+            if (/^READY-gl_\d{8}_\d{6}_[a-f0-9]{6}\.json$/.test(e)) {
+              const jid = e.slice(6, -5);
+              if (!existsSync(join(effectiveRoot, jid, 'DONE.json'))) pendingJobs += 1;
+            }
+          }
+        } catch {
+          issues.push('read_dir_failed');
+        }
+      }
+    } else {
+      issues.push('dir_missing');
+    }
+  }
+
+  if (jobsDir && existsSync(jobsDir)) {
+    try {
+      for (const f of readdirSync(jobsDir)) {
+        if (!/^gl_\d{8}_\d{6}_[a-f0-9]{6}\.json$/.test(f)) continue;
+        try {
+          const meta = JSON.parse(readFileSync(join(jobsDir, f), 'utf8').replace(/^\uFEFF/, ''));
+          if (meta?.backend === 'desktop' && ['prepared', 'queued', 'submitted', 'dispatching', 'restart_pending', 'send_unknown', 'awaiting_user'].includes(meta.status)) {
+            pendingJobs += 1;
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  const dirReady = Boolean(dirExists && nameValid && notLink && writable);
+  const queueActive = Boolean(hasArmed && !hasStop && !hasExit);
+  return {
+    ok: dirReady && !hasStop && !hasRestart,
+    root_name: effectiveRoot ? basename(effectiveRoot) : '',
+    dir_ready: dirReady,
+    env_configured: envConfigured,
+    mount_authorized: Boolean(dirReady && (hasArmed || env.AGY_DESKTOP_MOUNT_AUTHORIZED === '1')),
+    queue_armed: hasArmed,
+    queue_active: queueActive,
+    round_subdir: roundSubdir,
+    has_stop: hasStop,
+    has_exit: hasExit,
+    has_restart: hasRestart,
+    pending_jobs: pendingJobs,
+    issues,
+  };
+}
+
+export function prepareCompliantDesktopDir({ currentRoot = '', baseParentDir = '', suffix = '', jobsDir = '' } = {}) {
+  const cur = inspectDesktopCompliance({ root: currentRoot, jobsDir });
+  if (cur.dir_ready && !cur.has_stop && !cur.has_exit && !cur.has_restart) {
+    return { ok: true, action: 'reuse_existing', created: false, path: resolve(currentRoot), compliance: cur };
+  }
+  if (cur.queue_active || cur.has_restart || cur.pending_jobs > 0) {
+    return {
+      ok: false,
+      action: 'refused_active_or_pending',
+      created: false,
+      path: '',
+      reason: cur.queue_active ? 'queue_active' : (cur.has_restart ? 'restart_pending' : 'pending_jobs_exist'),
+      compliance: cur,
+    };
+  }
+  const parent = baseParentDir ? resolve(baseParentDir) : (currentRoot ? dirname(resolve(currentRoot)) : '');
+  check(parent && isAbsolute(parent) && existsSync(parent) && plain(parent).isDirectory(), '需要有效的合规父目录');
+  const tag = String(suffix || randomUUID().replace(/-/g, '').slice(0, 8)).replace(/[^a-z0-9_-]/gi, '').slice(0, 16) || 'safe01';
+  const targetName = `agy-desktop-${tag.length >= 4 ? tag : tag + '0001'}`;
+  const targetPath = join(parent, targetName);
+  check(!existsSync(targetPath), '目标新目录已存在，拒绝覆盖');
+  mkdirSync(targetPath, { recursive: false });
+  return {
+    ok: true,
+    action: 'created_new_empty',
+    created: true,
+    path: targetPath,
+    previous_preserved: Boolean(currentRoot && existsSync(currentRoot)),
+    env_changed: false,
+    relay_armed: false,
+    compliance: inspectDesktopCompliance({ root: targetPath }),
+  };
+}
+
+export function canDesktopTakeoverWebJob(webJobMeta) {
+  if (!webJobMeta || typeof webJobMeta !== 'object') {
+    return { allowed: true, reason: 'no_pending_web_job' };
+  }
+  const stage = String(webJobMeta.stage || '').toLowerCase();
+  const status = String(webJobMeta.status || '').toLowerCase();
+  if (webJobMeta.clicked === true || ['submitting', 'chat_bound', 'accepted', 'generating', 'send_unknown', 'needs_review'].includes(stage) || ['sent', 'send_unknown', 'background_send_unknown'].includes(status)) {
+    return { allowed: false, reason: 'forbid_takeover_unresolved_web_job' };
+  }
+  return { allowed: true, reason: 'ok' };
+}
+
 if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url) && process.argv[2]==='resume'){
   resumeRelay(process.argv[3]).catch(()=>{process.exitCode=1;});
 }

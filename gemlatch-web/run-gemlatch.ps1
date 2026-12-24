@@ -1,4 +1,4 @@
-[CmdletBinding(PositionalBinding=$false)]
+﻿[CmdletBinding(PositionalBinding=$false)]
 param(
     [string]$ConfigPath = "",
     [string]$Root = "",
@@ -11,7 +11,7 @@ param(
     [switch]$AttachAny,
     [string]$WebModel = "auto",
     [string]$Mention = "",
-    [int]$TimeoutSec = 300,
+    [int]$TimeoutSec = 420,
     [int]$Port = 0,
     [int]$CdpPort = 0,
     [int]$ProxyPort = 0,
@@ -216,6 +216,7 @@ try {
     $prepareScript = Join-Path $scriptDir "prepare-web.mjs"
     $extractScript = Join-Path $scriptDir "extract-last-reply.mjs"
     $cleanupScript = Join-Path $scriptDir "cleanup-chat.mjs"
+    $recoverScript = Join-Path $scriptDir "recover-chat.mjs"
 
     New-Item -ItemType Directory -Force -Path $reportsDir | Out-Null
     $lockPath = Join-Path $runtimeDir 'runner.lock'
@@ -237,10 +238,9 @@ try {
     $cleanupTargetId = ""
 
     if ($isRecoverMode) {
-        . (Join-Path $scriptDir 'quiet-browser.ps1')
-        $quietPid=Confirm-QuietBrowser $CdpPort $chromeProfile $chromeExe
+        # 先校验本地报告、配套元数据、任务标识与已有成品，再检查浏览器监听（避免 quiet_listener_missing 掩盖本地诊断）。
         if (-not (Test-Path -LiteralPath $RecoverFromReport)) {
-            Write-Output (Write-ShortJson -Ok:$false -ExitCode 10 -Status "recover_file_not_found" -Extra @{ recover = $RecoverFromReport })
+            Write-Output (Write-ShortJson -Ok:$false -ExitCode 10 -Status "recover_file_not_found" -Extra @{ stage = "needs_review"; reason = "recover_file_not_found"; can_recover = $false; next_action = "manual_review"; recover = $RecoverFromReport })
             exit 10
         }
         $recRaw = Get-Content -Raw -Encoding UTF8 -LiteralPath $RecoverFromReport | ConvertFrom-Json
@@ -281,31 +281,84 @@ try {
             $cleanupTargetId = [string]$repObj.target_id
         }
         if (-not $tsTag -or -not $OutFile) {
-            Write-Output (Write-ShortJson -Ok:$false -ExitCode 10 -Status "recover_missing_metadata" -Extra @{ report_path = $reportPath })
+            Write-Output (Write-ShortJson -Ok:$false -ExitCode 10 -Status "recover_missing_metadata" -Extra @{ stage = "needs_review"; reason = "recover_missing_metadata"; can_recover = $false; next_action = "manual_review"; report_path = $reportPath })
             exit 10
         }
         $chatUrl = if ($repObj -and $repObj.chat_url) { [string]$repObj.chat_url } else { "" }
-        if (!$chatUrl -and $repObj.status -eq 'send_unknown' -and $repObj.target_id) {
-            $matchesTab=@(Invoke-RestMethod "http://127.0.0.1:$CdpPort/json/list" -TimeoutSec 3 | ForEach-Object {$_} | Where-Object {$_.id -eq $repObj.target_id})
-            if ($matchesTab.Count -ne 1 -or $matchesTab[0].url -notmatch '^https://gemini\.google\.com/app/[a-f0-9]{12,32}([?#].*)?$') {
-                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status 'background_target_pending' -Extra @{report_path=$reportPath})
+        if (-not $chatUrl -and $metaObj -and $metaObj.PSObject.Properties['chat_url'] -and $metaObj.chat_url) {
+            $chatUrl = [string]$metaObj.chat_url
+        }
+
+        . (Join-Path $scriptDir 'quiet-browser.ps1')
+        $listenerPid = 0
+        try {
+            $listenerPid = Get-QuietListener $CdpPort
+        } catch {
+            Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status "needs_review" -Extra @{ stage = "needs_review"; reason = "quiet_listener_unknown"; can_recover = $false; next_action = "manual_review"; report_path = $reportPath; meta_path = $metaPath })
+            exit 22
+        }
+        if ($listenerPid -gt 0) {
+            try {
+                $quietPid = Confirm-QuietBrowser $CdpPort $chromeProfile $chromeExe
+            } catch {
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status "needs_review" -Extra @{ stage = "needs_review"; reason = [string]$_.Exception.Message; can_recover = $false; next_action = "manual_review"; report_path = $reportPath; meta_path = $metaPath })
                 exit 22
             }
-            $chatUrl=$matchesTab[0].url
+        } else {
+            $proxyCheck = Get-GemStatus -ProxyOnly -ProxyHost $proxyHost -ProxyPort $ProxyPort -Port $Port -CdpPort $CdpPort -NgrokUrl $ngrokUrl
+            if (-not $proxyCheck.proxy_ok) {
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status "needs_review" -Extra @{ stage = "needs_review"; reason = "quiet_proxy_unavailable"; can_recover = $true; next_action = "start_proxy_and_recover"; report_path = $reportPath; meta_path = $metaPath })
+                exit 22
+            }
+            try {
+                $quietPid = Start-QuietBrowser $CdpPort $chromeProfile $chromeExe $proxyHost $ProxyPort
+            } catch {
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status "needs_review" -Extra @{ stage = "needs_review"; reason = [string]$_.Exception.Message; can_recover = $true; next_action = "close_idle_or_review"; report_path = $reportPath; meta_path = $metaPath })
+                exit 22
+            }
+        }
+
+        if (-not $chatUrl -and $repObj -and $repObj.status -eq 'send_unknown' -and $cleanupTargetId) {
+            $matchesTab = @(Invoke-RestMethod "http://127.0.0.1:$CdpPort/json/list" -TimeoutSec 3 | ForEach-Object { $_ } | Where-Object { $_.id -eq $cleanupTargetId })
+            if ($matchesTab.Count -ne 1 -or $matchesTab[0].url -notmatch '^https://gemini\.google\.com/app/[a-f0-9]{12,32}([?#].*)?$') {
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status 'background_target_pending' -Extra @{ stage = "send_unknown"; reason = "background_target_pending"; can_recover = $true; next_action = "read_only_recover"; report_path = $reportPath; meta_path = $metaPath })
+                exit 22
+            }
+            $chatUrl = $matchesTab[0].url
         }
         if (-not $chatUrl -and $beforeChatIdsVerified) {
             $nowSnap = Get-CdpChatSnapshot -CdpPort $CdpPort
             if (-not $nowSnap.ok) {
-                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status "recover_chat_unverified" -Extra @{ report_path = $reportPath })
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status "recover_chat_unverified" -Extra @{ stage = "needs_review"; reason = "recover_chat_unverified"; can_recover = $true; next_action = "read_only_recover"; report_path = $reportPath; meta_path = $metaPath })
                 exit 22
             }
             $addedIds = @($nowSnap.ids | Where-Object { $_ -notin $beforeChatIds })
             if ($addedIds.Count -eq 1) {
                 $chatUrl = "https://gemini.google.com/app/" + $addedIds[0]
             } else {
-                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status "recover_chat_ambiguous" -Extra @{ added_count = $addedIds.Count; report_path = $reportPath })
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status "recover_chat_ambiguous" -Extra @{ stage = "needs_review"; reason = "recover_chat_ambiguous"; added_count = $addedIds.Count; can_recover = $false; next_action = "manual_review"; report_path = $reportPath; meta_path = $metaPath })
                 exit 22
             }
+        }
+        if ($chatUrl -match '^https://gemini\.google\.com/app/[0-9a-f]{12,32}([?#].*)?$' -and (Test-Path -LiteralPath $recoverScript)) {
+            $recArgs = @($recoverScript, "$CdpPort", $chatUrl, $tsTag, "--timeout-ms", "25000")
+            if ($cleanupTargetId) { $recArgs += @("--target-id", $cleanupTargetId) }
+            $ErrorActionPreference = "Continue"
+            $recProbeRaw = (& node @recArgs 2>$null) -join "`n"
+            $recProbeExit = $LASTEXITCODE
+            $ErrorActionPreference = "Stop"
+            $recProbeObj = $null
+            if ($recProbeRaw -and $recProbeRaw.Trim()) {
+                try { $recProbeObj = $recProbeRaw.Trim() | ConvertFrom-Json } catch {}
+            }
+            if ($recProbeExit -ne 0 -or -not $recProbeObj -or -not $recProbeObj.ok) {
+                $rReason = if ($recProbeObj -and $recProbeObj.reason) { [string]$recProbeObj.reason } else { "recover_chat_unverified" }
+                $rNext = if ($recProbeObj -and $recProbeObj.next_action) { [string]$recProbeObj.next_action } else { "manual_review" }
+                $rCan = if ($recProbeObj -and $recProbeObj.PSObject.Properties['can_recover']) { [bool]$recProbeObj.can_recover } else { $false }
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status "needs_review" -Extra @{ stage = "needs_review"; reason = $rReason; can_recover = $rCan; next_action = $rNext; report_path = $reportPath; meta_path = $metaPath })
+                exit 22
+            }
+            if ($recProbeObj.tab_id) { $cleanupTargetId = [string]$recProbeObj.tab_id }
         }
     } else {
         if (-not $Prompt -and $PromptFile) {
@@ -459,17 +512,47 @@ try {
 
         if ($BackgroundText) {
             if (!$prepared.created_tab -or !$prepared.tab_id -or (Get-QuietListener $CdpPort) -ne $quietPid) {throw 'background_identity'}
-            $pending = @{status='send_unknown';target_id=$prepared.tab_id} | ConvertTo-Json -Compress
-            [IO.File]::WriteAllText($reportPath,$pending,[Text.UTF8Encoding]::new($false))
-            $raw = & node (Join-Path $scriptDir 'background-text.mjs') $CdpPort $prepared.tab_id $taskSpecFile ($delBudgetSec*1000)
-            if ($LASTEXITCODE -ne 0) {
-                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status 'background_send_unknown' -Extra @{report_path=$reportPath;meta_path=$metaPath})
+            # 点击前先持久化 submitting 意图；写盘失败绝不发送。
+            try {
+                $submittingMeta = [ordered]@{}
+                foreach ($p in $metaRecord.Keys) { $submittingMeta[$p] = $metaRecord[$p] }
+                $submittingMeta['stage'] = 'submitting'
+                $submittingMeta['clicked'] = $false
+                [IO.File]::WriteAllText($metaPath, ($submittingMeta | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+                $pending = @{ status = 'send_unknown'; stage = 'submitting'; target_id = $prepared.tab_id; run_id = $tsTag } | ConvertTo-Json -Compress
+                [IO.File]::WriteAllText($reportPath, $pending, [Text.UTF8Encoding]::new($false))
+            } catch {
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status 'ledger_write_failed' -Extra @{ stage = 'prepared'; reason = 'ledger_write_failed'; can_recover = $false; next_action = 'fix_disk_and_retry' })
                 exit 22
             }
-            $repObj = $raw | ConvertFrom-Json
-            $chatUrl = $repObj.chat_url
+            $ErrorActionPreference = "Continue"
+            $raw = (& node (Join-Path $scriptDir 'background-text.mjs') $CdpPort $prepared.tab_id $taskSpecFile ($delBudgetSec*1000) $tsTag 2>$null) -join "`n"
+            $bgExit = $LASTEXITCODE
+            $ErrorActionPreference = "Stop"
+            $bgObj = $null
+            if ($raw -and $raw.Trim()) {
+                try { $bgObj = ($raw.Trim() -split "`r?`n" | Select-Object -Last 1) | ConvertFrom-Json } catch {}
+            }
+            if ($bgExit -ne 0 -or -not $bgObj -or ($bgObj.status -ne 'sent')) {
+                $bgStage = if ($bgObj -and $bgObj.stage) { [string]$bgObj.stage } else { 'send_unknown' }
+                $bgStatus = if ($bgObj -and $bgObj.status) { [string]$bgObj.status } else { 'background_send_unknown' }
+                $bgReason = if ($bgObj -and $bgObj.reason) { [string]$bgObj.reason } else { $bgStatus }
+                $bgClicked = if ($bgObj -and $bgObj.PSObject.Properties['clicked']) { $bgObj.clicked } else { $null }
+                if ($bgClicked -eq $false) {
+                    Write-Output (Write-ShortJson -Ok:$false -ExitCode 13 -Status $bgStatus -Extra @{ stage = $bgStage; reason = $bgReason; clicked = $false; can_recover = $false; next_action = 'fix_and_retry'; report_path = $reportPath; meta_path = $metaPath })
+                    exit 13
+                }
+                Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status 'background_send_unknown' -Extra @{ stage = 'send_unknown'; reason = $bgReason; clicked = $true; can_recover = $true; next_action = 'read_only_recover'; report_path = $reportPath; meta_path = $metaPath })
+                exit 22
+            }
+            $repObj = $bgObj
+            $chatUrl = [string]$repObj.chat_url
             $delExit = 0
-            [IO.File]::WriteAllText($reportPath,$raw,[Text.UTF8Encoding]::new($false))
+            $submittingMeta['stage'] = if ($repObj.stage) { [string]$repObj.stage } else { 'chat_bound' }
+            $submittingMeta['clicked'] = $true
+            $submittingMeta['chat_url'] = $chatUrl
+            [IO.File]::WriteAllText($metaPath, ($submittingMeta | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+            [IO.File]::WriteAllText($reportPath, ($repObj | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
         } else {
             $delArgs.AddRange([string[]]@("delegate", "--task-file", $taskSpecFile, "--mention", $Mention, "--web-model", $WebModel, "--format", "json", "--port", "$Port", "--cdp-port", "$CdpPort", "--timeout-sec", "$delBudgetSec", "--report-path", $reportPath))
             if ($Template) { $delArgs.AddRange([string[]]@("--template", $Template)) }
@@ -504,6 +587,14 @@ try {
     $outChars = 0
     $absOutFile = ''
     $reason = 'delegate_failed'
+    $stage = 'needs_review'
+    $extractExit = $null
+    $extractReason = ''
+    $extractElapsedMs = 0
+    $lastProgressMs = $null
+    $canRecover = $false
+    $nextAction = 'manual_review'
+    $extSignals = $null
     $chatCleaned = $false
     $cleanupMs = 0
     $cleanupSkippedReason = ''
@@ -514,11 +605,14 @@ try {
     if ($delExit -eq 0 -or $isRecoverMode) {
         $exitCode = 22
         $reason = 'missing_receipt'
+        $stage = 'needs_review'
         $receiptValid = if ($isRecoverMode) { [bool]$chatUrl } elseif ($BackgroundText) { [bool]($chatUrl -and $repObj.status -eq 'sent') } else { [bool]($repObj -and $repObj.task_id -and $repObj.status -eq 'completed') }
         if ($receiptValid) {
             if (-not $OutFile) {
                 $verified = $true
                 $method = 'report'
+                $stage = 'verified'
+                $nextAction = 'none'
             } elseif ($chatUrl -match '^https://gemini\.google\.com/app/([0-9a-f]{12,32})([?#].*)?$') {
                 $chatHexId = $Matches[1].ToLowerInvariant()
                 if ($beforeChatIdsVerified) {
@@ -534,20 +628,63 @@ try {
                 $reason = 'extract_failed'
 
                 $remForExt = Get-RemainingSec -Sw $totalSw -BudgetSec $TimeoutSec
-                $extBudgetMs = if ($isRecoverMode) { 90000 } else { [Math]::Min(90000, [Math]::Max(0, ($remForExt + 10) * 1000)) }
+                $extBudgetMs = if ($isRecoverMode) { [Math]::Min(180000, [Math]::Max(15000, $remForExt * 1000)) } else { [Math]::Min(240000, [Math]::Max(0, ($remForExt + 10) * 1000)) }
                 if ($extBudgetMs -lt 5000) {
                     $reason = 'extract_budget_exhausted'
+                    $extractReason = 'extract_budget_exhausted'
+                    $stage = 'generating'
+                    $canRecover = $true
+                    $nextAction = 'read_only_recover'
                 } else {
-                    $ErrorActionPreference = "Continue"
-                    $extRaw = (& node $extractScript $partial $chatUrl $CdpPort $tsTag --wait-done --timeout-ms $extBudgetMs 2>&1) -join "`n"
-                    $extExit = $LASTEXITCODE
-                    $ErrorActionPreference = "Stop"
+                    $extErrFile = [IO.Path]::GetTempFileName()
+                    $extRaw = ''
+                    $extExit = 0
+                    try {
+                        $ErrorActionPreference = "Continue"
+                        $extRaw = (& node $extractScript $partial $chatUrl $CdpPort $tsTag --wait-done --timeout-ms $extBudgetMs 2>$extErrFile) -join "`n"
+                        $extExit = $LASTEXITCODE
+                    } finally {
+                        $ErrorActionPreference = "Stop"
+                        if (Test-Path -LiteralPath $extErrFile) {
+                            Remove-Item -LiteralPath $extErrFile -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                    $extractExit = [int]$extExit
+                    $extObj = $null
+                    $extTrim = if ($extRaw) { $extRaw.Trim() } else { '' }
+                    if ($extTrim) {
+                        $lastExtLine = ($extTrim -split "`r?`n" | Select-Object -Last 1).Trim()
+                        if ($lastExtLine.StartsWith('{') -and $lastExtLine.EndsWith('}')) {
+                            try { $extObj = $lastExtLine | ConvertFrom-Json } catch { $extObj = $null }
+                        }
+                        if ($null -eq $extObj) {
+                            $extractReason = 'extractor_protocol_error'
+                            $reason = 'extractor_protocol_error'
+                            $canRecover = $true
+                            $nextAction = 'read_only_recover'
+                        } else {
+                            if ($extObj.PSObject.Properties['reason'] -and $extObj.reason) { $extractReason = [string]$extObj.reason }
+                            if ($extObj.PSObject.Properties['stage'] -and $extObj.stage) { $stage = [string]$extObj.stage }
+                            if ($extObj.PSObject.Properties['elapsed_ms'] -and $null -ne $extObj.elapsed_ms) { $extractElapsedMs = [int]$extObj.elapsed_ms }
+                            if ($extObj.PSObject.Properties['last_progress_ms'] -and $null -ne $extObj.last_progress_ms) { $lastProgressMs = [int]$extObj.last_progress_ms }
+                            if ($extObj.PSObject.Properties['can_recover']) { $canRecover = [bool]$extObj.can_recover }
+                            if ($extObj.PSObject.Properties['next_action'] -and $extObj.next_action) { $nextAction = [string]$extObj.next_action }
+                            if ($extObj.PSObject.Properties['signals'] -and $extObj.signals) { $extSignals = $extObj.signals }
+                        }
+                    } elseif ($extExit -ne 0) {
+                        $extractReason = 'extractor_empty_output'
+                        $canRecover = $true
+                        $nextAction = 'read_only_recover'
+                    }
 
                     if ($extExit -eq 0 -and (Test-Path -LiteralPath $partial -PathType Leaf)) {
                         $body = [IO.File]::ReadAllText($partial, [System.Text.Encoding]::UTF8)
                         $outChars = $body.Trim().Length
                         $missing = @($RequiredSection | Where-Object { -not $body.Contains($_) })
                         $reason = 'incomplete_document'
+                        $stage = 'extracted'
+                        $canRecover = $false
+                        $nextAction = 'manual_review'
                         if ($outChars -ge $MinChars -and $missing.Count -eq 0 -and ($body -notmatch '\[summary truncated\]')) {
                             if ([IO.File]::Exists($absOutFile)) {
                                 [IO.File]::Replace($partial, $absOutFile, "$partial.bak")
@@ -556,11 +693,18 @@ try {
                             }
                             $verified = $true
                             $method = 'clipboard_hook'
+                            $stage = 'verified'
+                            $nextAction = 'none'
                         }
+                    } elseif ($extractReason) {
+                        $reason = $extractReason
                     }
                 }
             } else {
                 $reason = 'invalid_chat_url'
+                $extractReason = 'invalid_chat_url'
+                $canRecover = $false
+                $nextAction = 'manual_review'
             }
         }
     }
@@ -568,7 +712,12 @@ try {
     if ($verified) {
         $exitCode = 0
         $reason = 'completed'
-        if ($OutFile -and (-not $KeepChat)) {
+        $stage = 'verified'
+        if ($isRecoverMode) {
+            # 恢复流程始终保留原会话。
+            $chatCleaned = $false
+            $cleanupSkippedReason = 'recover_preserve_chat'
+        } elseif ($OutFile -and (-not $KeepChat)) {
             if ($isNewChat -and $beforeChatIdsVerified) {
                 $skipCleanup = $false
                 if (-not $CleanupDryRun -and $CleanupDelaySec -gt 0) {
@@ -614,6 +763,15 @@ try {
         exit_code                = $exitCode
         delegate_exit            = $delExit
         status                   = $reason
+        stage                    = $stage
+        reason                   = if ($extractReason -and -not $verified) { $extractReason } else { $reason }
+        extract_exit             = $extractExit
+        extract_reason           = $extractReason
+        elapsed_ms               = if ($extractElapsedMs -gt 0) { $extractElapsedMs } else { [int]$totalSw.ElapsedMilliseconds }
+        last_progress_ms         = $lastProgressMs
+        can_recover              = $canRecover
+        next_action              = $nextAction
+        signals                  = $extSignals
         out_file                 = $absOutFile
         out_chars                = $outChars
         extract_method           = $method

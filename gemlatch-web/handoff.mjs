@@ -6,10 +6,12 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { inspectDesktop } from './desktop.mjs';
 import net from 'node:net';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -146,6 +148,93 @@ function getJobFilePath(jobId, jobsDir) {
   return join(resolve(jobsDir), `${jobId}.json`);
 }
 
+export const JOB_STAGES = [
+  'prepared',
+  'submitting',
+  'chat_bound',
+  'accepted',
+  'generating',
+  'extracted',
+  'verified',
+  'send_unknown',
+  'needs_review',
+  'content_approved',
+];
+
+export const FORBID_REDISPATCH_STAGES = new Set([
+  'submitting',
+  'chat_bound',
+  'accepted',
+  'generating',
+  'extracted',
+  'verified',
+  'send_unknown',
+  'needs_review',
+  'content_approved',
+]);
+
+export const EXTRACT_REASON_CODES = [
+  'browser_disconnected',
+  'no_gemini_tab',
+  'duplicate_gemini_tab',
+  'chat_url_mismatch',
+  'still_generating',
+  'no_progress_timeout',
+  'response_not_found',
+  'copy_button_missing',
+  'copy_unverified',
+  'task_marker_mismatch',
+  'empty_body',
+  'watchdog_timeout',
+  'extractor_protocol_error',
+];
+
+export function writeJsonAtomic(filePath, obj, mode = 0o600) {
+  const abs = resolve(filePath);
+  mkdirSync(dirname(abs), { recursive: true });
+  const tmp = `${abs}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { encoding: 'utf8', mode });
+    renameSync(tmp, abs);
+  } catch (err) {
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {}
+    throw err;
+  }
+}
+
+export function computeLogicalTaskId({ batchId = 'single', taskKey = 'default', inputVersion = 'v1', outputSpecHash = 'default' } = {}) {
+  const payload = JSON.stringify([
+    String(batchId || 'single'),
+    String(taskKey || 'default'),
+    String(inputVersion || 'v1'),
+    String(outputSpecHash || 'default'),
+  ]);
+  return 'lt_' + createHash('sha256').update(payload).digest('hex').slice(0, 16);
+}
+
+export function canRedispatch(meta) {
+  if (!meta || typeof meta !== 'object') {
+    return { allowed: false, reason: 'missing_meta' };
+  }
+  if (meta.clicked === true) {
+    return { allowed: false, reason: 'already_clicked' };
+  }
+  if (meta.chat_url) {
+    return { allowed: false, reason: 'chat_already_bound' };
+  }
+  const stage = String(meta.stage || '').trim().toLowerCase();
+  if (stage && FORBID_REDISPATCH_STAGES.has(stage)) {
+    return { allowed: false, reason: `stage_forbids_redispatch:${stage}` };
+  }
+  const status = String(meta.status || '').trim().toLowerCase();
+  if (['sent', 'submitting', 'chat_bound', 'accepted', 'generating', 'extracted', 'verified', 'send_unknown', 'background_send_unknown', 'needs_review', 'content_approved', 'completed'].includes(status)) {
+    return { allowed: false, reason: `status_forbids_redispatch:${status}` };
+  }
+  return { allowed: true, reason: 'not_dispatched' };
+}
+
 function redactReportSummary(rep) {
   if (!rep || typeof rep !== 'object') return null;
   const out = {};
@@ -154,6 +243,14 @@ function redactReportSummary(rep) {
     'exit_code',
     'delegate_exit',
     'status',
+    'stage',
+    'reason',
+    'extract_exit',
+    'extract_reason',
+    'elapsed_ms',
+    'last_progress_ms',
+    'can_recover',
+    'next_action',
     'batch_id',
     'total',
     'succeeded',
@@ -166,6 +263,12 @@ function redactReportSummary(rep) {
     'summary_path',
     'report_path',
     'checkpoint_path',
+    'cleanup_status',
+    'cleanup_skipped_reason',
+    'before_chat_ids_verified',
+    'is_new_chat',
+    'chat_cleaned',
+    'signals',
   ]) {
     if (rep[key] !== undefined) out[key] = rep[key];
   }
@@ -174,6 +277,7 @@ function redactReportSummary(rep) {
       id: it?.id ?? '',
       task_id: it?.task_id ?? '',
       status: it?.status ?? '',
+      stage: it?.stage ?? '',
       exit_code: it?.exit_code ?? null,
       exit_reason: it?.exit_reason ?? '',
       duration_ms: it?.duration_ms ?? 0,
@@ -281,13 +385,34 @@ export function createHandoffJob(opts = {}) {
     selectedModel: opts.selection?.model || null,
     responseModel: null,
   });
+  const outputSpecHash = createHash('sha256')
+    .update(JSON.stringify({ mode, template: mode === 'single' ? template || 'review' : null, outFile: resolvedOutFile || '' }))
+    .digest('hex')
+    .slice(0, 12);
+  const inputVersion = String(opts.inputVersion || 'v1');
+  const logicalTaskId = opts.logicalTaskId || computeLogicalTaskId({
+    batchId: batchId || opts.batchId || 'single',
+    taskKey: opts.taskKey || opts.outFile || mode,
+    inputVersion,
+    outputSpecHash,
+  });
   const nowIso = new Date().toISOString();
   const meta = {
     job_id: jobId,
+    logical_task_id: logicalTaskId,
+    attempt_no: Number(opts.attemptNo || 1),
+    input_version: inputVersion,
+    output_spec_hash: outputSpecHash,
+    stage: 'prepared',
+    clicked: false,
     ...(opts.backend?{backend:opts.backend}:{}),
     ...(opts.selection?{model:opts.selection.model,model_reason:opts.selection.reason,model_sticky:opts.selection.sticky,
       thinking:mode==='swarm'?'client_managed':'High'}:{}),
     model_identity: modelIdentity,
+    channel_plan: opts.channelPlan || opts.backend || 'web',
+    channel_actual: opts.backend || 'web',
+    channel_deviation_reason: opts.channelDeviationReason || '',
+    native_subagent_calls: opts.nativeSubagentCalls ?? null,
     mode,
     workdir: workRoot,
     handoff_dir: handoffDir,
@@ -299,8 +424,17 @@ export function createHandoffJob(opts = {}) {
     template: mode === 'single' ? template || 'review' : null,
     out_file: resolvedOutFile,
     report_path: null,
+    meta_path: null,
     status: 'prepared',
     exit_code: null,
+    extract_exit: null,
+    extract_reason: '',
+    elapsed_ms: null,
+    last_progress_ms: null,
+    can_recover: false,
+    next_action: '',
+    cleanup_status: '',
+    cleanup_skipped_reason: '',
     created_at: nowIso,
     updated_at: nowIso,
     prompt_chars: promptChars,
@@ -308,7 +442,7 @@ export function createHandoffJob(opts = {}) {
     git_excluded: Boolean(gitEx.applied),
   };
 
-  writeFileSync(getJobFilePath(jobId, resolvedJobsDir), JSON.stringify(meta, null, 2) + '\n', 'utf8');
+  writeJsonAtomic(getJobFilePath(jobId, resolvedJobsDir), meta);
   return meta;
 }
 
@@ -326,15 +460,39 @@ export function updateJobMeta(jobId, patch = {}, jobsDir) {
   }
   const safePatch = {};
   for (const key of [
+    'logical_task_id',
+    'attempt_no',
+    'input_version',
+    'output_spec_hash',
+    'stage',
+    'clicked',
+    'target_id',
     'status',
     'exit_code',
     'report_path',
+    'meta_path',
     'batch_id',
     'out_file',
     'duration_ms',
     'succeeded',
     'failed',
     'error',
+    'error_code',
+    'error_reason',
+    'detail',
+    'extract_exit',
+    'extract_reason',
+    'elapsed_ms',
+    'last_progress_ms',
+    'can_recover',
+    'next_action',
+    'cleanup_status',
+    'cleanup_skipped_reason',
+    'model_identity',
+    'channel_plan',
+    'channel_actual',
+    'channel_deviation_reason',
+    'native_subagent_calls',
   ]) {
     if (patch[key] !== undefined) safePatch[key] = patch[key];
   }
@@ -343,7 +501,7 @@ export function updateJobMeta(jobId, patch = {}, jobsDir) {
     ...safePatch,
     updated_at: new Date().toISOString(),
   };
-  writeFileSync(filePath, JSON.stringify(next, null, 2) + '\n', 'utf8');
+  writeJsonAtomic(filePath, next);
   return next;
 }
 

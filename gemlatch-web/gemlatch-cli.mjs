@@ -84,10 +84,20 @@ function checkTcpPort(host, port, timeoutMs = 1500) {
 }
 
 async function openAuthWindow(opts) {
+  if (opts.focusMode) {
+    return {
+      ok: false,
+      status: 'pending_auth',
+      auth_state: 'auth_required',
+      hint: '当前为专注/无人值守模式，已记录待登录状态，未弹出窗口',
+    };
+  }
   if (!opts.confirmUi) {
     return {
       ok: false,
       status: 'confirmation_required',
+      pending_auth: true,
+      auth_state: 'auth_required',
       hint: '该命令会弹出可见 Chrome 登录窗口，仅限人工在终端执行：加 --confirm-ui 确认',
     };
   }
@@ -295,16 +305,28 @@ export function runDelegate(opts = {}) {
   const exitCode = parsed && typeof parsed.exit_code === 'number' ? parsed.exit_code : proc.status ?? 99;
   const ok = Boolean(parsed ? parsed.ok : exitCode === 0);
   const status = parsed?.status || (ok ? 'completed' : 'delegate_failed');
+  const stage = parsed?.stage || (ok ? 'verified' : (exitCode === 22 ? 'needs_review' : 'prepared'));
   const reportPath = parsed?.summary_path || parsed?.report_path || null;
-  const diagSource = !ok ? (parsed?.detail || parsed?.error || proc.stderr || '') : '';
+  const metaPath = parsed?.meta_path || null;
+  const diagSource = !ok ? (parsed?.detail || parsed?.error || parsed?.extract_reason || parsed?.reason || proc.stderr || '') : '';
   const diag = diagSource ? sanitizeDetail(diagSource) : { error_reason: '', detail: '', hint: '' };
 
   const metaPatch = {
     status,
+    stage,
+    clicked: parsed?.clicked !== undefined ? Boolean(parsed.clicked) : (exitCode === 22 ? true : meta.clicked),
     exit_code: exitCode,
     report_path: reportPath,
+    meta_path: metaPath,
     batch_id: parsed?.batch_id || meta.batch_id,
     duration_ms: parsed?.duration_ms,
+    elapsed_ms: parsed?.elapsed_ms ?? parsed?.duration_ms ?? null,
+    extract_exit: parsed?.extract_exit ?? null,
+    extract_reason: parsed?.extract_reason || '',
+    last_progress_ms: parsed?.last_progress_ms ?? null,
+    can_recover: Boolean(parsed?.can_recover),
+    next_action: parsed?.next_action || '',
+    cleanup_skipped_reason: parsed?.cleanup_skipped_reason || '',
     succeeded: parsed?.succeeded,
     failed: parsed?.failed,
   };
@@ -317,8 +339,15 @@ export function runDelegate(opts = {}) {
     dry_run: false,
     exit_code: exitCode,
     status,
+    stage,
     job: updated,
     report_path: reportPath,
+    meta_path: metaPath,
+    extract_exit: parsed?.extract_exit ?? null,
+    extract_reason: parsed?.extract_reason || '',
+    last_progress_ms: parsed?.last_progress_ms ?? null,
+    can_recover: Boolean(parsed?.can_recover),
+    next_action: parsed?.next_action || '',
   };
   if (diag.error_reason) result.error_reason = diag.error_reason;
   if (diag.detail) result.detail = diag.detail;
@@ -420,6 +449,9 @@ export function parseCliArgs(argv) {
       case 'confirm-ui':
         opts.confirmUi = true;
         break;
+      case 'focus-mode':
+        opts.focusMode = true;
+        break;
       default:
         throw new Error(`未知参数: --${key}`);
     }
@@ -427,9 +459,75 @@ export function parseCliArgs(argv) {
   return { command, positional, opts };
 }
 
-// 只复读已知桌面任务。每次提取前后重新检查停止信号与原始任务身份。
-async function recover(id,dir,ms,maxChars){
+// 按可信台账路由只读恢复：desktop 走桌面只读恢复，web/background 走 -RecoverFromReport -KeepChat。
+async function recoverWebJob(meta, dir, opts = {}) {
+  const recPath = meta.meta_path || meta.report_path || '';
+  if (!recPath || !existsSync(recPath)) {
+    return {
+      ok: false,
+      job_id: meta.job_id,
+      stage: 'needs_review',
+      status: 'needs_review',
+      reason: 'recover_file_not_found',
+      can_recover: false,
+      next_action: 'manual_review',
+    };
+  }
+  const scriptPath = join(__dirname, 'run-gemlatch.ps1');
+  const params = [`-RecoverFromReport ${psSingleQuote(recPath)}`, '-KeepChat'];
+  if (opts.configPath) params.push(`-ConfigPath ${psSingleQuote(resolveConfigPath(opts.configPath))}`);
+  if (meta.workdir) params.push(`-Root ${psSingleQuote(meta.workdir)}`);
+  const command = `& ${psSingleQuote(scriptPath)} ${params.join(' ')}`;
+  const psScript = `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; ${command}`;
+  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  const proc = spawnSync(resolveShellExe(), ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], {
+    encoding: 'utf8',
+    windowsHide: true,
+    cwd: meta.workdir || process.cwd(),
+    timeout: Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 240000,
+  });
+  const parsed = parseLastJsonLine(proc.stdout);
+  const exitCode = parsed && typeof parsed.exit_code === 'number' ? parsed.exit_code : proc.status ?? 22;
+  const ok = Boolean(parsed ? parsed.ok : exitCode === 0);
+  const stage = parsed?.stage || (ok ? 'verified' : 'needs_review');
+  const status = parsed?.status || (ok ? 'completed' : 'needs_review');
+  const reason = parsed?.extract_reason || parsed?.reason || status;
+  updateJobMeta(meta.job_id, {
+    status,
+    stage,
+    exit_code: exitCode,
+    extract_exit: parsed?.extract_exit ?? null,
+    extract_reason: parsed?.extract_reason || '',
+    elapsed_ms: parsed?.elapsed_ms ?? parsed?.duration_ms ?? null,
+    last_progress_ms: parsed?.last_progress_ms ?? null,
+    can_recover: Boolean(parsed?.can_recover),
+    next_action: parsed?.next_action || (ok ? 'none' : 'manual_review'),
+    cleanup_skipped_reason: parsed?.cleanup_skipped_reason || 'recover_preserve_chat',
+  }, dir);
+  return {
+    ok,
+    job_id: meta.job_id,
+    backend: meta.backend || 'web',
+    exit_code: exitCode,
+    stage,
+    status,
+    reason,
+    extract_exit: parsed?.extract_exit ?? null,
+    last_progress_ms: parsed?.last_progress_ms ?? null,
+    can_recover: Boolean(parsed?.can_recover),
+    next_action: parsed?.next_action || (ok ? 'none' : 'manual_review'),
+    out_file: parsed?.out_file || meta.out_file || '',
+    cleanup_skipped_reason: parsed?.cleanup_skipped_reason || 'recover_preserve_chat',
+  };
+}
+
+// 只复读已知任务。桌面与网页严格分流，每次提取前后保持只读。
+async function recover(id,dir,ms,maxChars,opts={}){
   const review={ok:false,status:'needs_review'};
+  const initial=loadJobMeta(id,dir);
+  if(initial && initial.job_id===id && (!initial.backend || initial.backend==='web' || initial.backend==='background')){
+    return await recoverWebJob(initial,dir,opts);
+  }
   const root=process.env.AGY_DESKTOP_ROOT;
   if(!root||!Number.isSafeInteger(ms)||ms<0||ms>60000)return review;
   const end=Date.now()+ms;
@@ -491,7 +589,7 @@ export async function runCli(argv) {
       return runDelegate(opts);
     case 'jobs':
       return { ok: true, jobs: listJobs(jobsDir, opts.limit || 20) };
-    case 'recover': return recover(positional[0],jobsDir,opts.waitMs??3000,opts.maxChars??16000);
+    case 'recover': return recover(positional[0],jobsDir,opts.waitMs??3000,opts.maxChars??16000,opts);
     case 'wait': return waitDesktop(loadJobMeta(positional[0],jobsDir),opts.waitMs??600000);
     case 'status': {
       const jobId = positional[0];

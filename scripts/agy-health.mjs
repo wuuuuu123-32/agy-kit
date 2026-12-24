@@ -693,6 +693,7 @@ function scanGemlatchJobs(geminiHome, cutoffMs) {
   let calls = 0;
   let success = 0;
   let fail = 0;
+  let syntheticExcluded = 0;
   let lastTs = 0;
   for (const dir of dirs) {
     if (!existsSync(dir)) continue;
@@ -704,17 +705,88 @@ function scanGemlatchJobs(geminiHome, cutoffMs) {
         try { mtimeMs = statSync(p).mtimeMs; } catch { continue; }
         const obj = readJsonSafe(p);
         if (!obj || typeof obj !== 'object') continue;
+        // 严禁把模拟/测试/dry_run 记录计入真实使用成功。
+        if (obj.status === 'dry_run' || obj.is_synthetic === true || obj.synthetic === true || obj.fixture === true || /^fixture/i.test(String(obj.job_id || ''))) {
+          syntheticExcluded += 1;
+          continue;
+        }
         const ts = Date.parse(obj.updated_at || obj.created_at || '') || mtimeMs;
         if (ts > lastTs) lastTs = ts;
         if (ts >= cutoffMs) {
           calls += 1;
-          if (obj.status === 'completed' || obj.ok === true) success += 1;
+          if (obj.stage === 'verified' || obj.stage === 'content_approved' || obj.status === 'completed' || obj.ok === true) success += 1;
           else if (obj.status === 'failed' || obj.ok === false) fail += 1;
         }
       }
     } catch {}
   }
-  return { calls, success: calls > 0 ? success : null, fail: calls > 0 ? fail : null, lastTs };
+  return { calls, success: calls > 0 ? success : null, fail: calls > 0 ? fail : null, syntheticExcluded, lastTs };
+}
+
+function scanInstallDrift(configDir, resolvedRepo) {
+  const manifestPath = join(configDir, '.state', 'agy-install-manifest.json');
+  const manifest = readJsonSafe(manifestPath);
+  const drifted = [];
+  if (!manifest || !manifest.files || typeof manifest.files !== 'object') {
+    return { manifest_exists: false, checked: 0, drifted };
+  }
+  let checked = 0;
+  for (const [relKey, deployedHash] of Object.entries(manifest.files)) {
+    const absDst = join(configDir, relKey);
+    if (!existsSync(absDst)) continue;
+    checked += 1;
+    try {
+      const curHash = createHash('sha256').update(readFileSync(absDst)).digest('hex').toLowerCase();
+      if (deployedHash && curHash !== String(deployedHash).toLowerCase()) {
+        drifted.push({ file: relKey, reason: 'local_modified_since_install' });
+      } else if (resolvedRepo) {
+        const repoMap = relKey.startsWith('skills/gemlatch-web/scripts/')
+          ? join(resolvedRepo, 'gemlatch-web', relKey.slice('skills/gemlatch-web/scripts/'.length))
+          : (relKey === 'skills/gemlatch-web/SKILL.md' ? join(resolvedRepo, 'gemlatch-web', 'skill', 'SKILL.md') : join(resolvedRepo, relKey));
+        if (existsSync(repoMap)) {
+          const repoHash = createHash('sha256').update(readFileSync(repoMap)).digest('hex').toLowerCase();
+          if (repoHash !== curHash) {
+            drifted.push({ file: relKey, reason: 'repo_newer_or_differs' });
+          }
+        }
+      }
+    } catch {}
+  }
+  return { manifest_exists: true, checked, drifted };
+}
+
+function checkDesktopComplianceReadOnly(env = process.env) {
+  const root = String(env.AGY_DESKTOP_ROOT || '').trim();
+  const envConfigured = Boolean(root);
+  let dirReady = false;
+  let hasStop = false;
+  let hasExit = false;
+  let hasRestart = false;
+  let hasArmed = false;
+  if (root && /^agy-desktop-[a-z0-9_-]{4,}$/i.test(basename(root)) && existsSync(root)) {
+    try {
+      const st = statSync(root);
+      dirReady = st.isDirectory();
+      if (dirReady) {
+        const ents = readdirSync(root);
+        hasStop = ents.includes('STOP');
+        hasExit = ents.includes('EXIT.json');
+        hasRestart = ents.includes('RESTART.json');
+        hasArmed = ents.includes('ARMED');
+      }
+    } catch {
+      dirReady = false;
+    }
+  }
+  return {
+    dir_ready: dirReady,
+    env_configured: envConfigured,
+    mount_authorized: Boolean(dirReady && (hasArmed || env.AGY_DESKTOP_MOUNT_AUTHORIZED === '1')),
+    queue_armed: hasArmed,
+    has_stop: hasStop,
+    has_exit: hasExit,
+    has_restart: hasRestart,
+  };
 }
 
 function hasDefaultBringToFront(filePath) {
@@ -768,16 +840,22 @@ export function checkEffective({
   const tgStates = scanTokenGuardStates(absGeminiHome, cutoffMs);
   const trScan = scanRecentTranscriptUsage(absGeminiHome, cutoffMs);
   const jobScan = scanGemlatchJobs(absGeminiHome, cutoffMs);
+  const installDrift = scanInstallDrift(configDir, resolvedRepo);
+  const desktopCompliance = checkDesktopComplianceReadOnly(env);
 
   const srcIfRepo = (rel) => (resolvedRepo ? join(resolvedRepo, rel) : null);
 
   const makeModule = (spec) => {
+    const l4SyntheticSmoke = Boolean(spec.l1 && spec.l2 && spec.l3 && spec.l4);
+    const l5RealUsageSuccess = Boolean(spec.l1 && spec.l5 && spec.isSynthetic !== true);
     const levels = {
       l1_installed: Boolean(spec.l1),
       l2_configured: Boolean(spec.l1 && spec.l2),
       l3_loaded: Boolean(spec.l1 && spec.l2 && spec.l3),
-      l4_verified: Boolean(spec.l1 && spec.l2 && spec.l3 && spec.l4),
-      l5_used: Boolean(spec.l1 && spec.l5),
+      l4_verified: l4SyntheticSmoke,
+      l5_used: l5RealUsageSuccess,
+      l4_synthetic_smoke: l4SyntheticSmoke,
+      l5_real_usage_success: l5RealUsageSuccess,
     };
     const highest = highestLevelOf(levels);
     let usageState = spec.usageState || null;
@@ -789,14 +867,28 @@ export function checkEffective({
       else if (levels.l4_verified) usageState = 'idle_no_eligible_tasks';
       else usageState = 'pending_verification';
     }
+    const statusBucket = !levels.l1_installed || spec.gapKind === 'needs_attention' || spec.missingRule
+      ? 'fault'
+      : (levels.l5_used
+          ? 'real_used'
+          : (levels.l4_verified
+              ? 'synthetic_only'
+              : (spec.recentCalls > 0 ? 'manual_verify_needed' : 'untriggered')));
+    const evidence = {
+      source: spec.evidenceSource || (levels.l5_used ? 'runtime_log' : (levels.l4_verified ? 'verify_record' : 'none')),
+      timestamp: spec.lastUsedAt ?? (manualVerifyOk(spec.id) ? (verifyModules[spec.id]?.verified_at ?? null) : null),
+      kind: levels.l5_used ? 'real_usage' : (levels.l4_verified ? 'synthetic_smoke' : 'none'),
+    };
     return {
       id: spec.id,
       name: spec.name,
       highest_level: highest,
       usage_state: usageState,
+      status_bucket: statusBucket,
+      evidence,
       levels,
       hash_match: spec.hashMatch ?? null,
-      recent_calls: spec.recentCalls ?? 0,
+      recent_calls: spec.recentCalls ?? null,
       success_count: spec.successCount ?? null,
       fail_count: spec.failCount ?? null,
       last_used_at: spec.lastUsedAt ?? null,
@@ -1127,6 +1219,9 @@ export function checkEffective({
   }
 
   const gaps = modules.filter((m) => m.gap).map((m) => ({ id: m.id, name: m.name, state: m.usage_state, gap: m.gap }));
+  for (const df of installDrift.drifted) {
+    gaps.push({ id: 'install_drift', name: '安装热修漂移', state: 'needs_attention', gap: `${df.file} (${df.reason})` });
+  }
   const summary = {
     total: modules.length,
     installed_count: modules.filter((m) => m.levels.l1_installed).length,
@@ -1138,6 +1233,8 @@ export function checkEffective({
     missing_rule_count: modules.filter((m) => m.usage_state === 'missing_rule').length,
     needs_attention_count: modules.filter((m) => m.usage_state === 'needs_attention').length,
     not_installed_count: modules.filter((m) => m.usage_state === 'not_installed').length,
+    synthetic_jobs_excluded: jobScan.syntheticExcluded,
+    drift_count: installDrift.drifted.length,
     gaps,
   };
 
@@ -1147,6 +1244,8 @@ export function checkEffective({
     active_sessions_scanned: trScan.scanned_files,
     active_sessions_total: trScan.active_sessions,
     verify_record_exists: Boolean(verifyJson),
+    install_drift: installDrift,
+    desktop_compliance: desktopCompliance,
     summary,
     modules,
   };
@@ -1290,8 +1389,14 @@ export function formatPrettyReport(rep) {
     lines.push('');
     lines.push(`6. 功能实际生效核验 L1~L5（近 ${ef.window_days} 天，扫描 ${ef.active_sessions_scanned}/${ef.active_sessions_total} 活跃会话）`);
     lines.push(
-      `   - 汇总: 总计=${s.total}, 已安装=${s.installed_count}, 已配置=${s.configured_count}, 已加载=${s.loaded_count}, 已验证=${s.verified_count}, 已使用=${s.used_count}, 缺规则=${s.missing_rule_count}, 待修复=${s.needs_attention_count}, 未安装=${s.not_installed_count}`
+      `   - 汇总: 总计=${s.total}, 已安装=${s.installed_count}, 已配置=${s.configured_count}, 已加载=${s.loaded_count}, 已验证=${s.verified_count}, 已使用=${s.used_count}, 缺规则=${s.missing_rule_count}, 待修复=${s.needs_attention_count}, 未安装=${s.not_installed_count}, 漂移=${s.drift_count || 0}, 排除模拟单=${s.synthetic_jobs_excluded || 0}`
     );
+    if (ef.desktop_compliance) {
+      const dc = ef.desktop_compliance;
+      lines.push(
+        `   - Desktop 四维状态: 目录就绪=${dc.dir_ready}, 环境配置=${dc.env_configured}, 挂载授权=${dc.mount_authorized}, 队列激活=${dc.queue_armed}`
+      );
+    }
     for (const m of ef.modules) {
       const lv = m.levels;
       const flags = `L1${mark(lv.l1_installed)} L2${mark(lv.l2_configured)} L3${mark(lv.l3_loaded)} L4${mark(lv.l4_verified)} L5${mark(lv.l5_used)}`;
