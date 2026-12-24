@@ -62,7 +62,9 @@ function Test-SemverAtLeast {
 
 function Get-SwarmStatus {
     param([switch]$ProxyOnly, [string]$ProxyHost, [int]$ProxyPort, [int]$Port, [int]$CdpPort, [string]$NgrokUrl, [string]$TunnelsUrl = "http://127.0.0.1:4040/api/tunnels", [string]$HealthUrl = "")
-    $proxyOk = $false; $gwOk = $false; $gwReason = "not_running"; $gwRoot = ""; $gwVer = ""; $gwTools = 0; $gwDelegate = $false; $ngrokOk = $false; $ngrokReason = "not_running"; $cdpOk = $false
+    $proxyOk = $false; $gwOk = $false; $gwReason = "not_running"; $gwRoot = ""; $gwVer = ""; $gwTools = 0; $gwDelegate = $false
+    $gwCapMode = "unknown"; $gwMissing = @(); $gwHasCodeCtx = $false; $gwWebLead = $false; $gwCapable = $false
+    $ngrokOk = $false; $ngrokReason = "not_running"; $cdpOk = $false
     try {
         $tcp = New-Object System.Net.Sockets.TcpClient
         $ar = $tcp.BeginConnect($ProxyHost, $ProxyPort, $null, $null)
@@ -79,7 +81,31 @@ function Get-SwarmStatus {
             $gwVer = if ($h.version) { [string]$h.version } else { "" }
             $gwTools = if ($null -ne $h.tools) { [int]$h.tools } else { 0 }
             $gwDelegate = [bool]$h.delegate
-            $gwReason = if ($gwDelegate) { "ok" } else { "gateway_mismatch" }
+            $gwWebLead = [bool]$h.web_lead
+            $hasNames = ($null -ne $h.PSObject.Properties['tool_names']) -and ($h.tool_names -is [System.Collections.IEnumerable]) -and -not ($h.tool_names -is [string])
+            if ($hasNames) {
+                $gwCapMode = "tool_names"
+                $nameSet = @($h.tool_names | ForEach-Object { [string]$_ })
+                $reqTools = @('workspace_snapshot','code_outline','code_search','code_context','batch_read','safe_patch','git_diff','scoped_exec','rollback_last','get_pending_task','report_task_done')
+                $gwMissing = @($reqTools | Where-Object { $nameSet -notcontains $_ })
+                $gwHasCodeCtx = ($nameSet -contains 'code_context')
+                $semverOk = (Test-SemverAtLeast -Actual $gwVer -Required "0.7.2")
+                if (-not $gwDelegate) {
+                    $gwReason = "gateway_mismatch"; $gwCapable = $false
+                } elseif ($gwMissing.Count -gt 0) {
+                    $gwReason = "capability_missing"; $gwCapable = $false
+                } elseif (-not $semverOk) {
+                    $gwReason = "gateway_mismatch"; $gwCapable = $false
+                } else {
+                    $gwReason = "ok"; $gwCapable = $true
+                }
+            } else {
+                $gwCapMode = "legacy_count_only"
+                $gwHasCodeCtx = $false
+                $gwMissing = @()
+                $gwCapable = ((Test-SemverAtLeast -Actual $gwVer -Required "0.7.2") -and $gwDelegate -and ($gwTools -ge 14))
+                $gwReason = if ($gwDelegate) { "ok" } else { "gateway_mismatch" }
+            }
         } elseif ($null -ne $h) {
             $gwReason = "gateway_mismatch"
         }
@@ -118,16 +144,21 @@ function Get-SwarmStatus {
         if ($v.Browser) { $cdpOk = $true }
     } catch {}
     return [PSCustomObject]@{
-        proxy_ok         = $proxyOk
-        gateway_ok       = $gwOk
-        gateway_reason   = $gwReason
-        gateway_delegate = $gwDelegate
-        gateway_version  = $gwVer
-        gateway_tools    = $gwTools
-        ngrok_ok         = $ngrokOk
-        ngrok_reason     = $ngrokReason
-        cdp_ok           = $cdpOk
-        root             = $gwRoot
+        proxy_ok                 = $proxyOk
+        gateway_ok               = $gwOk
+        gateway_reason           = $gwReason
+        gateway_delegate         = $gwDelegate
+        gateway_version          = $gwVer
+        gateway_tools            = $gwTools
+        gateway_capable          = $gwCapable
+        gateway_capability_mode  = $gwCapMode
+        gateway_has_code_context = $gwHasCodeCtx
+        gateway_missing_tools    = $gwMissing
+        gateway_web_lead         = $gwWebLead
+        ngrok_ok                 = $ngrokOk
+        ngrok_reason             = $ngrokReason
+        cdp_ok                   = $cdpOk
+        root                     = $gwRoot
     }
 }
 
@@ -360,11 +391,13 @@ try {
         $st.cdp_ok=$true
     }
     if ($st.gateway_ok) {
-        if (-not (Test-SemverAtLeast -Actual $st.gateway_version -Required "0.7.2") -or (-not $st.gateway_delegate) -or ($st.gateway_tools -lt 14)) {
+        if (-not $st.gateway_capable) {
             Write-Output (Write-SwarmJson -Ok:$false -ExitCode 21 -Status "gateway_version_mismatch" -Extra @{
                 version          = $st.gateway_version
                 tools            = $st.gateway_tools
                 delegate         = $st.gateway_delegate
+                capability_mode  = $st.gateway_capability_mode
+                missing_tools    = @($st.gateway_missing_tools)
                 required_version = "0.7.2"
                 required_tools   = 14
             })
@@ -401,11 +434,13 @@ try {
             Start-Sleep -Milliseconds $delayMs
             $delayMs = [Math]::Min(1000, $delayMs * 2)
         }
-        if ($st.gateway_ok -and (-not (Test-SemverAtLeast -Actual $st.gateway_version -Required "0.7.2") -or (-not $st.gateway_delegate) -or ($st.gateway_tools -lt 14))) {
+        if ($st.gateway_ok -and (-not $st.gateway_capable)) {
             Write-Output (Write-SwarmJson -Ok:$false -ExitCode 21 -Status "gateway_version_mismatch" -Extra @{
                 version          = $st.gateway_version
                 tools            = $st.gateway_tools
                 delegate         = $st.gateway_delegate
+                capability_mode  = $st.gateway_capability_mode
+                missing_tools    = @($st.gateway_missing_tools)
                 required_version = "0.7.2"
                 required_tools   = 14
             })

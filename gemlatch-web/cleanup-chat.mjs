@@ -1,10 +1,15 @@
 // Deletes ONLY a specific Gemini Web chat by its exact hex chat_id (from gemlatch delegate chat_url).
-// Usage: node cleanup-chat.mjs <chat_id_or_url> [cdp_port] [--target-id <id>]
+// Usage: node cleanup-chat.mjs <chat_id_or_url> [cdp_port] [--target-id <id>] [--dry-run]
 const rawCliArgs = process.argv.slice(2);
 let expectedTargetId = '';
+let dryRun = false;
 const posArgs = [];
 for (let i = 0; i < rawCliArgs.length; i++) {
   const a = rawCliArgs[i];
+  if (a === '--dry-run') {
+    dryRun = true;
+    continue;
+  }
   if (a === '--target-id' && rawCliArgs[i + 1]) {
     expectedTargetId = String(rawCliArgs[i + 1]).trim();
     i++;
@@ -81,6 +86,19 @@ async function main() {
   };
 
   try {
+    // 活跃生成保护（防止误删仍在生成或用户正在交互的会话）
+    const activeGen = await evalJs(`(() => {
+      const stopBtns = [...document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止" i]')].filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && !el.disabled;
+      });
+      return stopBtns.length > 0;
+    })()`);
+    if (activeGen === true) {
+      console.log(JSON.stringify({ ok: false, dry_run: dryRun, eligible: false, chat_id: chatId, reason: 'CHAT_ACTIVE_GENERATING' }));
+      process.exit(2);
+    }
+
     await evalJs(`(() => {
       const openBtn = document.querySelector('button[aria-label="Open sidebar"], button[aria-label="Main menu"]');
       if (openBtn && openBtn.offsetParent !== null) openBtn.click();
@@ -106,7 +124,7 @@ async function main() {
       });
       if (links.length !== 1) return links.length === 0 ? 'NOT_FOUND' : 'AMBIGUOUS_LINK';
       const a = links[0];
-      a.scrollIntoView({ block: 'center' });
+      if (!${dryRun ? 'true' : 'false'}) a.scrollIntoView({ block: 'center' });
 
       let row = null;
       let cur = a.parentElement;
@@ -123,9 +141,23 @@ async function main() {
       if (!row) return 'AMBIGUOUS_ROW';
       const btn = row.querySelector('button[aria-label^="More options"]');
       if (!btn) return 'NO_MORE_BTN';
+      if (${dryRun ? 'true' : 'false'}) return 'ELIGIBLE_DRY_RUN';
       btn.click();
       return 'OPENED';
     })()`);
+
+    if (dryRun) {
+      const ok = opened === 'ELIGIBLE_DRY_RUN';
+      console.log(JSON.stringify({
+        ok,
+        dry_run: true,
+        eligible: ok,
+        chat_id: chatId,
+        target_id: String(tab.id || ''),
+        reason: ok ? 'dry_run_eligible' : opened,
+      }));
+      process.exit(ok ? 0 : 2);
+    }
 
     if (opened !== 'OPENED') {
       console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: opened }));

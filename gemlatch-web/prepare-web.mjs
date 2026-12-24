@@ -11,27 +11,38 @@ const CLEAN_EN_RE = /^https:\/\/gemini\.google\.com\/app(\?hl=en)?\/?$/;
 const LOGIN_URL_RE = /accounts\.google\.com/i;
 const LOGIN_HINT = '专用 Chrome 配置未登录，请在终端执行 gemlatch-cli.mjs auth-open --confirm-ui 手动登录后重试';
 
+const GUEST_BANNER_RE = /Sign in to save your activity|登录即可保存活动记录/i;
+const SERVICE_LOGIN_RE = /ServiceLogin|v3\/signin|accounts\.google\.com/i;
+
 export function detectLoginBarrier(menuItems = [], target = '', pageInfo = {}) {
   const url = String(pageInfo?.url || '');
   if (LOGIN_URL_RE.test(url) || pageInfo?.hasSignIn === true) {
-    return { blocked: true, reason: 'not_logged_in' };
+    return { blocked: true, reason: 'not_logged_in', standard_error: 'auth_required' };
+  }
+  const hasGuestSignal =
+    pageInfo?.hasServiceLoginLink === true ||
+    pageInfo?.guestBanner === true ||
+    GUEST_BANNER_RE.test(String(pageInfo?.bannerText || '')) ||
+    SERVICE_LOGIN_RE.test(String(pageInfo?.signInHref || ''));
+  if (hasGuestSignal) {
+    return { blocked: true, reason: 'guest_session_blocked', standard_error: 'auth_required' };
   }
   const texts = (Array.isArray(menuItems) ? menuItems : [])
     .map((item) => (typeof item === 'string' ? item : String(item?.text || '')))
     .map((s) => s.replace(/\s+/g, ' ').trim())
     .filter(Boolean);
   if (texts.some((t) => /\bSign in\b/i.test(t))) {
-    return { blocked: true, reason: 'not_logged_in' };
+    return { blocked: true, reason: 'not_logged_in', standard_error: 'auth_required' };
   }
   const modelEntries = texts.filter((t) => /\b(Helium|Neon|Carbon)\b/i.test(t));
   if (modelEntries.length > 0 && modelEntries.every((t) => /\block\b/i.test(t))) {
-    return { blocked: true, reason: 'not_logged_in' };
+    return { blocked: true, reason: 'not_logged_in', standard_error: 'auth_required' };
   }
   if (target) {
     const tRe = new RegExp(`\\b${String(target).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
     const targetEntry = modelEntries.find((t) => tRe.test(t));
     if (targetEntry && /\block\b/i.test(targetEntry)) {
-      return { blocked: true, reason: 'not_logged_in' };
+      return { blocked: true, reason: 'not_logged_in', standard_error: 'auth_required' };
     }
   }
   return { blocked: false, reason: '' };
@@ -153,11 +164,31 @@ async function main() {
 
     const findBtnJs = `[...document.querySelectorAll('button')].find(x => x.offsetParent !== null && (/Hydrogen|Helium|Neon|Carbon|Auto/i.test((x.innerText||'').trim()) || /Open mode picker/i.test(x.getAttribute('aria-label')||'')))`;
 
+    const probeGuestJs = `JSON.stringify((() => {
+      const vis = (el) => {
+        if (!el) return false;
+        if (typeof el.getBoundingClientRect === 'function') { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
+        if (typeof el.getClientRects === 'function') return el.getClientRects().length > 0;
+        return el.offsetParent !== null;
+      };
+      const signLinks = [...document.querySelectorAll('a[href*="ServiceLogin"],a[href*="v3/signin"],a[href*="accounts.google.com"]')].filter((el) => vis(el) && /ServiceLogin|v3\\/signin|accounts\\.google\\.com/i.test(el.getAttribute('href') || ''));
+      const bannerNodes = [...document.querySelectorAll('nav,header,aside,[role="banner"],[role="status"],[role="alert"],[class*="banner" i],[class*="sign-in" i],[class*="signin" i]')].filter(vis);
+      const bannerText = bannerNodes.map((n) => (n.innerText || '').trim()).join(' ').slice(0, 800);
+      return {
+        url: location.href,
+        lang: document.documentElement.lang,
+        hasServiceLoginLink: signLinks.length > 0,
+        signInHref: signLinks[0] ? (signLinks[0].getAttribute('href') || '') : '',
+        guestBanner: /Sign in to save your activity|登录即可保存活动记录/i.test(bannerText),
+        bannerText,
+      };
+    })())`;
+
     let btnText = '';
     for (let i = 0; i < 20; i++) {
       const curUrl = await evalJs('location.href');
       if (LOGIN_URL_RE.test(String(curUrl || ''))) {
-        console.log(JSON.stringify({ ok: false, reason: 'not_logged_in', hint: LOGIN_HINT }));
+        console.log(JSON.stringify({ ok: false, reason: 'not_logged_in', error_code: 'auth_required', hint: LOGIN_HINT }));
         process.exit(4);
       }
       btnText = await evalJs(`(() => {
@@ -168,14 +199,21 @@ async function main() {
       await sleep(1000);
     }
 
+    const guestInfo = JSON.parse((await evalJs(probeGuestJs)) || '{}');
+    const guestBarrier = detectLoginBarrier([], '', guestInfo);
+    if (guestBarrier.blocked) {
+      console.log(JSON.stringify({
+        ok: false,
+        reason: 'not_logged_in',
+        detail_reason: guestBarrier.reason,
+        error_code: guestBarrier.standard_error || 'auth_required',
+        hint: LOGIN_HINT,
+      }));
+      process.exit(4);
+    }
+
     if (!btnText) {
-      const info = JSON.parse((await evalJs('JSON.stringify({url: location.href, lang: document.documentElement.lang})')) || '{}');
-      const loginState = detectLoginBarrier([], '', info);
-      if (loginState.blocked) {
-        console.log(JSON.stringify({ ok: false, reason: 'not_logged_in', hint: LOGIN_HINT }));
-        process.exit(4);
-      }
-      console.log(JSON.stringify({ ok: false, reason: 'model_button_not_found', page: info }));
+      console.log(JSON.stringify({ ok: false, reason: 'model_button_not_found', page: { url: guestInfo.url, lang: guestInfo.lang } }));
       process.exit(2);
     }
 
@@ -184,7 +222,10 @@ async function main() {
     const target=plan.sticky && /\bHelium\b/i.test(btnText)?'Helium':plan.model;
     const selected=new RegExp('\\b'+target+'\\b','i');
     if(selected.test(btnText) && /\bHigh\b/i.test(btnText) && !/\b(Low|Medium|Auto)\b/i.test(btnText)){
-      console.log(JSON.stringify({ok:true,tab_id:tab.id,created_tab:createdTab,model:target,high_confirmed:true,thinking:'ALREADY_HIGH'}));
+      console.log(JSON.stringify({
+        ok:true,tab_id:tab.id,created_tab:createdTab,model:target,high_confirmed:true,thinking:'ALREADY_HIGH',
+        requested_model:requested,selected_model:target,response_model:null,verification_level:'selection_only',model_mismatch:null
+      }));
       return;
     }
     await evalJs(`(() => {
@@ -277,6 +318,11 @@ async function main() {
       created_tab: createdTab,
       model: target, high_confirmed: true, selection: modelChecked,
       thinking: highRes,
+      requested_model: requested,
+      selected_model: target,
+      response_model: null,
+      verification_level: 'selection_only',
+      model_mismatch: null,
       ...finalInfo
     }));
   } finally {

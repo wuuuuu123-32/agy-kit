@@ -3,6 +3,24 @@ import {relative,resolve,isAbsolute} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 
+const GUEST_BANNER_RE = /Sign in to save your activity|登录即可保存活动记录/i;
+const SERVICE_LOGIN_RE = /ServiceLogin|v3\/signin|accounts\.google\.com/i;
+
+export function detectGuestPageState(snapshot = {}) {
+  const url = String(snapshot?.url || '');
+  const signInHref = String(snapshot?.signInHref || '');
+  const bannerText = String(snapshot?.bannerText || '');
+  const blocked =
+    SERVICE_LOGIN_RE.test(url) ||
+    SERVICE_LOGIN_RE.test(signInHref) ||
+    snapshot?.hasServiceLoginLink === true ||
+    snapshot?.guestBanner === true ||
+    GUEST_BANNER_RE.test(bannerText);
+  return blocked
+    ? { blocked: true, reason: 'guest_session_blocked', standard_error: 'auth_required' }
+    : { blocked: false, reason: '' };
+}
+
 // 只把明确指定的文本交给对话。不会连接自定义 MCP 或自动点击授权。
 export function packText(prompt,work,paths){
   if(typeof prompt!=='string'||!prompt.trim()) throw Error('需要文本任务');
@@ -47,6 +65,13 @@ async function submit(){
   }
   const evaluate=async expression=>(await call('Runtime.evaluate',{expression,returnByValue:true})).result.value;
   try{
+    const guestRaw=await evaluate(`JSON.stringify((()=>{const vis=e=>{if(!e)return false;if(typeof e.getBoundingClientRect==='function'){const r=e.getBoundingClientRect();return r.width>0&&r.height>0}if(typeof e.getClientRects==='function')return e.getClientRects().length>0;return e.offsetParent!==null};const signLinks=[...document.querySelectorAll('a[href*="ServiceLogin"],a[href*="v3/signin"],a[href*="accounts.google.com"]')].filter(el=>vis(el)&&/ServiceLogin|v3\\/signin|accounts\\.google\\.com/i.test(el.getAttribute('href')||''));const nodes=[...document.querySelectorAll('nav,header,aside,[role="banner"],[role="status"],[role="alert"],[class*="banner" i],[class*="sign-in" i],[class*="signin" i]')].filter(vis);const bannerText=nodes.map(n=>(n.innerText||'').trim()).join(' ').slice(0,800);return {url:location.href,hasServiceLoginLink:signLinks.length>0,signInHref:signLinks[0]?(signLinks[0].getAttribute('href')||''):'',guestBanner:/Sign in to save your activity|登录即可保存活动记录/i.test(bannerText),bannerText}})())`);
+    const guestState=detectGuestPageState(JSON.parse(guestRaw||'{}'));
+    if(guestState.blocked){
+      console.log(JSON.stringify({status:'auth_required',reason:guestState.reason}));
+      process.exitCode=4;
+      return;
+    }
     const editor="document.querySelector('rich-textarea [contenteditable=true],.ql-editor[contenteditable=true]')";
     const ready=await evaluate("(()=>{const e="+editor+";if(!e||e.innerText.trim()||document.querySelector('model-response,user-query'))return false;e.focus();return document.activeElement===e})()");
     if(!ready)throw Error();

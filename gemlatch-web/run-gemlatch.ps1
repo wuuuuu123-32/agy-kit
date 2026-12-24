@@ -20,7 +20,9 @@ param(
     [string[]]$RequiredSection = @(),
     [string]$RecoverFromReport = "",
     [switch]$BackgroundText,
-    [switch]$KeepChat
+    [switch]$KeepChat,
+    [switch]$CleanupDryRun,
+    [ValidateRange(0,600)][int]$CleanupDelaySec = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -413,6 +415,7 @@ try {
             Write-Output (Write-ShortJson -Ok:$false -ExitCode 13 -Status "model_unverified")
             exit 13
         }
+        $requestedWebModel = $WebModel
         $WebModel = $prepared.model
         $beforeSnap = Get-CdpChatSnapshot -CdpPort $CdpPort
         $beforeChatIds = @($beforeSnap.ids)
@@ -428,7 +431,11 @@ try {
         [System.IO.File]::WriteAllText($taskSpecFile, $Prompt, (New-Object System.Text.UTF8Encoding($false)))
 
         $metaRecord = [ordered]@{
+            requested_model          = $requestedWebModel
             selected_model           = $WebModel
+            response_model           = $null
+            verification_level       = 'selection_only'
+            model_mismatch           = $null
             thinking_level           = 'High'
             run_id                   = $tsTag
             out_file                 = if ($OutFile) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile) } else { "" }
@@ -563,16 +570,37 @@ try {
         $reason = 'completed'
         if ($OutFile -and (-not $KeepChat)) {
             if ($isNewChat -and $beforeChatIdsVerified) {
-                $sw = [Diagnostics.Stopwatch]::StartNew()
-                $ErrorActionPreference = "Continue"
-                $cleanArgs = @($cleanupScript, $chatUrl, $CdpPort)
-                if ($cleanupTargetId) {
-                    $cleanArgs += @('--target-id', $cleanupTargetId)
+                $skipCleanup = $false
+                if (-not $CleanupDryRun -and $CleanupDelaySec -gt 0) {
+                    $remForClean = Get-RemainingSec -Sw $totalSw -BudgetSec $TimeoutSec
+                    if ($remForClean -lt ($CleanupDelaySec + 5)) {
+                        $cleanupSkippedReason = 'cleanup_delay_budget_exhausted'
+                        $skipCleanup = $true
+                    } else {
+                        Start-Sleep -Seconds $CleanupDelaySec
+                    }
                 }
-                $null = & node @cleanArgs 2>&1
-                $chatCleaned = ($LASTEXITCODE -eq 0)
-                $ErrorActionPreference = "Stop"
-                $cleanupMs = [int]$sw.ElapsedMilliseconds
+                if (-not $skipCleanup) {
+                    $sw = [Diagnostics.Stopwatch]::StartNew()
+                    $ErrorActionPreference = "Continue"
+                    $cleanArgs = @($cleanupScript, $chatUrl, $CdpPort)
+                    if ($cleanupTargetId) {
+                        $cleanArgs += @('--target-id', $cleanupTargetId)
+                    }
+                    if ($CleanupDryRun) {
+                        $cleanArgs += '--dry-run'
+                    }
+                    $null = & node @cleanArgs 2>&1
+                    $cleanRc = $LASTEXITCODE
+                    $ErrorActionPreference = "Stop"
+                    $cleanupMs = [int]$sw.ElapsedMilliseconds
+                    if ($CleanupDryRun) {
+                        $chatCleaned = $false
+                        $cleanupSkippedReason = 'dry_run'
+                    } else {
+                        $chatCleaned = ($cleanRc -eq 0)
+                    }
+                }
             } elseif (-not $beforeChatIdsVerified) {
                 $cleanupSkippedReason = 'unverified_chat_ownership'
             } elseif (-not $cleanupSkippedReason) {

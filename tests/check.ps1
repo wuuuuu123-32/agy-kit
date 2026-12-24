@@ -60,6 +60,8 @@ node --test tests/v190-step5.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v190 step5 tests failed'
 node --test tests/v190-step6.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v190 step6 tests failed'
+node --test tests/v191-community-and-core.mjs
+Assert-True ($LASTEXITCODE -eq 0) 'v191 community and core tests failed'
 'PASS install core/full + scripts + selected'
 
 # 2) token-guard v2: 68KB tail, dedup, phase reset (280->55 and 220->135), 1M cache, overwrite head-hash, 4MB+ cold start, RTK strict flags

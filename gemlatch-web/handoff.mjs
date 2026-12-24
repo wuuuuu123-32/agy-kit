@@ -276,12 +276,18 @@ export function createHandoffJob(opts = {}) {
     );
   }
 
+  const modelIdentity = buildModelIdentity({
+    requestedModel: opts.requestedModel || opts.selection?.requested_model || opts.selection?.model || null,
+    selectedModel: opts.selection?.model || null,
+    responseModel: null,
+  });
   const nowIso = new Date().toISOString();
   const meta = {
     job_id: jobId,
     ...(opts.backend?{backend:opts.backend}:{}),
     ...(opts.selection?{model:opts.selection.model,model_reason:opts.selection.reason,model_sticky:opts.selection.sticky,
       thinking:mode==='swarm'?'client_managed':'High'}:{}),
+    model_identity: modelIdentity,
     mode,
     workdir: workRoot,
     handoff_dir: handoffDir,
@@ -481,12 +487,80 @@ function inspectRunnerLockState(keyFilePath) {
   }
 }
 
+export const CORE_GEMLATCH_TOOLS = [
+  'workspace_snapshot',
+  'code_outline',
+  'code_search',
+  'code_context',
+  'batch_read',
+  'safe_patch',
+  'git_diff',
+  'scoped_exec',
+  'rollback_last',
+];
+
+export const DELEGATE_GEMLATCH_TOOLS = ['get_pending_task', 'report_task_done'];
+
+export const STANDARD_ERROR_CODES = {
+  context_length_exceeded: { code: 'context_length_exceeded', action: 'evaluate_compact', allow_retry: false },
+  model_mismatch: { code: 'model_mismatch', action: 'manual_review', allow_retry: false },
+  auth_required: { code: 'auth_required', action: 'wait_manual_login', allow_retry: false },
+  guest_session_blocked: { code: 'guest_session_blocked', action: 'wait_manual_login', allow_retry: false },
+  send_unknown: { code: 'send_unknown', action: 'forbid_redispatch', allow_retry: false },
+  result_incomplete: { code: 'result_incomplete', action: 'read_only_recover', allow_retry: false },
+  cleanup_skipped: { code: 'cleanup_skipped', action: 'preserve_chat', allow_retry: false },
+  capability_missing: { code: 'capability_missing', action: 'upgrade_or_refresh_mcp', allow_retry: false },
+};
+
+export function classifyErrorCode(status, detail = '') {
+  const s = String(status || '').trim().toLowerCase();
+  const d = String(detail || '').trim().toLowerCase();
+  const combined = `${s} ${d}`;
+  if (/guest_session_blocked/.test(combined)) return STANDARD_ERROR_CODES.guest_session_blocked;
+  if (/not_logged_in|auth_required|servicelogin/.test(combined)) return STANDARD_ERROR_CODES.auth_required;
+  if (/context_length_exceeded|max_token_budget|context window/.test(combined)) return STANDARD_ERROR_CODES.context_length_exceeded;
+  if (/send_unknown|background_send_unknown/.test(combined)) return STANDARD_ERROR_CODES.send_unknown;
+  if (/model_mismatch|model_unverified|model_not_confirmed|high_not_confirmed/.test(combined)) return STANDARD_ERROR_CODES.model_mismatch;
+  if (/capability_missing|gateway_version_mismatch|missing required tools/.test(combined)) return STANDARD_ERROR_CODES.capability_missing;
+  if (/unverified_chat_ownership|cleanup_skipped|existing_chat_preserved|chat_active_generating/.test(combined)) return STANDARD_ERROR_CODES.cleanup_skipped;
+  if (/incomplete_document|extract_failed|missing_receipt|extract_budget_exhausted/.test(combined)) return STANDARD_ERROR_CODES.result_incomplete;
+  return null;
+}
+
+export function buildModelIdentity({ requestedModel = null, selectedModel = null, responseModel = null } = {}) {
+  const req = requestedModel ? String(requestedModel).trim() : null;
+  const sel = selectedModel ? String(selectedModel).trim() : null;
+  const res = responseModel ? String(responseModel).trim() : null;
+  const verificationLevel = res ? 'response_verified' : (sel ? 'selection_only' : 'unverified');
+  const modelMismatch = res && sel ? res.toLowerCase() !== sel.toLowerCase() : null;
+  return {
+    requested_model: req,
+    selected_model: sel,
+    response_model: res,
+    verification_level: verificationLevel,
+    model_mismatch: modelMismatch,
+  };
+}
+
 export function evaluateGatewayHealth(
   healthJson,
-  { requireDelegate = true, minTools = 14, minVersion = '0.7.2' } = {}
+  { requireDelegate = true, minTools = 14, minVersion = '0.7.2', forbidWebLead = false } = {}
 ) {
   if (!healthJson || typeof healthJson !== 'object') {
-    return { ok: false, reason: 'not_running', delegate: false, version: '', tools: 0, root: '', version_ok: false };
+    return {
+      ok: false,
+      reason: 'not_running',
+      delegate: false,
+      version: '',
+      tools: 0,
+      root: '',
+      version_ok: false,
+      capability_mode: 'unknown',
+      has_code_context: false,
+      missing_tools: [],
+      web_lead_enabled: false,
+      web_lead_warning: false,
+    };
   }
   const statusOk = healthJson.status === 'ok';
   const delegate = Boolean(healthJson.delegate);
@@ -494,6 +568,38 @@ export function evaluateGatewayHealth(
   const tools =
     healthJson.tools !== undefined && healthJson.tools !== null ? Number(healthJson.tools) : 0;
   const root = healthJson.root ? String(healthJson.root) : '';
+  const webLeadEnabled = Boolean(healthJson.web_lead);
+
+  if (Array.isArray(healthJson.tool_names)) {
+    const toolSet = new Set(healthJson.tool_names.map((n) => String(n || '').trim()).filter(Boolean));
+    const required = [...CORE_GEMLATCH_TOOLS, ...(requireDelegate ? DELEGATE_GEMLATCH_TOOLS : [])];
+    const missingTools = required.filter((name) => !toolSet.has(name));
+    const hasCodeContext = toolSet.has('code_context');
+    const semverOk = testSemverAtLeast(version, minVersion);
+    const webLeadBlocked = forbidWebLead && webLeadEnabled;
+    const baseOk = statusOk && (!requireDelegate || delegate);
+    const versionOk = baseOk && missingTools.length === 0 && semverOk && !webLeadBlocked;
+    let reason = 'ok';
+    if (!baseOk) reason = 'gateway_mismatch';
+    else if (missingTools.length > 0) reason = 'capability_missing';
+    else if (webLeadBlocked) reason = 'web_lead_unexpected';
+    else if (!semverOk) reason = 'gateway_mismatch';
+    return {
+      ok: baseOk,
+      reason,
+      delegate,
+      version,
+      tools: tools || toolSet.size,
+      root,
+      version_ok: versionOk,
+      capability_mode: 'tool_names',
+      has_code_context: hasCodeContext,
+      missing_tools: missingTools,
+      web_lead_enabled: webLeadEnabled,
+      web_lead_warning: webLeadEnabled,
+    };
+  }
+
   const versionOk =
     statusOk &&
     (!requireDelegate || delegate) &&
@@ -508,6 +614,11 @@ export function evaluateGatewayHealth(
     tools,
     root,
     version_ok: versionOk,
+    capability_mode: 'legacy_count_only',
+    has_code_context: false,
+    missing_tools: [],
+    web_lead_enabled: webLeadEnabled,
+    web_lead_warning: webLeadEnabled,
   };
 }
 
@@ -620,6 +731,10 @@ export async function runDoctor({
     gateway_tools: gatewayTools,
     gateway_delegate: gatewayDelegate,
     gateway_version_ok: gatewayVersionOk,
+    gateway_capability_mode: gwEval.capability_mode,
+    gateway_has_code_context: gwEval.has_code_context,
+    gateway_missing_tools: gwEval.missing_tools,
+    gateway_web_lead: gwEval.web_lead_enabled,
     gateway_root: gatewayRoot,
     ngrok_ok: ngrokOk,
     ngrok_reason: ngrokEval.reason,
