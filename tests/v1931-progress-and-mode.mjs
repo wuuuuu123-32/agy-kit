@@ -340,3 +340,35 @@ test('T10) 批量 c=1 空壳超时返回与单路语义一致：no_progress_time
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('T09) quiet-browser headless/minimized 独立契约与 MCP 禁暴露 browser_mode', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { TOOLS } = await import('../gemlatch-web/mcp-server.mjs');
+  for (const t of TOOLS) {
+    const props = t.inputSchema?.properties || {};
+    assert.equal('browser_mode' in props, false, `MCP tool ${t.name} must not expose browser_mode`);
+    assert.equal('browserMode' in props, false, `MCP tool ${t.name} must not expose browserMode`);
+  }
+  const qb = path.resolve('gemlatch-web/quiet-browser.ps1');
+  const psScript = `
+    $ErrorActionPreference='Stop'
+    . '${qb.replaceAll("'", "''")}'
+    $exe = Join-Path $env:TEMP 'test chrome.exe'
+    $profile = Join-Path $env:TEMP 'test agy min'
+    $defaultProfile = Join-Path $env:LOCALAPPDATA 'Google\\Chrome\\User Data'
+    $minCmd = '"' + $exe + '" --disable-notifications --mute-audio --remote-debugging-port=9344 "--user-data-dir=' + $profile + '" --proxy-server=http://127.0.0.1:7897'
+    $headCmd = '"' + $exe + '" --headless=new --disable-notifications --mute-audio --remote-debugging-port=9344 "--user-data-dir=' + $profile + '" --proxy-server=http://127.0.0.1:7897'
+    $minInfo = [pscustomobject]@{ ExecutablePath = $exe; CommandLine = $minCmd }
+    $headInfo = [pscustomobject]@{ ExecutablePath = $exe; CommandLine = $headCmd }
+    $defInfo = [pscustomobject]@{ ExecutablePath = $exe; CommandLine = $minCmd.Replace($profile, $defaultProfile) }
+    if (!(Test-QuietOwner $minInfo $profile 9344 $exe 'minimized' '127.0.0.1' 7897)) { throw 'valid minimized rejected' }
+    if (Test-QuietOwner $headInfo $profile 9344 $exe 'minimized' '127.0.0.1' 7897) { throw 'headless accepted as minimized' }
+    if (Test-QuietOwner $minInfo $profile 9344 $exe 'headless') { throw 'minimized accepted as headless' }
+    if (Test-QuietOwner $defInfo $defaultProfile 9344 $exe 'minimized' '127.0.0.1' 7897) { throw 'default profile accepted' }
+    if (Test-QuietOwner $minInfo $profile 9344 $exe 'minimized' '127.0.0.1' 9999) { throw 'wrong proxy accepted' }
+    'T09_OK'
+  `;
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', psScript], { encoding: 'utf8', windowsHide: true });
+  assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+  assert.match(r.stdout, /T09_OK/);
+});

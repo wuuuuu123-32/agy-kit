@@ -25,7 +25,8 @@ param(
     [ValidateRange(0,600)][int]$CleanupDelaySec = 0,
     [int]$NoProgressMs = 0,
     [int]$FirstTextTimeoutMs = 0,
-    [int]$StallTimeoutMs = 0
+    [int]$StallTimeoutMs = 0,
+    [ValidateSet("headless","minimized")][string]$BrowserMode = "headless"
 )
 
 $ErrorActionPreference = "Stop"
@@ -302,7 +303,7 @@ try {
         }
         if ($listenerPid -gt 0) {
             try {
-                $quietPid = Confirm-QuietBrowser $CdpPort $chromeProfile $chromeExe
+                $quietPid = Confirm-QuietBrowser $CdpPort $chromeProfile $chromeExe $BrowserMode $proxyHost $ProxyPort
             } catch {
                 Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status "needs_review" -Extra @{ stage = "needs_review"; reason = [string]$_.Exception.Message; can_recover = $false; next_action = "manual_review"; report_path = $reportPath; meta_path = $metaPath })
                 exit 22
@@ -314,7 +315,7 @@ try {
                 exit 22
             }
             try {
-                $quietPid = Start-QuietBrowser $CdpPort $chromeProfile $chromeExe $proxyHost $ProxyPort
+                $quietPid = Start-QuietBrowser $CdpPort $chromeProfile $chromeExe $proxyHost $ProxyPort $BrowserMode
             } catch {
                 Write-Output (Write-ShortJson -Ok:$false -ExitCode 22 -Status "needs_review" -Extra @{ stage = "needs_review"; reason = [string]$_.Exception.Message; can_recover = $true; next_action = "close_idle_or_review"; report_path = $reportPath; meta_path = $metaPath })
                 exit 22
@@ -393,7 +394,7 @@ try {
         $st = Get-GemStatus -ProxyHost $proxyHost -ProxyPort $ProxyPort -Port $Port -CdpPort $CdpPort -NgrokUrl $ngrokUrl
         . (Join-Path $scriptDir 'quiet-browser.ps1')
         if (!$st.proxy_ok) {throw 'quiet_proxy_unavailable'}
-        $quietPid=Start-QuietBrowser $CdpPort $chromeProfile $chromeExe $proxyHost $ProxyPort
+        $quietPid=Start-QuietBrowser $CdpPort $chromeProfile $chromeExe $proxyHost $ProxyPort $BrowserMode
         $st.cdp_ok=$true
 
         if ($BackgroundText -and ($ContextFile.Count -or $Attach.Count -or !$OutFile -or $Template)) {throw 'background_inline_only'}

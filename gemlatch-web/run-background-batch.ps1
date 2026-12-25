@@ -12,6 +12,7 @@ param(
     [int]$NoProgressMs = 90000,
     [int]$FirstTextTimeoutMs = 0,
     [int]$StallTimeoutMs = 0,
+    [ValidateSet("headless","minimized")][string]$BrowserMode = "headless",
     [switch]$DryRun
 )
 
@@ -80,7 +81,7 @@ try {
 
     # 在同一把锁内按需启动并复用唯一专用无头 Chrome，不抢前台
     . (Join-Path $scriptDir 'quiet-browser.ps1')
-    $quietPid = Start-QuietBrowser $CdpPort $chromeProfile $chromeExe $proxyHost $ProxyPort
+    $quietPid = Start-QuietBrowser $CdpPort $chromeProfile $chromeExe $proxyHost $ProxyPort $BrowserMode
     if (-not $quietPid) {
         Write-Output (Write-BatchJson -Ok:$false -ExitCode 13 -Status "quiet_browser_not_ready" -Extra @{ reason = "quiet_browser_not_ready" })
         exit 13

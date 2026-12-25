@@ -197,6 +197,7 @@ function buildPsCommand(meta, opts = {}) {
     if (opts.noProgressMs) params.push(`-NoProgressMs ${Math.max(3000, Number(opts.noProgressMs) || 90000)}`);
     if (opts.firstTextMs) params.push(`-FirstTextTimeoutMs ${Math.max(3000, Number(opts.firstTextMs) || 150000)}`);
     if (opts.stallMs) params.push(`-StallTimeoutMs ${Math.max(3000, Number(opts.stallMs) || 90000)}`);
+    if (opts.browserMode) params.push(`-BrowserMode ${psSingleQuote(opts.browserMode)}`);
   }
 
   const command = `& ${psSingleQuote(scriptPath)} ${params.join(' ')}`;
@@ -488,6 +489,12 @@ export function parseCliArgs(argv) {
       case 'stall-ms':
         opts.stallMs = Number(nextVal());
         break;
+      case 'browser-mode': {
+        const bm = String(nextVal() || '').trim().toLowerCase();
+        if (bm !== 'headless' && bm !== 'minimized') throw new Error(`无效 --browser-mode: ${bm}（仅支持 headless 或 minimized）`);
+        opts.browserMode = bm;
+        break;
+      }
       case 'reason':
         opts.reason = nextVal();
         break;
@@ -614,6 +621,7 @@ function runBatchWrapper(opts) {
   if (opts.noProgressMs) params.push(`-NoProgressMs ${Math.max(3000, Number(opts.noProgressMs) || 90000)}`);
   if (opts.firstTextMs) params.push(`-FirstTextTimeoutMs ${Math.max(3000, Number(opts.firstTextMs) || 150000)}`);
   if (opts.stallMs) params.push(`-StallTimeoutMs ${Math.max(3000, Number(opts.stallMs) || 90000)}`);
+  if (opts.browserMode) params.push(`-BrowserMode ${psSingleQuote(opts.browserMode)}`);
   if (opts.webModel) params.push(`-WebModel ${psSingleQuote(opts.webModel)}`);
   if (opts.keepChat) params.push('-KeepChat');
   if (opts.dryRun) params.push('-DryRun');
