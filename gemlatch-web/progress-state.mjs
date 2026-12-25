@@ -355,10 +355,13 @@ export function stepProgressState(state, snapshot, {
       const detail = (!stopVisible && copyBtnCount === 0)
         ? DETAIL_REASONS.COPY_BUTTON_MISSING
         : DETAIL_REASONS.GENERATION_STALLED;
+      const legacyReason = detail === DETAIL_REASONS.COPY_BUTTON_MISSING
+        ? DETAIL_REASONS.COPY_BUTTON_MISSING
+        : 'no_progress_timeout';
       return baseResult({
         action: 'fail',
         stage: 'needs_review',
-        reason: 'no_progress_timeout',
+        reason: legacyReason,
         detail_reason: detail,
         can_recover: true,
         forbid_redispatch: true,

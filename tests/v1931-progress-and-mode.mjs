@@ -372,3 +372,85 @@ test('T09) quiet-browser headless/minimized 独立契约与 MCP 禁暴露 browse
   assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
   assert.match(r.stdout, /T09_OK/);
 });
+
+test('T08) 异步提交与观测解耦：u03 准备/提交慢阻塞 250ms 期间，u02 持续被观测并率先落盘，晚到旧事件不回退 verified', async () => {
+  const tmp = mkTmp('v1931-t08-');
+  try {
+    const ledgerPath = path.join(tmp, 'ledger.json');
+    const ledger = createBatchLedger({
+      batchGroupId: 't08',
+      units: [
+        { unit_id: 'u01', out_file: 'out/u01.md', prompt: 'pilot', min_chars: 10 },
+        { unit_id: 'u02', out_file: 'out/u02.md', prompt: 'fast', min_chars: 10 },
+        { unit_id: 'u03', out_file: 'out/u03.md', prompt: 'slow submit', min_chars: 10 },
+      ],
+      maxParallel: 2,
+    });
+    saveBatchLedger(ledgerPath, ledger);
+    const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+    const events = [];
+    const pollCounts = { u01: 0, u02: 0, u03: 0 };
+    const u02PollsWhileU03Submitting = [];
+    let u03Submitting = false;
+
+    const res = await runBatchExecutor({
+      ledgerPath,
+      workdir: tmp,
+      concurrency: 2,
+      timeoutSec: 20,
+      firstTextTimeoutMs: 5000,
+      stallTimeoutMs: 5000,
+      pollIntervalMs: 20,
+      deps: {
+        async prepareTab(u) {
+          if (u.unit_id === 'u03') {
+            u03Submitting = true;
+            events.push('u03_submit_start');
+            await delay(260);
+            u03Submitting = false;
+            events.push('u03_submit_end');
+          }
+          return { ok: true, target_id: `T_${u.unit_id}`, created_tab: true };
+        },
+        async submitPrompt(u) {
+          const hex = u.unit_id === 'u01' ? '111111111111' : (u.unit_id === 'u02' ? '222222222222' : '333333333333');
+          return { ok: true, chat_url: `https://gemini.google.com/app/${hex}`, stage: 'accepted', clicked: true };
+        },
+        async pollTab(u) {
+          pollCounts[u.unit_id] += 1;
+          if (u.unit_id === 'u02' && u03Submitting) u02PollsWhileU03Submitting.push(pollCounts.u02);
+          const hex = u.unit_id === 'u01' ? '111111111111' : (u.unit_id === 'u02' ? '222222222222' : '333333333333');
+          return {
+            ok: true,
+            pageUrl: `https://gemini.google.com/app/${hex}`,
+            responseShell: true,
+            responseCount: 1,
+            effectiveTextLen: 40,
+            effectiveTextHash: `hash_${u.unit_id}`,
+            blockCount: 1,
+            stopVisible: false,
+            copyBtnCount: 1,
+          };
+        },
+        async extractTab(u) {
+          events.push(`${u.unit_id}_extracted`);
+          return { ok: true, text: `正文内容超过十个字符 ${u.unit_id}\nAGY_END: ${u.run_id}`, method: 'clipboard_hook' };
+        },
+        async cleanupTab() {
+          return { ok: true, reason: 'ok' };
+        },
+      },
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.verified_this_run.length, 3);
+    assert.ok(u02PollsWhileU03Submitting.length >= 1, 'u02 must be polled while u03 prepareTab/submitPrompt is running');
+    const idxU02 = events.indexOf('u02_extracted');
+    const idxU03End = events.indexOf('u03_submit_end');
+    assert.ok(idxU02 >= 0 && idxU03End >= 0 && idxU02 < idxU03End, `u02 should finish before u03 submit ends: ${events.join(',')}`);
+    assert.equal(res.cleanup_ok_count, 3);
+    assert.ok(res.poll_gap_ms && typeof res.poll_gap_ms.samples === 'number');
+    assert.ok(res.active_tabs_max >= 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

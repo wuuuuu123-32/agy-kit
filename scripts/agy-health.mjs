@@ -729,6 +729,7 @@ function scanInstallDrift(configDir, resolvedRepo) {
   const drifted = [];
   const requiredModules = [
     'skills/gemlatch-web/scripts/extract-core.mjs',
+    'skills/gemlatch-web/scripts/progress-state.mjs',
     'skills/gemlatch-web/scripts/batch-runner.mjs',
     'skills/gemlatch-web/scripts/run-background-batch.ps1',
     'skills/gemlatch-web/scripts/web-auth.mjs',

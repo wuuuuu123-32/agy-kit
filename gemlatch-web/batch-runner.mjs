@@ -1,6 +1,6 @@
 // 单一持锁后台批量执行器（零外部依赖）：
 // 发送严格串行（1路）+ 生成多槽位（默认1，支持1..4）+ 每页独立观测 + 就绪优先短互斥读回。
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -46,6 +46,50 @@ function buildUnitPrompt(unit, workdir, runId) {
   }
   const packed = packText(basePrompt, workdir, Array.isArray(unit.context_files) ? unit.context_files : []);
   return `${packed}\nReturn the entire Markdown in the final response. End the body with this exact standalone line before any GEMLATCH_DONE sentinel:\nAGY_END: ${runId}`;
+}
+
+function runNodeAsync(args, { input = '', timeoutMs = 40000 } = {}) {
+  return new Promise((resolveDone) => {
+    let settled = false;
+    const child = spawn(process.execPath, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch {}
+      resolveDone({ status: null, stdout, stderr, timedOut: true });
+    }, Math.max(1000, timeoutMs));
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveDone({ status: null, stdout, stderr: String(err?.message || err), timedOut: false });
+    });
+    child.once('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveDone({ status: code, stdout, stderr, timedOut: false });
+    });
+    try {
+      if (input) child.stdin.write(input);
+      child.stdin.end();
+    } catch {}
+  });
+}
+
+function calcP50(nums) {
+  if (!nums.length) return null;
+  const sorted = [...nums].sort((a, b) => a - b);
+  return sorted[Math.floor((sorted.length - 1) / 2)];
 }
 
 async function openCdpWs(wsUrl, timeoutMs = 4000) {
@@ -115,19 +159,14 @@ function createRealDeps({ cdpPort, workdir, webModel = 'auto' }) {
     async prepareTab(unit, fullPrompt) {
       const args = [prepareScript, String(cdpPort), '--fresh', '--model', webModel];
       if (unit.min_chars > 0) args.push('--min-chars', String(unit.min_chars));
-      const proc = spawnSync(process.execPath, args, {
-        input: fullPrompt,
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 60000,
-      });
+      const proc = await runNodeAsync(args, { input: fullPrompt, timeoutMs: 60000 });
       const last = String(proc.stdout || '').trim().split(/\r?\n/).pop() || '';
       let parsed = null;
       try { parsed = last ? JSON.parse(last) : null; } catch {}
       if (proc.status !== 0 || !parsed?.ok || !parsed?.tab_id) {
         return {
           ok: false,
-          reason: parsed?.error_code || parsed?.reason || 'prepare_failed',
+          reason: proc.timedOut ? 'prepare_timeout' : (parsed?.error_code || parsed?.reason || 'prepare_failed'),
           auth_state: parsed?.auth_state || '',
         };
       }
@@ -137,10 +176,9 @@ function createRealDeps({ cdpPort, workdir, webModel = 'auto' }) {
       const pFile = join(tmpDir, `prompt_${unit.unit_id}_${runId}.txt`);
       fs.writeFileSync(pFile, fullPrompt, 'utf8');
       try {
-        const proc = spawnSync(
-          process.execPath,
+        const proc = await runNodeAsync(
           [submitScript, String(cdpPort), targetId, pFile, '30000', runId, '--allow-pending-url'],
-          { encoding: 'utf8', windowsHide: true, timeout: 40000 }
+          { timeoutMs: 40000 }
         );
         const last = String(proc.stdout || '').trim().split(/\r?\n/).pop() || '';
         let parsed = null;
@@ -157,7 +195,7 @@ function createRealDeps({ cdpPort, workdir, webModel = 'auto' }) {
         return {
           ok: false,
           clicked: parsed?.clicked === true ? true : (parsed?.clicked === false ? false : null),
-          reason: parsed?.reason || parsed?.status || 'send_unknown',
+          reason: proc.timedOut ? 'background_submit_timeout' : (parsed?.reason || parsed?.status || 'send_unknown'),
           stage: parsed?.stage || (parsed?.clicked === false ? 'prepared' : 'send_unknown'),
         };
       } finally {
@@ -335,9 +373,139 @@ export async function runBatchExecutor({
   let firstExtractAttemptCount = 0;
   let firstExtractSuccessCount = 0;
   let cleanupOkCount = 0;
-  let submitLockBusy = false;
   let extractLockBusy = false;
   let exitReason = 'ok';
+  let activeSubmitPromise = null;
+  let submitQueueMaxMs = 0;
+  let submitQueueTotalMs = 0;
+  let copyQueueMaxMs = 0;
+  let activeTabsMax = 0;
+  let maxEventLoopLagMs = 0;
+  let lastPollTickMs = null;
+  const pollGapSamples = [];
+  const pollSeqMap = new Map();
+  const inFlightPolls = new Map(); // unit_id -> Promise
+  const completedPolls = [];
+  const cleanupQueue = [];
+  let activeCleanupPromise = null;
+
+  const startCleanupDrain = () => {
+    if (activeCleanupPromise || cleanupQueue.length === 0) return;
+    activeCleanupPromise = (async () => {
+      while (cleanupQueue.length > 0) {
+        const job = cleanupQueue.shift();
+        let cleanupReason = 'cleanup_failed';
+        try {
+          const cRes = await runtimeDeps.cleanupTab(job.unit);
+          cleanupReason = cRes?.ok ? 'ok' : (cRes?.reason || 'cleanup_failed');
+          if (cRes?.ok) cleanupOkCount += 1;
+        } catch {
+          cleanupReason = 'cleanup_exception';
+        }
+        recordUnitOutcome(ledger, job.unit.unit_id, { cleanup_reason: cleanupReason });
+        saveBatchLedger(absLedger, ledger);
+      }
+    })().finally(() => {
+      activeCleanupPromise = null;
+    });
+  };
+
+  const launchAsyncSubmit = (unit) => {
+    const submitStartMs = Date.now();
+    const runId = makeRunId();
+    activeSubmitPromise = (async () => {
+      let fullPrompt = '';
+      try {
+        fullPrompt = buildUnitPrompt(unit, absWorkdir, runId);
+      } catch (err) {
+        recordUnitOutcome(ledger, unit.unit_id, {
+          stage: 'prepared',
+          status: 'needs_review',
+          isolated: true,
+          last_reason: String(err?.message || 'prompt_prepare_failed').slice(0, 64),
+        });
+        saveBatchLedger(absLedger, ledger);
+        return;
+      }
+
+      const prep = await runtimeDeps.prepareTab(unit, fullPrompt);
+      if (!prep?.ok || !prep?.target_id) {
+        recordUnitOutcome(ledger, unit.unit_id, {
+          stage: 'prepared',
+          status: 'needs_review',
+          last_reason: prep?.reason || 'prepare_failed',
+        });
+        saveBatchLedger(absLedger, ledger);
+        return;
+      }
+
+      // 写盘提交意图（失败则零发送）
+      try {
+        recordUnitOutcome(ledger, unit.unit_id, {
+          stage: 'submitting',
+          status: 'submitting',
+          clicked: false,
+          target_id: prep.target_id,
+          run_id: runId,
+          attempt_no: (Number(unit.attempt_no) || 0) + 1,
+          last_reason: '',
+          detail_reason: '',
+        });
+        saveBatchLedger(absLedger, ledger);
+      } catch {
+        exitReason = 'ledger_write_failed';
+        ledger.paused = true;
+        ledger.pause_reason = 'ledger_write_failed';
+        return;
+      }
+
+      const sub = await runtimeDeps.submitPrompt(unit, fullPrompt, prep.target_id, runId);
+      if (sub?.ok && (sub?.chat_url || sub?.chat_url_pending)) {
+        recordUnitOutcome(ledger, unit.unit_id, {
+          stage: sub.stage === 'accepted' ? 'accepted' : 'chat_bound',
+          status: 'running',
+          clicked: true,
+          chat_url: sub.chat_url || '',
+          target_id: prep.target_id,
+          last_reason: '',
+          detail_reason: '',
+          last_confirmed_stage: sub.stage === 'accepted' ? 'accepted' : 'chat_bound',
+        });
+        progressMap.set(unit.unit_id, makeUnitTracker(sub.stage === 'accepted' ? 'accepted' : 'chat_bound'));
+      } else if (sub?.clicked === false) {
+        recordUnitOutcome(ledger, unit.unit_id, {
+          stage: 'prepared',
+          status: 'prepare_failed',
+          clicked: false,
+          last_reason: sub?.reason || 'prepare_failed',
+        });
+      } else {
+        recordUnitOutcome(ledger, unit.unit_id, {
+          stage: 'send_unknown',
+          status: 'background_send_unknown',
+          clicked: true,
+          target_id: prep.target_id,
+          last_reason: sub?.reason || 'send_unknown',
+          detail_reason: 'send_unknown',
+        });
+      }
+      saveBatchLedger(absLedger, ledger);
+    })()
+      .catch(() => {
+        recordUnitOutcome(ledger, unit.unit_id, {
+          stage: 'needs_review',
+          status: 'needs_review',
+          last_reason: 'submit_exception',
+        });
+        saveBatchLedger(absLedger, ledger);
+      })
+      .finally(() => {
+        const dur = Math.max(0, Date.now() - submitStartMs);
+        submitQueueTotalMs += dur;
+        if (dur > submitQueueMaxMs) submitQueueMaxMs = dur;
+        activeSubmitPromise = null;
+      });
+  };
 
   // 先持久化当前执行配置
   saveBatchLedger(absLedger, ledger);
@@ -413,107 +581,74 @@ export async function runBatchExecutor({
         break;
       }
 
-      // 2a) 串行派发 1 个可派发单元（先写 submitting 意图，写盘失败绝不发送）
-      if (!submitLockBusy && plan.dispatchable_units.length > 0) {
-        submitLockBusy = true;
-        const unit = plan.dispatchable_units[0];
-        const runId = makeRunId();
-        let fullPrompt = '';
-        try {
-          fullPrompt = buildUnitPrompt(unit, absWorkdir, runId);
-        } catch (err) {
-          recordUnitOutcome(ledger, unit.unit_id, {
-            stage: 'prepared',
-            status: 'needs_review',
-            isolated: true,
-            last_reason: String(err?.message || 'prompt_prepare_failed').slice(0, 64),
-          });
-          saveBatchLedger(absLedger, ledger);
-          submitLockBusy = false;
-          continue;
-        }
-
-        const prep = await runtimeDeps.prepareTab(unit, fullPrompt);
-        if (!prep?.ok || !prep?.target_id) {
-          recordUnitOutcome(ledger, unit.unit_id, {
-            stage: 'prepared',
-            status: 'needs_review',
-            last_reason: prep?.reason || 'prepare_failed',
-          });
-          saveBatchLedger(absLedger, ledger);
-          submitLockBusy = false;
-          continue;
-        }
-
-        // 写盘提交意图（失败则零发送）
-        try {
-          recordUnitOutcome(ledger, unit.unit_id, {
-            stage: 'submitting',
-            status: 'submitting',
-            clicked: false,
-            target_id: prep.target_id,
-            run_id: runId,
-            attempt_no: (Number(unit.attempt_no) || 0) + 1,
-            last_reason: '',
-          });
-          saveBatchLedger(absLedger, ledger);
-        } catch {
-          submitLockBusy = false;
-          exitReason = 'ledger_write_failed';
-          break;
-        }
-
-        const sub = await runtimeDeps.submitPrompt(unit, fullPrompt, prep.target_id, runId);
-        if (sub?.ok && (sub?.chat_url || sub?.chat_url_pending)) {
-          recordUnitOutcome(ledger, unit.unit_id, {
-            stage: sub.stage === 'accepted' ? 'accepted' : 'chat_bound',
-            status: 'running',
-            clicked: true,
-            chat_url: sub.chat_url || '',
-            target_id: prep.target_id,
-            last_reason: '',
-          });
-          progressMap.set(unit.unit_id, makeUnitTracker(sub.stage === 'accepted' ? 'accepted' : 'chat_bound'));
-        } else if (sub?.clicked === false) {
-          recordUnitOutcome(ledger, unit.unit_id, {
-            stage: 'prepared',
-            status: 'prepare_failed',
-            clicked: false,
-            last_reason: sub?.reason || 'prepare_failed',
-          });
-        } else {
-          recordUnitOutcome(ledger, unit.unit_id, {
-            stage: 'send_unknown',
-            status: 'background_send_unknown',
-            clicked: true,
-            target_id: prep.target_id,
-            last_reason: sub?.reason || 'send_unknown',
-          });
-        }
-        saveBatchLedger(absLedger, ledger);
-        submitLockBusy = false;
-        // 若仍有空槽位且尚未进入提取，继续补足并发槽位
-        const afterPlan = selectBatchDispatchPlan(ledger, { maxConcurrency: cap });
-        if (!afterPlan.paused && afterPlan.dispatchable_units.length > 0) {
-          continue;
-        }
+      // 2a) 独立单路异步提交队列：不阻塞正在进行的观测与就绪读回
+      if (!activeSubmitPromise && plan.dispatchable_units.length > 0) {
+        launchAsyncSubmit(plan.dispatchable_units[0]);
       }
 
-      // 2b) 独立观测所有在途单元
+      // 2b) 有界并发独立观测（每标签最多 1 个在途 pollTab，附带 seq/attempt_no/target_id 防乱序回退）
       const activeUnits = ledger.units.filter((u) =>
         !u.isolated && ['chat_bound', 'accepted', 'generating'].includes(u.stage)
       );
-      if (activeUnits.length === 0) {
-        const postCheck = selectBatchDispatchPlan(ledger, { maxConcurrency: cap });
-        if (postCheck.dispatchable_units.length === 0) {
-          break;
+      if (activeUnits.length > activeTabsMax) activeTabsMax = activeUnits.length;
+
+      const tickNow = Date.now();
+      if (activeUnits.length > 0) {
+        if (lastPollTickMs !== null) {
+          pollGapSamples.push(Math.max(0, tickNow - lastPollTickMs));
         }
+        lastPollTickMs = tickNow;
+      } else {
+        lastPollTickMs = null;
       }
 
+      for (const u of activeUnits.slice(0, cap)) {
+        if (inFlightPolls.has(u.unit_id)) continue;
+        const seq = (pollSeqMap.get(u.unit_id) || 0) + 1;
+        pollSeqMap.set(u.unit_id, seq);
+        const token = {
+          unit_id: u.unit_id,
+          attempt_no: Number(u.attempt_no) || 0,
+          target_id: String(u.target_id || ''),
+          seq,
+        };
+        const p = Promise.resolve()
+          .then(() => runtimeDeps.pollTab(u))
+          .then(
+            (poll) => { completedPolls.push({ token, poll, atMs: Date.now() }); },
+            () => { completedPolls.push({ token, poll: { ok: false, probeError: true, reason: 'browser_disconnected' }, atMs: Date.now() }); }
+          )
+          .finally(() => {
+            inFlightPolls.delete(u.unit_id);
+          });
+        inFlightPolls.set(u.unit_id, p);
+      }
+
+      // 若没有正在处理的完成事件且有在途 poll，短暂让出事件循环（上限 pollIntervalMs）以便快速响应
+      const waitMs = Math.max(10, Number(pollIntervalMs) || 1000);
+      const raceTargets = [];
+      if (completedPolls.length === 0) {
+        if (inFlightPolls.size > 0) raceTargets.push(Promise.race([...inFlightPolls.values()]));
+        if (activeSubmitPromise) raceTargets.push(activeSubmitPromise);
+      }
+      if (completedPolls.length === 0 && raceTargets.length > 0) {
+        await Promise.race([...raceTargets, sleep(waitMs)]);
+      }
+
+      // 消费已完成观测事件（严格校验 token，晚到旧事件绝不回退已验/隔离单元）
       const readyQueue = [];
-      for (const u of activeUnits) {
-        const poll = await runtimeDeps.pollTab(u);
-        const nowMs = Date.now();
+      const batchEvents = completedPolls.splice(0, completedPolls.length);
+      for (const ev of batchEvents) {
+        const u = ledger.units.find((x) => x.unit_id === ev.token.unit_id);
+        if (!u || u.isolated) continue;
+        if (!['chat_bound', 'accepted', 'generating'].includes(u.stage)) continue;
+        if ((Number(u.attempt_no) || 0) !== ev.token.attempt_no) continue;
+        if (String(u.target_id || '') !== ev.token.target_id) continue;
+        const latestSeq = pollSeqMap.get(u.unit_id) || 0;
+        if (ev.token.seq < latestSeq) continue;
+
+        const poll = ev.poll;
+        const nowMs = ev.atMs;
         let track = progressMap.get(u.unit_id);
         if (!track) {
           track = makeUnitTracker(u.stage || 'accepted');
@@ -547,7 +682,7 @@ export async function runBatchExecutor({
         );
 
         if (step.progressed) {
-          const patch = {
+          recordUnitOutcome(ledger, u.unit_id, {
             stage: 'generating',
             status: 'running',
             first_text_ms: step.first_text_ms,
@@ -558,8 +693,7 @@ export async function runBatchExecutor({
             body_progress_at: new Date(nowMs).toISOString(),
             last_reason: '',
             detail_reason: '',
-          };
-          recordUnitOutcome(ledger, u.unit_id, patch);
+          });
           saveBatchLedger(absLedger, ledger);
         } else if (step.effective_text_len === 0 && u.effective_body_len === null) {
           recordUnitOutcome(ledger, u.unit_id, {
@@ -657,14 +791,17 @@ export async function runBatchExecutor({
           const verifiedNow = Date.now();
           const track = progressMap.get(u.unit_id);
           const readyToVerifiedMs = track?.readyAtMonotonic ? Math.max(0, verifiedNow - track.readyAtMonotonic) : 0;
+          if (track?.readyAtMonotonic) {
+            const copyWait = Math.max(0, verifiedNow - track.readyAtMonotonic);
+            if (copyWait > copyQueueMaxMs) copyQueueMaxMs = copyWait;
+          }
 
           let cleanupReason = keepChat ? 'keep_chat' : '';
           if (recoveredIds.has(u.unit_id)) {
             cleanupReason = 'recover_preserve_chat';
           } else if (!keepChat && typeof runtimeDeps.cleanupTab === 'function') {
-            const cRes = await runtimeDeps.cleanupTab(u);
-            cleanupReason = cRes?.ok ? 'ok' : (cRes?.reason || 'cleanup_failed');
-            if (cRes?.ok) cleanupOkCount += 1;
+            cleanupReason = 'cleanup_pending';
+            cleanupQueue.push({ unit: { ...u } });
           }
 
           recordUnitOutcome(ledger, u.unit_id, {
@@ -675,6 +812,7 @@ export async function runBatchExecutor({
             cleanup_reason: cleanupReason,
             body_len_bucket: lengthBucket(check.chars),
             last_reason: '',
+            detail_reason: '',
           });
           unitCharMap.set(u.unit_id, check.chars);
           if (u.is_pilot && pilotMs === null) {
@@ -683,6 +821,7 @@ export async function runBatchExecutor({
           }
           verifiedThisRun.push(u.unit_id);
           saveBatchLedger(absLedger, ledger);
+          startCleanupDrain();
         } finally {
           extractLockBusy = false;
         }
@@ -696,12 +835,26 @@ export async function runBatchExecutor({
         exitReason = afterLoop.pause_reason || 'paused';
         break;
       }
-      if (!stillActive && afterLoop.dispatchable_units.length === 0) {
+      if (!stillActive && !activeSubmitPromise && inFlightPolls.size === 0 && afterLoop.dispatchable_units.length === 0) {
         break;
       }
-      await sleep(Math.max(10, Number(pollIntervalMs) || 1000));
+      if (completedPolls.length === 0 && !activeSubmitPromise && inFlightPolls.size === 0) {
+        const sleepStart = Date.now();
+        await sleep(waitMs);
+        const lag = Math.max(0, (Date.now() - sleepStart) - waitMs);
+        if (lag > maxEventLoopLagMs) maxEventLoopLagMs = lag;
+      } else if (completedPolls.length === 0 && stillActive && inFlightPolls.size === 0) {
+        const sleepStart = Date.now();
+        await sleep(Math.min(50, waitMs));
+        const lag = Math.max(0, (Date.now() - sleepStart) - Math.min(50, waitMs));
+        if (lag > maxEventLoopLagMs) maxEventLoopLagMs = lag;
+      }
     }
   } finally {
+    if (activeSubmitPromise) await activeSubmitPromise.catch(() => {});
+    if (inFlightPolls.size > 0) await Promise.allSettled([...inFlightPolls.values()]);
+    startCleanupDrain();
+    if (activeCleanupPromise) await activeCleanupPromise.catch(() => {});
     if (typeof runtimeDeps.cleanupTemp === 'function') runtimeDeps.cleanupTemp();
   }
 
@@ -745,6 +898,15 @@ export async function runBatchExecutor({
     first_extract_attempt_count: firstExtractAttemptCount,
     first_extract_success_count: firstExtractSuccessCount,
     cleanup_ok_count: cleanupOkCount,
+    poll_gap_ms: {
+      p50: calcP50(pollGapSamples),
+      max: pollGapSamples.length ? Math.max(...pollGapSamples) : null,
+      samples: pollGapSamples.length,
+    },
+    event_loop_lag_ms: { max: maxEventLoopLagMs },
+    submit_queue_ms: { max: submitQueueMaxMs, total: submitQueueTotalMs },
+    copy_queue_ms: { max: copyQueueMaxMs },
+    active_tabs_max: activeTabsMax,
     unit_metrics: unitMetrics,
     summary: finalSummary,
   };

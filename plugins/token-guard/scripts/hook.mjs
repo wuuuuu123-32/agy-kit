@@ -317,7 +317,7 @@ async function main() {
       return;
     }
 
-    const input = JSON.parse(raw);
+    const input = JSON.parse(raw.replace(/^\uFEFF/, ''));
     event = input?.hookEventName || '';
 
     let out = {};

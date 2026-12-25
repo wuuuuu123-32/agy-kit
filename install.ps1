@@ -244,7 +244,7 @@ function Load-InstallManifest([string]$ManifestPath) {
     return $map
 }
 
-function Save-InstallManifest([string]$ManifestPath, [hashtable]$FilesMap, [string]$ReleaseVersion = "v1.9.3", [bool]$InstallReady = $true, [string[]]$DriftedSkippedList = @(), [string]$LastBackupDir = "") {
+function Save-InstallManifest([string]$ManifestPath, [hashtable]$FilesMap, [string]$ReleaseVersion = "v1.9.3.1", [bool]$InstallReady = $true, [string[]]$DriftedSkippedList = @(), [string]$LastBackupDir = "") {
     $sorted = [ordered]@{}
     foreach ($k in ($FilesMap.Keys | Sort-Object)) {
         $sorted[$k] = [string]$FilesMap[$k]
@@ -376,7 +376,7 @@ if (-not $SkipGemlatch) {
     if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $glScriptsDst | Out-Null }
 
     Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\skill\SKILL.md") -Dst (Join-Path $glSkillDst "SKILL.md") -RelKey "skills/gemlatch-web/SKILL.md"
-    foreach ($f in @("run-gemlatch.ps1", "run-background-batch.ps1", "run-swarm.ps1", "plan-swarm.mjs", "model-policy.mjs", "isolated.ps1", "quiet-browser.ps1", "web-auth.mjs", "recover-chat.mjs", "batch-ledger.mjs", "batch-runner.mjs", "extract-core.mjs", "background-text.mjs", "desktop.mjs", "verify-office.ps1", "dispatch-desktop.ps1", "handoff.mjs", "gemlatch-cli.mjs", "mcp-server.mjs", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")) {
+    foreach ($f in @("run-gemlatch.ps1", "run-background-batch.ps1", "run-swarm.ps1", "plan-swarm.mjs", "model-policy.mjs", "isolated.ps1", "quiet-browser.ps1", "web-auth.mjs", "recover-chat.mjs", "batch-ledger.mjs", "batch-runner.mjs", "extract-core.mjs", "progress-state.mjs", "background-text.mjs", "desktop.mjs", "verify-office.ps1", "dispatch-desktop.ps1", "handoff.mjs", "gemlatch-cli.mjs", "mcp-server.mjs", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")) {
         Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\$f") -Dst (Join-Path $glScriptsDst $f) -RelKey ("skills/gemlatch-web/scripts/" + $f)
     }
 
@@ -438,7 +438,7 @@ if ($DryRun) {
         ok             = $true
         dry_run        = $true
         target_root    = $TargetRoot
-        release        = "v1.9.3"
+        release        = "v1.9.3.1"
         would_be_ready = ($dryPlanDrifted.Count -eq 0)
         new_files      = @($dryPlanNew)
         update_files   = @($dryPlanUpdate)
@@ -500,7 +500,7 @@ foreach ($bf in @("agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-ho
     $requiredChecks.Add((Join-Path $benchDst $bf))
 }
 if (-not $SkipGemlatch) {
-    foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\run-background-batch.ps1", "scripts\run-swarm.ps1", "scripts\plan-swarm.mjs", "scripts\model-policy.mjs", "scripts\isolated.ps1", "scripts\quiet-browser.ps1", "scripts\web-auth.mjs", "scripts\recover-chat.mjs", "scripts\batch-ledger.mjs", "scripts\batch-runner.mjs", "scripts\extract-core.mjs", "scripts\background-text.mjs", "scripts\desktop.mjs", "scripts\verify-office.ps1", "scripts\dispatch-desktop.ps1", "scripts\handoff.mjs", "scripts\gemlatch-cli.mjs", "scripts\mcp-server.mjs", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
+    foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\run-background-batch.ps1", "scripts\run-swarm.ps1", "scripts\plan-swarm.mjs", "scripts\model-policy.mjs", "scripts\isolated.ps1", "scripts\quiet-browser.ps1", "scripts\web-auth.mjs", "scripts\recover-chat.mjs", "scripts\batch-ledger.mjs", "scripts\batch-runner.mjs", "scripts\extract-core.mjs", "scripts\progress-state.mjs", "scripts\background-text.mjs", "scripts\desktop.mjs", "scripts\verify-office.ps1", "scripts\dispatch-desktop.ps1", "scripts\handoff.mjs", "scripts\gemlatch-cli.mjs", "scripts\mcp-server.mjs", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
         $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\" + $f)))
     }
 }
@@ -528,7 +528,7 @@ if ($overwrittenRelKeys.Count -gt 0 -or $addedRelKeys.Count -gt 0 -or $releaseMa
     New-Item -ItemType Directory -Force -Path $releaseBackupRoot | Out-Null
     $rbMeta = [ordered]@{
         schema_version    = 1
-        release_version   = "v1.9.3"
+        release_version   = "v1.9.3.1"
         created_at        = (Get-Date).ToString("o")
         overwritten_files = @($overwrittenRelKeys)
         added_files       = @($addedRelKeys)
@@ -539,7 +539,7 @@ if ($overwrittenRelKeys.Count -gt 0 -or $addedRelKeys.Count -gt 0 -or $releaseMa
     $savedBackupDir = $releaseBackupRoot
 }
 
-Save-InstallManifest -ManifestPath $manifestPath -FilesMap $manifestFiles -ReleaseVersion "v1.9.3" -InstallReady $installReady -DriftedSkippedList @($driftedSkipped) -LastBackupDir $savedBackupDir
+Save-InstallManifest -ManifestPath $manifestPath -FilesMap $manifestFiles -ReleaseVersion "v1.9.3.1" -InstallReady $installReady -DriftedSkippedList @($driftedSkipped) -LastBackupDir $savedBackupDir
 if ($driftedSkipped.Count -gt 0) {
     Write-Host ("[drift] SUMMARY: skipped " + $driftedSkipped.Count + " drifted file(s): " + ($driftedSkipped -join ', ') + " | backup: " + $driftBackupRoot) -ForegroundColor Yellow
     Write-Host ("[install] NOT READY (mixed version): " + $driftedSkipped.Count + " drifted file(s) skipped") -ForegroundColor Yellow
