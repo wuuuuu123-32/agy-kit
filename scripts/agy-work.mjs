@@ -32,7 +32,7 @@ function parseCliArgs(argv) {
 }
 
 function readStdinJsonSync(explicitStdin) {
-  if (!explicitStdin && process.stdin.isTTY) return {};
+  if (!explicitStdin) return {};
   try {
     const raw = fs.readFileSync(0, 'utf8').replace(/^\uFEFF/, '').trim();
     if (!raw) return {};

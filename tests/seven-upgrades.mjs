@@ -986,3 +986,18 @@ test('覆盖校验：SEVEN-ACCEPTANCE.json 全部 49 条规格均已绑定测试
   const missing = FIXTURE.cases.map((c) => c.id).filter((id) => !coveredIds.has(id));
   assert.deepEqual(missing, []);
 });
+
+test('CLI 防挂起回归：未传 --stdin 且处于非 TTY 管道时 agy-work.mjs 必须立即返回', () => {
+  const cliPath = path.join(REPO_ROOT, 'scripts', 'agy-work.mjs');
+  const res = spawnSync(process.execPath, [cliPath, 'verify', 'explain', '--repoRoot', REPO_ROOT], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    timeout: 5000,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(res.error, undefined, `CLI 意外超时或启动失败: ${res.error?.message || ''}`);
+  assert.equal(res.status, 0, `CLI 退出码异常: ${res.status}, stderr=${res.stderr}`);
+  const parsed = JSON.parse(res.stdout.trim());
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.code, 'OK');
+});
