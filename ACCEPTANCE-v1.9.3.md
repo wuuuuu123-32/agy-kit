@@ -53,5 +53,8 @@
 | 本机 `-StrictBundle -SyncGlobalRules` 部署 | ✅ 生效一致 | `套件就绪=是(v1.9.3.1)`、`漂移=0`、`8/8 L5`、`GEMINI.md=10,907` 字节 |
 | 离线 `minimized` 5+5 焦点实测 | ⚠️ 已按红线停用 | 冷启动 `5/5` 零抢焦点；复用第 1 次 `/json/new` 触发 **1 次抢焦点（843ms）** → 默认抛 `minimized_mode_disabled_focus_stolen` |
 | 实机单条 `d01`（`headless`, `Helium High`, `--keep-chat`） | ✅ 1/1 通过 | `first_text_ms=16,269`、`last_text_ms=91,127`、`elapsed_ms=101,761`、`out_chars=390`、首次提取 `1/1`、`ready_to_verified_ms=288ms`、`poll_gap_ms={p50:1011, max:1078, samples:90}`（详细数据见 [BENCHMARK-R3-v1.9.3.md](BENCHMARK-R3-v1.9.3.md)） |
+| `thinking-overlay` 修复（提交 `599a6c5` + `T11`） | ✅ 双 Shell 全绿 | 排除 `<thinking-overlay>` 与角色播报节点，优先限定 `<model-response-content>`；PS 5.1 / pwsh 7 `tests/check.ps1` 均 exit `0`，`v1931` 11/11 通过，本机已 `-StrictBundle` 同步（`漂移=0`、`8/8 L5`） |
+| R3 入场门（`d02` + `l01` 长文） | ✅ 2/2 证实可用（`l01` 零重发恢复） | `d02` 修复后精确反映真实思考：`first_text_ms=134,838`、`last_text_ms=136,877`（吐字 `2.04s`）、`cleanup="ok"`；`l01` 撞 180s 后只读恢复 **2,298 字符**（3 标题 + LaTeX 公式 + 表格 + 2 闭合代码围栏，`ready_to_extract_ms=442ms`） |
+| R3 正式 `c=1`（5 单元，`first=300s / stall=120s`） | 🟡 3/5 触发保护停机 | `u01/u02/u03` 均 `verified`（`first_text_ms=287s/121s/97s`，吐字 `2.04–3.09s`，提取 `3/3`、`ready_to_verified_ms` Max `353ms`）；`u04` 撞 300s 后只读核实服务端已完成 `452` 字符；`u05` 升级 `escalated_shared:no_progress_timeout`（已严格停机，未升 `2/3/4` 路）；另有 `u02/u03` `cleanup_reason="NOT_FOUND"` 待后续优化 |
 
-- **尚未验证项**：完整 R3 5 单元 `c=1` 与 `2/3/4` 路多轮轮换对照、独立合成长文（L3）、以及 7 天真实日常任务观察；生产默认并发维持 `1`。
+- **尚未验证项**：完整 R3 5 单元 `c=1` `5/5` 通关、`2/3/4` 路多轮轮换对照、以及 7 天真实日常任务观察；生产默认并发维持 `1`。

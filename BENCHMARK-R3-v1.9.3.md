@@ -108,3 +108,39 @@
 | 清理状态 / 超时细因 | `cleanup_reason="keep_chat"` / `detail_reason=""` |
 
 **诚实边界**：单条 `d01` 通过验证了 `v1.9.3.1` 共享观测器、双阶段预算、异步队列遥测与成品校验链路工作正常，**但单样本不代表稳定性**，尚未重跑 5 单元 `c=1` 及 `2/3/4` 路对照批次；生产默认并发继续维持 `1`。
+
+---
+
+## 七、`thinking-overlay` 根因修复、入场门 2/2 通关与 R3 `c=1` 实测（2026-12-25 19:31–20:15）
+
+### 7.1 `thinking-overlay` 根因修复（提交 `599a6c5`）
+
+对 `d02` 首次入场门失败做零发送只读 DOM 结构检查后定位到精确根因：Gemini Web 在 `Helium High` 思考阶段将实时思考摘要渲染在与 `<model-response-content>` 同级的 **`<thinking-overlay>`** 中。旧版 `extract-core.mjs` 漏排了 `thinking-overlay` 与 `model-response-label-announcer`，导致把 38 字符思考头误判为首字正文，提前切入 `90s` 停滞预算并在 `127.8s` 误杀（`d01` 也因此出现 `16.3s -> 91.1s` 的 74.9 秒假间隔）。
+
+已在 [extract-core.mjs](gemlatch-web/extract-core.mjs) 补齐排除并优先限定 `<model-response-content>`（新增 `T11` 单测，双 Shell `tests/check.ps1` 全绿，`v1.9.3.1` `-StrictBundle` 已同步）。
+
+| 样本 / 阶段 | `first_text_ms` | `last_text_ms` | 真实吐字耗时 | `out_chars` | 结果 / 清理 |
+|---|---:|---:|---:|---:|---|
+| `d02` 修复前（`first=150s, stall=90s`） | `37,387`（误读思考叠层） | `37,387` | — | — | ❌ `127.8s` `generation_stalled`（随后服务端丢弃回 `/app`） |
+| `d02` 修复后（`first=180s, stall=90s`） | **`134,838`** | **`136,877`** | **`2.04 s`** | `406` | ✅ `verified`，`ready_to_verified_ms=315ms`，`cleanup="ok"` |
+| `l01` 长文（含公式/表格/代码块，`first=180s`） | `null`（180s 到期） | `null` | — | `2,298`（只读恢复） | 🟡 零重发 `recover-chat` + `extract-last-reply` 恢复 **100% 通过**：3 二级标题、LaTeX 公式、Markdown 表格、2 个闭合代码围栏（`ready_to_extract_ms=442ms`） |
+
+### 7.2 正式 R3 `c=1` 实测（5 单元，`Helium High`，`headless`，`first=300s / stall=120s / total=1200s`）
+
+| 单元 | 状态 | `first_text_ms` | `last_text_ms` | 吐字耗时 | `out_chars` | `ready_to_verified_ms` | `cleanup_reason` | `attempt_no` | 备注 |
+|---|---|---:|---:|---:|---:|---:|---|---:|---|
+| `u01`（BFS） | ✅ `verified` | `287,279` | `289,319` | `2.04 s` | `409` | `330` | `ok` | 1 | 思考耗时 4.8 分钟 |
+| `u02`（DFS） | ✅ `verified` | `121,229` | `124,267` | `3.04 s` | `405` | `295` | `NOT_FOUND` | 1 | 清理时侧栏未命中 |
+| `u03`（Dijkstra） | ✅ `verified` | `97,134` | `100,222` | `3.09 s` | `511` | `353` | `NOT_FOUND` | 1 | 清理时侧栏未命中 |
+| `u04`（MST） | ❌ `needs_review` | `null` | `null` | — | — | — | — | 1 | 撞 `300s` 首字线；**只读复核证实服务端随后已完成 `452` 字符**（`stop=false, redirected=false`） |
+| `u05`（拓扑排序） | ❌ `needs_review` | `null` | `null` | — | — | — | — | 1 | 撞 `300s` 首字线并升级 `escalated_shared:no_progress_timeout`；只读复核已重定向回 `/app` |
+
+- **汇总与调度健康度**：`elapsed_ms=1,176,089`（19.6 分钟），`pilot_ms=302,197`，`post_pilot_ms=873,892`，`verified=3/5`，`first_extract_success/attempt=3/3`（100%），`cleanup_ok_count=1/3`，`ready_to_verified_ms` 原始值 `330 / 295 / 353 ms`（Max `353 ms`），`poll_gap_ms={p50: 1,012, max: 1,179, samples: 1,099}`，`event_loop_lag_ms.max=26 ms`，`submit_queue_ms={max: 11,793, total: 52,609}`，`copy_queue_ms.max=353 ms`。
+- **熔断纪律**：因 `c=1` 触发 `escalated_shared:no_progress_timeout`（未达 `5/5` 升档门槛），**已严格停止，未继续跑 `c=2/3/4`，零重试刷量**；生产默认并发维持 **`1`** 不变。
+
+### 7.3 本轮实证得出的核心工程结论
+
+1. **真正瓶颈不是无头 Chrome 或提取器，而是 `Helium High` 极端波动的思考时长**：同一批 300 汉字短题，思考耗时分布在 **`97s → 121s → 287s → >300s`**，而**实际正文吐字仅 `2.04–3.09s`**（>97% 时间处于服务端思考等待）。
+2. **`batch-runner` 故障域升级与零重派保护表现可靠**：`u04` 先隔离，`u05` 10 分钟内同类超时自动升级为 `escalated_shared:no_progress_timeout`，全程 0 重复派单。
+3. **新增待优化项（清理侧栏刷新）**：`u02`/`u03` 均成功落盘但 `cleanup_reason="NOT_FOUND"`（`u01` 为 `"ok"`），后续可为 `cleanup-chat.mjs` 增加侧栏展开后等待新会话链接渲染的重试窗口。
+4. **后续并发对照建议**：先决定是否将 `Helium High` 首字预算放宽至 `360–420s`（或改用思考耗时更短的档位/模型做 `c=1/2/3/4` 对照）；由于 97%+ 耗时在服务端思考等待，并发加速收益极大，待 `c=1` `5/5` 稳定通关后再放开 `2/3/4` 路对照与 3 轮轮换复测。
