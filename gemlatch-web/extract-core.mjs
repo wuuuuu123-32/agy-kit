@@ -96,12 +96,17 @@ export function buildPollStateJs(runMarker = '') {
   const isExcludedNode = (el) => {
     if (!el || el.nodeType !== 1) return false;
     const tag = String(el.tagName || '').toLowerCase();
-    if (['button', 'nav', 'svg', 'mat-icon', 'script', 'style', 'noscript', 'avatar', 'copy-button', 'model-thoughts', 'feedback-buttons', 'message-actions'].includes(tag)) return true;
+    if ([
+      'button', 'nav', 'svg', 'mat-icon', 'script', 'style', 'noscript', 'avatar',
+      'copy-button', 'model-thoughts', 'thinking-overlay', 'feedback-buttons', 'message-actions',
+      'sensitive-memories-banner', 'freemium-rag-disclaimer', 'sources-list',
+      'election-info-disclaimer', 'finance-info-disclaimer', 'permissions-reminder-banner',
+    ].includes(tag)) return true;
     if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true;
     const role = el.getAttribute ? (el.getAttribute('role') || '') : '';
     if (/^(?:button|navigation|status|progressbar|img)$/i.test(role)) return true;
     const cls = typeof el.className === 'string' ? el.className : '';
-    if (/(?:^|\\s)(?:cdk-visually-hidden|visually-hidden|sr-only|thought-container|thinking-indicator|model-thoughts|response-header|speaker-label|avatar|action-buttons|skeleton|loading-shimmer|shimmer)(?:\\s|$)/i.test(cls)) return true;
+    if (/(?:^|\\s)(?:cdk-visually-hidden|visually-hidden|sr-only|thought-container|thinking-indicator|model-thoughts|thinking-overlay|model-response-label-announcer|response-container-header|response-container-header-processing-state|response-container-footer|response-footer|hotline-card-live-region|response-header|speaker-label|avatar|action-buttons|skeleton|loading-shimmer|shimmer)(?:\\s|$)/i.test(cls)) return true;
     try {
       const st = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
       if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return true;
@@ -116,6 +121,10 @@ export function buildPollStateJs(runMarker = '') {
   };
   const collectEffectiveText = (root) => {
     if (!root) return { text: '', blockCount: 0 };
+    const preferred = (typeof root.querySelector === 'function')
+      ? root.querySelector('model-response-content')
+      : null;
+    const targetRoot = preferred || root;
     const chunks = [];
     const blockTags = new Set(['p', 'li', 'pre', 'table', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'mjx-container']);
     let blockCount = 0;
@@ -143,11 +152,11 @@ export function buildPollStateJs(runMarker = '') {
       }
       for (let i = 0; i < children.length; i++) walk(children[i]);
     };
-    const rootChildren = root.childNodes || [];
+    const rootChildren = targetRoot.childNodes || [];
     if (rootChildren.length > 0) {
-      walk(root);
+      walk(targetRoot);
     } else {
-      const raw = String(root.textContent || '').trim();
+      const raw = String(targetRoot.textContent || '').trim();
       if (raw) chunks.push(raw);
     }
     return {
@@ -155,7 +164,7 @@ export function buildPollStateJs(runMarker = '') {
       blockCount,
     };
   };
-  // 独立第二路只读对照信号：不复用上述主正文块/排除选择器
+  // 独立第二路只读对照信号：不复用上述主正文块/排除选择器，但排除思考叠层
   const collectAltSignal = (root) => {
     if (!root) return { altVisibleTextLen: 0, altBlockCount: 0 };
     let altLen = 0;
@@ -165,6 +174,7 @@ export function buildPollStateJs(runMarker = '') {
       for (let i = 0; i < nodes.length; i++) {
         const n = nodes[i];
         if (!isVisible(n)) continue;
+        if (typeof n.closest === 'function' && n.closest('thinking-overlay, model-thoughts, .thought-container')) continue;
         const t = stripLeadingRoleLabel(n.innerText !== undefined ? n.innerText : (n.textContent || ''));
         if (t.length > altLen) altLen = t.length;
         if (t.length >= 4) altBlocks += 1;
@@ -233,9 +243,14 @@ export function buildPollStateJs(runMarker = '') {
   const pageUrl = location.origin + location.pathname;
   const responseShell = Boolean(targetResp);
   const shellOnly = responseShell && effectiveTextLen === 0;
+  const thinkingEl = (targetResp && typeof targetResp.querySelector === 'function')
+    ? targetResp.querySelector('thinking-overlay')
+    : null;
+  const thinkingActive = Boolean(thinkingEl && String(thinkingEl.textContent || '').trim().length > 0);
   return {
     ready: Boolean(!stopBtn && copyBtns.length > 0 && effectiveTextLen > 0),
     stopVisible: Boolean(stopBtn),
+    thinkingActive,
     responseCount: responses.length,
     responseShell,
     shellOnly,

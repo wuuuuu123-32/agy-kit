@@ -454,3 +454,55 @@ test('T08) 异步提交与观测解耦：u03 准备/提交慢阻塞 250ms 期间
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('T11) thinking-overlay 38 字符思考叠层与角色播报节点不误报首字；model-response-content 有正文后才触发 first_text_ms', () => {
+  const thinkingOverlay = makeMockEl({ tag: 'THINKING-OVERLAY', text: 'Analyzing Depth-First Search request..' });
+  const announcer = makeMockEl({ tag: 'DIV', className: 'model-response-label-announcer', text: 'Gemini said' });
+  const emptyContent = makeMockEl({ tag: 'MODEL-RESPONSE-CONTENT', text: '' });
+  const thinkingResp = makeMockEl({
+    tag: 'MODEL-RESPONSE',
+    children: [thinkingOverlay, announcer, emptyContent],
+  });
+  thinkingResp.querySelector = (sel) => {
+    if (sel === 'thinking-overlay') return thinkingOverlay;
+    if (sel === 'model-response-content') return emptyContent;
+    return null;
+  };
+  const altThoughtNode = makeMockEl({ tag: 'DIV', className: 'markdown', text: 'Analyzing Depth-First Search request..' });
+  altThoughtNode.closest = (sel) => (/thinking-overlay/i.test(sel) ? thinkingOverlay : null);
+
+  const rThinking = runPollInVm({
+    respEl: thinkingResp,
+    stopVisible: true,
+    copyBtnCount: 0,
+    altNodes: [altThoughtNode],
+  });
+  assert.equal(rThinking.thinkingActive, true);
+  assert.equal(rThinking.effectiveTextLen, 0);
+  assert.equal(rThinking.shellOnly, true);
+  assert.equal(rThinking.altVisibleTextLen, 0);
+  assert.equal(rThinking.ready, false);
+
+  const st = createProgressState({ nowMs: 0, firstTextTimeoutMs: 180000, stallTimeoutMs: 90000 });
+  const s1 = stepProgressState(st, rThinking, { nowMs: 37000 });
+  assert.equal(s1.first_text_ms, null);
+  assert.equal(s1.last_confirmed_stage, 'accepted');
+  assert.equal(s1.detail_reason, DETAIL_REASONS.EMPTY_RESPONSE_SHELL);
+
+  // model-response-content 出现真实正文后才触发 first_text_ms
+  const filledContent = makeMockEl({ tag: 'MODEL-RESPONSE-CONTENT', text: '## 核心思想\n深度优先搜索沿着一条路径走到底。' });
+  const filledResp = makeMockEl({
+    tag: 'MODEL-RESPONSE',
+    children: [thinkingOverlay, announcer, filledContent],
+  });
+  filledResp.querySelector = (sel) => {
+    if (sel === 'thinking-overlay') return thinkingOverlay;
+    if (sel === 'model-response-content') return filledContent;
+    return null;
+  };
+  const rFilled = runPollInVm({ respEl: filledResp, stopVisible: true, copyBtnCount: 0 });
+  assert.ok(rFilled.effectiveTextLen > 10);
+  const s2 = stepProgressState(st, rFilled, { nowMs: 91000 });
+  assert.equal(s2.first_text_ms, 91000);
+  assert.equal(s2.last_confirmed_stage, 'generating');
+});
