@@ -4,10 +4,17 @@ description: 预计新增合计 ≥8000 字独立长稿/多日讲义初稿、大
 ---
 `prepare-web.mjs` 会复用干净 `/app?hl=en` 首页或新开专用空白标签页，不覆盖旧对话；禁止 `--detach`、自动点击权限卡或盲目重复派单。High 保留复杂推导与验收；短稿、急用与局部改动直接本地处理。
 
-### 桌面任务（实验）
+### 方案 1 默认主通道：Gemini Desktop 文件夹接力（v1.9.4，零弹窗）
 
-遇到原生 Office（`.docx`/`.xlsx`）或需要 Gemini App 本地文件夹整理的任务时，Agent 应自发使用 CLI 的 `--backend desktop`（无需用户口头点名），前提是允许云端处理。专用空目录由 AGY_DESKTOP_ROOT 指定，命名 agy-desktop-加至少四位唯一英文或数字后缀。仅指定必要的 --context-file。禁止挂载项目根、台账或敏感材料。Office 可能经 Drive。--local-only 拒绝所有云路径。
-默认 never。awaiting_user 表示已备好材料、未发送。不要擅自设置 AGY_DESKTOP_UI、唤起窗口、点击授权、改走网页或重复派单。用 wait <job_id> 或 status 按原工作区复查；artifact_verified 仍需人工或 High 内容复核。
+实测无头 Gemini Web 存在服务端静默挂起（`processSession` 200 OK 后长期无正文），自 `v1.9.4` 起 **`--backend auto` 在已配置 `AGY_DESKTOP_ROOT` 时默认走 Gemini Windows 桌面端文件夹接力**（直接复用已有订阅、零额外 API 费用、零前台弹窗抢焦点）。
+
+- **根目录规范**：必须使用非隐藏独立目录且优先放 **E 盘**（如 `E:\agy-desktop-relay01`，避开 C 盘空间与 `.gemini` 隐藏父目录；命名 `^agy-desktop-[a-z0-9_-]{4,}$`）。禁止挂载工作区、台账或敏感材料。
+- **单任务与多单元批量（1–12 单元，混合 `md`/`docx`/`xlsx`）**：
+  - 单任务：`gemlatch-cli.mjs delegate --backend desktop --workdir <dir> --prompt-file <txt> --out <目标路径> [--min-chars N] [--required-section 标题]`
+  - 批量：`gemlatch-cli.mjs batch plan --backend desktop --spec <json> --workdir <dir>`（输出一键触发句 `trigger_text`）→ 用户空闲时粘贴至 Gemini Desktop → `batch run|status|resume --backend desktop --job <job_id>`。
+- **预检与复制触发句**：`gemlatch-cli.mjs relay doctor`、`relay copy --job <job_id>`、`relay observe --job <job_id>`。
+- **验收与自动清理**：多采样稳定性（`md` 3s / Office 5s）+ Markdown/LaTeX/OOXML 双层验收 + 跨卷同目录临时文件原子回写（保留 `.bak`、发现目标被手动修改则拒覆盖 `destination_modified_conflict`）。全部单元 `verified` 且已回写/已读取后**自动清理 `relay-<job_id>` 子目录**（加 `--keep-relay` 可保留）。部分失败自动生成仅含失败单元的 `brief-resume-a<n>.txt`，绝不重跑已通过单元。
+- **硬红线**：默认 `never` / v2 下**严禁**调用 `dispatch-desktop.ps1`、严禁激活窗口或操作 UIA、严禁在 Desktop 等待超时后静默回退无头 Web。
 
 ### 原生任务接力优先
 

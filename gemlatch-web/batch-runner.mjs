@@ -26,6 +26,10 @@ import {
   resolveStageBudgets,
   stepProgressState,
 } from './progress-state.mjs';
+import {
+  canEnterWebCircuit,
+  recordWebCircuitOutcome,
+} from './web-circuit.mjs';
 import { cleanupChatById } from './cleanup-chat.mjs';
 import { evaluateRecoveryProbe, selectRecoveryTab } from './recover-chat.mjs';
 import { BUILD_AUTH_PROBE_JS, evaluateAuthState } from './web-auth.mjs';
@@ -331,10 +335,24 @@ export async function runBatchExecutor({
   stallTimeoutMs = 0,
   pollIntervalMs = 1000,
   stopFile = '',
+  circuitFile = '',
   deps = null,
 } = {}) {
   const absLedger = resolve(ledgerPath);
   const absWorkdir = resolve(workdir);
+  if (circuitFile) {
+    const gate = canEnterWebCircuit(circuitFile);
+    if (!gate.allowed) {
+      return {
+        ok: false,
+        exit_code: 42,
+        status: 'web_circuit_open',
+        reason: gate.reason,
+        last_reason: gate.last_reason,
+        retry_after_ms: gate.retry_after_ms,
+      };
+    }
+  }
   const ledger = loadBatchLedger(absLedger);
   const cap = Math.min(4, Math.max(1, Number(concurrency) || Number(ledger.concurrency) || 1));
   ledger.concurrency = cap;
@@ -721,6 +739,13 @@ export async function runBatchExecutor({
         }
 
         if (step.action === 'fail') {
+          if (circuitFile) {
+            recordWebCircuitOutcome(circuitFile, {
+              ok: false,
+              reason: step.reason || 'no_progress_timeout',
+              detailReason: step.detail_reason || '',
+            });
+          }
           recordUnitOutcome(ledger, u.unit_id, {
             stage: 'needs_review',
             status: 'needs_review',
@@ -814,6 +839,9 @@ export async function runBatchExecutor({
             last_reason: '',
             detail_reason: '',
           });
+          if (circuitFile) {
+            recordWebCircuitOutcome(circuitFile, { ok: true });
+          }
           unitCharMap.set(u.unit_id, check.chars);
           if (u.is_pilot && pilotMs === null) {
             pilotDoneAt = verifiedNow;

@@ -733,8 +733,11 @@ function scanInstallDrift(configDir, resolvedRepo) {
     'skills/gemlatch-web/scripts/batch-runner.mjs',
     'skills/gemlatch-web/scripts/run-background-batch.ps1',
     'skills/gemlatch-web/scripts/web-auth.mjs',
+    'skills/gemlatch-web/scripts/web-circuit.mjs',
     'skills/gemlatch-web/scripts/recover-chat.mjs',
     'skills/gemlatch-web/scripts/batch-ledger.mjs',
+    'skills/gemlatch-web/scripts/desktop-relay.mjs',
+    'skills/gemlatch-web/scripts/diagnose-ttft.mjs',
   ];
   const missingRequired = requiredModules.filter((rel) => !existsSync(join(configDir, rel)));
   if (!manifest || !manifest.files || typeof manifest.files !== 'object') {

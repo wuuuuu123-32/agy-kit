@@ -11,28 +11,34 @@ function check(ok, message) { if (!ok) throw Error(message); }
 
 export function route(o) {
   check(!o.localOnly,'local_only 禁止云端派单');
-  const backend = o.backend ?? (process.env.AGY_DESKTOP_UI==='relay' || o.foregroundPolicy==='relay'?'desktop':'web');
+  const hasDesktopRoot = Boolean(process.env.AGY_DESKTOP_ROOT && String(process.env.AGY_DESKTOP_ROOT).trim());
+  const relayEnv = process.env.AGY_DESKTOP_UI==='relay' || o.foregroundPolicy==='relay';
+  const backend = o.backend ?? (relayEnv?'desktop':'web');
   const policy = o.foregroundPolicy ?? 'never';
   check(['web','background','auto','desktop'].includes(backend) && ['never','relay','isolated','active_only','idle_only','allow'].includes(policy),'无效的后端或前台策略');
   check(formats.includes(o.outputType ?? 'md'),'不支持该交付类型');
   const office = ['docx','xlsx'].includes(o.outputType);
   if(policy==='relay') check(['desktop','auto'].includes(backend),'relay 仅支持原生桌面');
   const queued=policy==='relay' || (!o.foregroundPolicy && process.env.AGY_DESKTOP_UI==='relay');
-  const inline = !queued && backend==='auto' && !office && !o.contextFiles?.length && !o.template &&
+  const webOnly = Boolean(o.tasks || o.tasksFile || o.mode==='swarm' || o.template==='recon' || o.allowTextSentinel || o.webModel);
+
+  // v1.9.4 方案 1：--backend auto 且已配置独立 AGY_DESKTOP_ROOT 时，默认走 Desktop 文件夹接力主通道。
+  const autoDesktop = backend==='auto' && !webOnly && hasDesktopRoot;
+  const inline = !queued && !autoDesktop && backend==='auto' && !office && !o.contextFiles?.length && !o.template &&
     !o.tasks && !o.tasksFile && (!o.mode || o.mode==='single') && !o.allowTextSentinel;
   if(backend==='background' || inline){
     check(!office && !o.tasks && !o.tasksFile && (!o.mode||o.mode==='single'),'后台直发仅支持单路文本');
     return 'background';
   }
-  const desktop = backend === 'desktop' || (backend === 'auto' && (queued || !o.tasks && o.mode !== 'swarm' &&
-    process.env.AGY_DESKTOP_ROOT && (office || (policy==='isolated' && o.contextFiles?.length >= 2))));
+  const desktop = backend === 'desktop' || (backend === 'auto' && (queued || autoDesktop || (!o.tasks && o.mode !== 'swarm' &&
+    hasDesktopRoot && (office || (policy==='isolated' && o.contextFiles?.length >= 2)))));
   if (!desktop) {
     check(!office,'指定格式或模型需要可用的桌面后端');
     return 'web';
   }
-  check(!o.tasks && (!o.mode || o.mode==='single') && !o.tasksFile && !o.outFile &&
-    !o.webModel && !o.minChars && !o.requiredSection?.length && !o.allowTextSentinel &&
-    (!o.maxParallel || o.maxParallel===1),'桌面仅支持单任务、独立输出目录，不能混用网页参数');
+  check(!o.tasks && (!o.mode || o.mode==='single') && !o.tasksFile &&
+    !o.webModel && !o.allowTextSentinel &&
+    (!o.maxParallel || o.maxParallel===1),'桌面仅支持单任务/独立批量接力，不能混用网页专属参数');
   check(['auto','Helium','氦','Neon','Carbon'].includes(o.model ?? 'Neon'),'不支持该模型');
   return 'desktop';
 }
@@ -123,15 +129,20 @@ export function isolatedControl(action) {
   return {ok,status:ok?r.stdout.trim():r.status===16?'instance_or_lock_busy':'isolation_unavailable'};
 }
 export function sendDesktop(meta) {
-  // 仅本机进程环境能放开窗口操作，模型传参不能独自解除静默。
-  if(meta.foreground_policy==='never' || process.env.AGY_DESKTOP_UI !== meta.foreground_policy)
+  // v1.9.4 硬约束：方案 1 / v2 或默认 never 严禁调用任何 UIA 或弹出窗口，始终返回 awaiting_user。
+  if (meta?.schema === 'agy.desktop.job.v2' || meta.foreground_policy === 'never') {
     return 'awaiting_user';
-  if(meta.foreground_policy==='relay') return publishRelay(meta);
-  const model=meta.model_sticky?'KeepLight':meta.model==='Helium'?'氦':meta.model;
-  const args=[meta.job_id,dirname(meta.handoff_dir),model,meta.foreground_policy];
-  const r=meta.foreground_policy==='isolated'?privateHost('dispatch',args):ps('dispatch-desktop.ps1',args);
-  return r.status===0 && r.stdout.trim()==='SENT'?'submitted':
-    r.status===17?'not_idle':r.status===16?'busy':r.status===18?'not_ready':'send_unknown';
+  }
+  // 仅本机进程环境显式允许时才走旧版实验通道，模型传参不能独自解除静默。
+  if (process.env.AGY_DESKTOP_UI !== meta.foreground_policy) {
+    return 'awaiting_user';
+  }
+  if (meta.foreground_policy === 'relay') return publishRelay(meta);
+  const model = meta.model_sticky ? 'KeepLight' : meta.model === 'Helium' ? '氦' : meta.model;
+  const args = [meta.job_id, dirname(meta.handoff_dir), model, meta.foreground_policy];
+  const r = meta.foreground_policy === 'isolated' ? privateHost('dispatch', args) : ps('dispatch-desktop.ps1', args);
+  return r.status === 0 && r.stdout.trim() === 'SENT' ? 'submitted' :
+    r.status === 17 ? 'not_idle' : r.status === 16 ? 'busy' : r.status === 18 ? 'not_ready' : 'send_unknown';
 }
 
 // 监听本单目录和接力停止标记。事件可能丢失，到期再做最后一次检查。

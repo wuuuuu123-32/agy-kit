@@ -15,6 +15,35 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const HOME_RE = /^https:\/\/gemini\.google\.com\/app\/?(?:[?].*)?$/;
 const CLEAN_EN_RE = /^https:\/\/gemini\.google\.com\/app(\?hl=en)?\/?$/;
 const LOGIN_HINT = '专用 Chrome 配置未登录，请在终端执行 gemlatch-cli.mjs auth-open --confirm-ui 手动登录后重试';
+const VALID_THINKING_POLICIES = new Set(['high', 'medium', 'low', 'auto', 'preserve']);
+
+export function resolveThinkingPolicy(raw = 'high') {
+  const val = raw === undefined || raw === null || String(raw).trim() === ''
+    ? 'high'
+    : String(raw).trim().toLowerCase();
+  if (!VALID_THINKING_POLICIES.has(val)) {
+    throw new Error(`invalid_thinking_policy:${val}`);
+  }
+  return val;
+}
+
+export function normalizeModelButtonText(label = '') {
+  return String(label || '')
+    .replace(/(Gemini)(Hydrogen|Helium|Neon|Carbon)/ig, '$1 $2')
+    .replace(/(Hydrogen|Neon|Helium|Carbon)(High|Low|Medium|Auto)\b/ig, '$1 $2')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function parseButtonThinking(btnText = '') {
+  const normalized = normalizeModelButtonText(btnText);
+  const hits = [];
+  if (/\bHigh\b/i.test(normalized)) hits.push('high');
+  if (/\bMedium\b/i.test(normalized)) hits.push('medium');
+  if (/\bLow\b/i.test(normalized)) hits.push('low');
+  if (/\bAuto\b/i.test(normalized)) hits.push('auto');
+  return hits.length === 1 ? hits[0] : null;
+}
 
 export function detectLoginBarrier(menuItems = [], target = '', pageInfo = {}) {
   return evaluateAuthState(pageInfo, menuItems, target);
@@ -32,11 +61,13 @@ async function openNewGeminiTab(port) {
 }
 
 async function main() {
+  const prepareStart = Date.now();
   const args = process.argv.slice(2);
   let cdpPort = '9222';
   let timeoutMs = 35000;
   const arg = (k, d) => (args.includes(k) ? args[args.indexOf(k) + 1] : d);
   const requested = arg('--model', 'Neon');
+  const thinkingPolicy = resolveThinkingPolicy(arg('--thinking', 'high'));
   const plan =
     requested === 'KeepLight'
       ? { sticky: true, model: 'Neon' }
@@ -54,7 +85,7 @@ async function main() {
     if (args[i] === '--timeout-ms' && args[i + 1]) {
       timeoutMs = Math.max(5000, Number(args[i + 1]) || 35000);
       i++;
-    } else if (['--inputs', '--model', '--min-chars'].includes(args[i])) {
+    } else if (['--inputs', '--model', '--min-chars', '--thinking'].includes(args[i])) {
       i++;
     } else if (!args[i].startsWith('-') && /^\d+$/.test(args[i])) {
       cdpPort = args[i];
@@ -265,19 +296,51 @@ async function main() {
       process.exit(2);
     }
 
-    const normalize = (label) => label.replace(/(Neon|Helium|Carbon)(High|Low|Medium|Auto)\b/ig, '$1 $2');
+    const closeMenus = async () => {
+      for (let k = 0; k < 8; k++) {
+        const openCnt = await evalJs(`[...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].filter(e => e.getClientRects().length > 0).length`);
+        if (!openCnt) return true;
+        await evalJs(`(() => {
+          [...document.querySelectorAll('.cdk-overlay-backdrop')].forEach(b => { try { if (b.getClientRects().length > 0) b.click(); } catch {} });
+          const ev = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+          const target = document.activeElement || document.body;
+          if (target && typeof target.dispatchEvent === 'function') target.dispatchEvent(ev);
+          else if (typeof document.dispatchEvent === 'function') document.dispatchEvent(ev);
+        })()`);
+        await sleep(150);
+      }
+      return false;
+    };
+
+    const normalize = normalizeModelButtonText;
     btnText = normalize(btnText);
+    const thinkingBefore = parseButtonThinking(btnText);
     const target = plan.sticky && /\bHelium\b/i.test(btnText) ? 'Helium' : plan.model;
     const selected = new RegExp('\\b' + target + '\\b', 'i');
-    if (selected.test(btnText) && /\bHigh\b/i.test(btnText) && !/\b(Low|Medium|Auto)\b/i.test(btnText)) {
+    const levelLabel = thinkingPolicy === 'preserve' ? '' : (thinkingPolicy[0].toUpperCase() + thinkingPolicy.slice(1));
+    const alreadyTargetModel = selected.test(btnText);
+    const alreadyTargetThinking = thinkingPolicy === 'preserve' || thinkingBefore === thinkingPolicy;
+
+    if (alreadyTargetModel && alreadyTargetThinking) {
+      const thinkingStatus = thinkingPolicy === 'preserve'
+        ? 'PRESERVED'
+        : `ALREADY_${thinkingPolicy.toUpperCase()}`;
       console.log(JSON.stringify({
         ok: true,
         auth_state: 'authenticated',
         tab_id: tab.id,
         created_tab: createdTab,
         model: target,
-        high_confirmed: true,
-        thinking: 'ALREADY_HIGH',
+        high_confirmed: thinkingBefore === 'high',
+        thinking: thinkingStatus,
+        thinking_policy: thinkingPolicy,
+        thinking_requested: thinkingPolicy,
+        thinking_before: thinkingBefore,
+        thinking_after: thinkingBefore,
+        thinking_confirmed: thinkingBefore,
+        available_thinking_levels: [],
+        confirmation_status: thinkingPolicy === 'preserve' ? 'preserved' : 'confirmed',
+        prepare_ms: Date.now() - prepareStart,
         readiness,
         requested_model: requested,
         selected_model: target,
@@ -287,6 +350,7 @@ async function main() {
       }));
       return;
     }
+
     await evalJs(`(() => {
       const b = ${findBtnJs};
       if (b) b.click();
@@ -323,6 +387,49 @@ async function main() {
       process.exit(3);
     }
 
+    if (thinkingPolicy === 'preserve') {
+      await sleep(400);
+      await evalJs('document.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true})); document.body.click();');
+      const finalInfo = JSON.parse(
+        (await evalJs(`JSON.stringify({
+          lang: document.documentElement.lang || '',
+          btn: ((${findBtnJs}?.innerText)||'').trim()
+        })`)) || '{}'
+      );
+      const normFinalBtn = normalize(finalInfo.btn || '');
+      if (!selected.test(normFinalBtn)) {
+        console.log(JSON.stringify({ ok: false, reason: 'model_not_confirmed', btn: finalInfo.btn || '' }));
+        process.exit(3);
+      }
+      const thinkingAfter = parseButtonThinking(normFinalBtn);
+      console.log(JSON.stringify({
+        ok: true,
+        auth_state: 'authenticated',
+        tab_id: tab.id || '',
+        created_tab: createdTab,
+        model: target,
+        high_confirmed: thinkingAfter === 'high',
+        selection: modelChecked,
+        thinking: 'PRESERVED',
+        thinking_policy: 'preserve',
+        thinking_requested: 'preserve',
+        thinking_before: thinkingBefore,
+        thinking_after: thinkingAfter,
+        thinking_confirmed: thinkingAfter,
+        available_thinking_levels: [],
+        confirmation_status: 'preserved',
+        prepare_ms: Date.now() - prepareStart,
+        readiness,
+        requested_model: requested,
+        selected_model: target,
+        response_model: null,
+        verification_level: 'selection_only',
+        model_mismatch: null,
+        lang: finalInfo.lang || '',
+      }));
+      return;
+    }
+
     if (modelChecked === 'SWITCHED_MODEL') {
       await sleep(800);
       await evalJs(`(() => {
@@ -332,27 +439,52 @@ async function main() {
       await sleep(600);
     }
 
-    await evalJs(`(() => {
+    const openedThinking = await evalJs(`(() => {
       const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => /Thinking level/i.test(e.innerText||''));
-      if (el) el.click();
+      if (!el) return false;
+      el.click();
+      return true;
     })()`);
     await sleep(600);
 
-    const highRes = await evalJs(`(() => {
-      const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => e.getClientRects().length && /^High\\b/i.test((e.innerText||'').trim()));
+    const availableThinkingLevels = JSON.parse(
+      (await evalJs(`JSON.stringify([...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].filter(e => e.getClientRects().length > 0).map(e => (e.innerText||'').replace(/\\s+/g,' ').trim()).filter(t => /^(High|Medium|Low|Auto)\\b/i.test(t)))`)) || '[]'
+    );
+
+    if (!openedThinking && availableThinkingLevels.length === 0) {
+      console.log(JSON.stringify({
+        ok: false,
+        reason: 'thinking_option_missing',
+        target_thinking: thinkingPolicy,
+        available_thinking_levels: availableThinkingLevels,
+        prepare_ms: Date.now() - prepareStart,
+      }));
+      process.exit(3);
+    }
+
+    const levelReSrc = `^${levelLabel}\\b`;
+    const thinkingRes = await evalJs(`(() => {
+      const re = new RegExp(${JSON.stringify(levelReSrc)}, 'i');
+      const el = [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].find(e => e.getClientRects().length && re.test((e.innerText||'').trim()));
       if (!el) return 'MISSING';
       const c = el.getAttribute('aria-checked') || el.getAttribute('aria-selected') || '';
       if (c !== 'true') el.click();
-      return c === 'true' ? 'ALREADY_HIGH' : 'SWITCHED_HIGH';
+      return c === 'true' ? 'ALREADY_${thinkingPolicy.toUpperCase()}' : 'SWITCHED_${thinkingPolicy.toUpperCase()}';
     })()`);
 
-    if (highRes === 'MISSING') {
-      console.log(JSON.stringify({ ok: false, reason: 'model_option_missing', target: 'High' }));
+    if (thinkingRes === 'MISSING') {
+      console.log(JSON.stringify({
+        ok: false,
+        reason: 'thinking_option_missing',
+        target_thinking: thinkingPolicy,
+        available_thinking_levels: availableThinkingLevels,
+        prepare_ms: Date.now() - prepareStart,
+      }));
       process.exit(3);
     }
 
     await sleep(400);
-    await evalJs('document.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true})); document.body.click();');
+    await closeMenus();
 
     const finalInfo = JSON.parse(
       (await evalJs(`JSON.stringify({
@@ -361,31 +493,59 @@ async function main() {
       })`)) || '{}'
     );
 
-    if (!selected.test(normalize(finalInfo.btn || ''))) {
+    const normFinalBtn = normalize(finalInfo.btn || '');
+    if (!selected.test(normFinalBtn)) {
       console.log(JSON.stringify({ ok: false, reason: 'model_not_confirmed', btn: finalInfo.btn || '' }));
       process.exit(3);
     }
 
-    await evalJs(`(${findBtnJs})?.click()`);
-    await sleep(600);
-    await evalJs("Array.from(document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')).find(e=>/Thinking level/i.test(e.innerText))?.click()");
-    await sleep(600);
-    const highConfirmed = await evalJs("Array.from(document.querySelectorAll('[aria-checked=true],[aria-selected=true]')).some(e=>e.getClientRects().length && /^High\\b/i.test(e.innerText.trim()))");
-    await evalJs('document.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true})); document.body.click();');
-    if (!highConfirmed) {
-      console.log(JSON.stringify({ ok: false, reason: 'high_not_confirmed' }));
+    const menuOpenBefore = await evalJs(`[...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].filter(e => e.getClientRects().length > 0).length`);
+    if (!menuOpenBefore) {
+      await evalJs(`(${findBtnJs})?.click()`);
+      await sleep(700);
+    }
+    const levelVisibleBefore = await evalJs(`(() => {
+      const re = new RegExp(${JSON.stringify(levelReSrc)}, 'i');
+      return [...document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')].some(e => e.getClientRects().length > 0 && re.test((e.innerText||'').trim()));
+    })()`);
+    if (!levelVisibleBefore) {
+      await evalJs("Array.from(document.querySelectorAll('[role=menuitem],[role=option],[role=menuitemradio],.mat-mdc-menu-item')).find(e=>e.getClientRects().length && /Thinking level/i.test(e.innerText))?.click()");
+      await sleep(700);
+    }
+    const levelConfirmed = await evalJs(`(() => {
+      const re = new RegExp(${JSON.stringify(levelReSrc)}, 'i');
+      return Array.from(document.querySelectorAll('[aria-checked=true],[aria-selected=true]')).some(e => e.getClientRects().length && re.test((e.innerText||'').trim()));
+    })()`);
+    await closeMenus();
+    if (!levelConfirmed) {
+      console.log(JSON.stringify({
+        ok: false,
+        reason: thinkingPolicy === 'high' ? 'high_not_confirmed' : 'thinking_not_confirmed',
+        target_thinking: thinkingPolicy,
+        available_thinking_levels: availableThinkingLevels,
+        prepare_ms: Date.now() - prepareStart,
+      }));
       process.exit(3);
     }
 
+    const thinkingAfter = parseButtonThinking(normFinalBtn) || thinkingPolicy;
     console.log(JSON.stringify({
       ok: true,
       auth_state: 'authenticated',
       tab_id: tab.id || '',
       created_tab: createdTab,
       model: target,
-      high_confirmed: true,
+      high_confirmed: thinkingPolicy === 'high',
       selection: modelChecked,
-      thinking: highRes,
+      thinking: thinkingRes,
+      thinking_policy: thinkingPolicy,
+      thinking_requested: thinkingPolicy,
+      thinking_before: thinkingBefore,
+      thinking_after: thinkingAfter,
+      thinking_confirmed: thinkingPolicy,
+      available_thinking_levels: availableThinkingLevels,
+      confirmation_status: 'confirmed',
+      prepare_ms: Date.now() - prepareStart,
       readiness,
       requested_model: requested,
       selected_model: target,

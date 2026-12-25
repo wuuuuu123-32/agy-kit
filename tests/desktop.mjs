@@ -20,11 +20,21 @@ test.after(()=>rmSync(tmp,{recursive:true,force:true,maxRetries:3}));
 const opts={backend:'desktop',workdir,jobsDir,prompt:'仅测试材料甲'};
 test('默认保留网页，隐私禁止优先于两种后端',()=>{
   assert.equal(route({}),'web');
-  assert.equal(route({backend:'auto',prompt:'sample'}),'background');
-  for(const extra of [{template:'recon'},{mode:'swarm'},{allowTextSentinel:true},{contextFiles:['a.md']}])
+  // v1.9.4 方案 1：已配置 AGY_DESKTOP_ROOT 时，auto 默认路由至 desktop 主通道；未配置时回退 background/web。
+  assert.equal(route({backend:'auto',prompt:'sample'}),'desktop');
+  const savedRoot = process.env.AGY_DESKTOP_ROOT;
+  try {
+    delete process.env.AGY_DESKTOP_ROOT;
+    assert.equal(route({backend:'auto',prompt:'sample'}),'background');
+    assert.equal(route({backend:'auto',contextFiles:['a.md']}),'web');
+    assert.equal(route({backend:'auto',contextFiles:['a.md','b.md']}),'web');
+  } finally {
+    process.env.AGY_DESKTOP_ROOT = savedRoot;
+  }
+  for(const extra of [{template:'recon'},{mode:'swarm'},{allowTextSentinel:true}])
     assert.equal(route({backend:'auto',...extra}),'web');
   assert.equal(route({backend:'auto',outputType:'xlsx'}),'desktop');
-  assert.equal(route({backend:'auto',contextFiles:['a.md','b.md']}),'web');
+  assert.equal(route({backend:'auto',contextFiles:['a.md','b.md']}),'desktop');
   assert.equal(route({backend:'desktop',contextFiles:['a.md','b.md']}),'desktop');
   for(const backend of ['auto','web','desktop','background']) assert.throws(()=>runDelegate({...opts,backend,localOnly:true}));
   for(const p of ['../x.md','config.json','.env','notes/x.txt','x.txt:stream.txt']) {

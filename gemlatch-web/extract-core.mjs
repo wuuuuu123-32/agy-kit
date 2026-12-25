@@ -1,4 +1,5 @@
 // 提取、校验与原子交付共享核心模块（零外部依赖，供单路提取器与批量执行器复用）。
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -374,8 +375,69 @@ export const BUILD_CLIPBOARD_EXTRACT_JS = `(async () => {
   };
 })()`;
 
-// Markdown 结构完整性检查：检测未闭合代码围栏、截断占位符与缺失章节/引用。
-export function checkMarkdownIntegrity(body, { requiredSections = [], expectedRefs = [] } = {}) {
+// 轻量 LaTeX 结构完整性校验：剥离代码围栏、行内代码与转义符，保守处理单 $ 金额。
+export function checkLatexIntegrity(body) {
+  let src = String(body || '');
+  // 移除围栏代码块与行内代码
+  src = src.replace(/^\s*```[\s\S]*?^\s*```\s*$/gm, '');
+  src = src.replace(/`[^`\r\n]*`/g, '');
+  // 移除双反斜杠与转义美元/括号，避免误判
+  src = src.replace(/\\\\/g, '').replace(/\\\$/g, '');
+
+  const errors = [];
+  const warnings = [];
+
+  const displayDollarCount = (src.match(/\$\$/g) || []).length;
+  if (displayDollarCount % 2 !== 0) {
+    errors.push('unclosed_display_dollar');
+  }
+  const openBracket = (src.match(/\\\[/g) || []).length;
+  const closeBracket = (src.match(/\\\]/g) || []).length;
+  if (openBracket !== closeBracket) {
+    errors.push(`unbalanced_bracket_math:${openBracket}:${closeBracket}`);
+  }
+  const openParen = (src.match(/\\\(/g) || []).length;
+  const closeParen = (src.match(/\\\)/g) || []).length;
+  if (openParen !== closeParen) {
+    errors.push(`unbalanced_paren_math:${openParen}:${closeParen}`);
+  }
+
+  // \begin{env} ... \end{env} 配对栈校验
+  const envStack = [];
+  const envRe = /\\(begin|end)\{([a-zA-Z*]+)\}/g;
+  let m;
+  while ((m = envRe.exec(src)) !== null) {
+    const kind = m[1];
+    const name = m[2];
+    if (kind === 'begin') {
+      envStack.push(name);
+    } else {
+      const top = envStack.pop();
+      if (top !== name) {
+        errors.push(`mismatched_latex_env:${top || 'none'}:${name}`);
+      }
+    }
+  }
+  if (envStack.length > 0) {
+    errors.push(`unclosed_latex_env:${envStack.join(',')}`);
+  }
+
+  // 单 $ 仅做保守告警（避免把价格 $100 和 $200 误报为硬错）
+  const noDisplay = src.replace(/\$\$[\s\S]*?\$\$/g, '');
+  const singleDollars = (noDisplay.match(/\$(?!\d+(?:[.,]\d+)?(?:\s|$|[,.;:!?)]))/g) || []).length;
+  if (singleDollars % 2 !== 0) {
+    warnings.push('odd_inline_dollar_suspect');
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+  };
+}
+
+// Markdown 结构完整性检查：检测未闭合代码围栏、截断占位符、缺失章节/引用及可选 LaTeX 配对。
+export function checkMarkdownIntegrity(body, { requiredSections = [], expectedRefs = [], checkLatex = false } = {}) {
   const text = String(body || '');
   const missingSections = [];
   for (const sec of requiredSections || []) {
@@ -388,12 +450,15 @@ export function checkMarkdownIntegrity(body, { requiredSections = [], expectedRe
   const fenceMatches = text.match(/^\s*```/gm);
   const unclosedCodeFence = fenceMatches ? (fenceMatches.length % 2 !== 0) : false;
   const truncated = /\[summary truncated\]/i.test(text);
+  const latex = checkLatex ? checkLatexIntegrity(text) : { ok: true, errors: [], warnings: [] };
   return {
-    ok: missingSections.length === 0 && brokenRefs.length === 0 && !unclosedCodeFence && !truncated,
+    ok: missingSections.length === 0 && brokenRefs.length === 0 && !unclosedCodeFence && !truncated && latex.ok,
     missing_sections: missingSections,
     broken_refs: brokenRefs,
     unclosed_code_fence: unclosedCodeFence,
     truncated,
+    latex_errors: latex.errors,
+    latex_warnings: latex.warnings,
   };
 }
 
@@ -452,15 +517,97 @@ export function validateExtractedMarkdown(rawText, {
   };
 }
 
-// 仅在校验通过后原子替换正式成品，并保留旧成品 .bak 备份。
-export function atomicPromoteFile(candidatePath, finalPath) {
+function sha256Buffer(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function sleepSyncMs(ms) {
+  const n = Math.max(0, Math.floor(Number(ms) || 0));
+  if (n > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, n);
+}
+
+// 跨卷安全的原子替换：先检查目标文件冲突，再写入目标同目录临时文件并校验 SHA-256，最后同卷 rename 并保留 .bak 备份。
+export function atomicPromoteFile(candidatePath, finalPath, {
+  expectedDestSha256 = null,
+  keepCandidate = false,
+} = {}) {
   const src = path.resolve(candidatePath);
   const dst = path.resolve(finalPath);
+  const srcBuf = fs.readFileSync(src);
+  const srcSha256 = sha256Buffer(srcBuf);
+
   fs.mkdirSync(path.dirname(dst), { recursive: true });
-  const bakPath = `${dst}.bak`;
-  if (fs.existsSync(dst)) {
-    fs.copyFileSync(dst, bakPath);
+  const dstExists = fs.existsSync(dst);
+  if (expectedDestSha256 !== null && expectedDestSha256 !== undefined) {
+    if (expectedDestSha256 === '') {
+      if (dstExists) {
+        const err = new Error('destination_modified_conflict');
+        err.code = 'destination_modified_conflict';
+        throw err;
+      }
+    } else if (!dstExists) {
+      const err = new Error('destination_modified_conflict');
+      err.code = 'destination_modified_conflict';
+      throw err;
+    } else {
+      const curSha = sha256Buffer(fs.readFileSync(dst));
+      if (curSha !== String(expectedDestSha256).toLowerCase()) {
+        const err = new Error('destination_modified_conflict');
+        err.code = 'destination_modified_conflict';
+        throw err;
+      }
+    }
   }
-  fs.renameSync(src, dst);
-  return { promoted: true, final_path: dst, backup_path: fs.existsSync(bakPath) ? bakPath : '' };
+
+  const bakPath = `${dst}.bak`;
+  const tmpName = `.${path.basename(dst)}.agy-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const tmpPath = path.join(path.dirname(dst), tmpName);
+  try {
+    fs.writeFileSync(tmpPath, srcBuf);
+    const tmpSha = sha256Buffer(fs.readFileSync(tmpPath));
+    if (tmpSha !== srcSha256) {
+      const err = new Error('staging_hash_mismatch');
+      err.code = 'staging_hash_mismatch';
+      throw err;
+    }
+    if (dstExists) {
+      fs.copyFileSync(dst, bakPath);
+    }
+    const backoffs = [0, 300, 1000, 2000];
+    let lastErr = null;
+    for (let i = 0; i < backoffs.length; i++) {
+      if (backoffs[i] > 0) sleepSyncMs(backoffs[i]);
+      try {
+        fs.renameSync(tmpPath, dst);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (lastErr) {
+      const err = new Error('destination_locked');
+      err.code = 'destination_locked';
+      throw err;
+    }
+  } catch (err) {
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+
+  if (!keepCandidate && src !== dst) {
+    try { if (fs.existsSync(src)) fs.unlinkSync(src); } catch {}
+  }
+
+  return {
+    promoted: true,
+    final_path: dst,
+    backup_path: fs.existsSync(bakPath) ? bakPath : '',
+    sha256: srcSha256,
+    bytes: srcBuf.length,
+  };
 }
