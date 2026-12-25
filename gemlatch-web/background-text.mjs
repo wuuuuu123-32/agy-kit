@@ -39,7 +39,10 @@ function emit(payload, exitCode = 0) {
 }
 
 async function submit() {
-  const [port, id, file, budget, runMarkerArg] = process.argv.slice(2);
+  const rawArgs = process.argv.slice(2);
+  const allowPendingUrl = rawArgs.includes('--allow-pending-url');
+  const posArgs = rawArgs.filter((a) => a !== '--allow-pending-url');
+  const [port, id, file, budget, runMarkerArg] = posArgs;
   const runMarker = String(runMarkerArg || '').trim();
   const deadline = Date.now() + Number(budget);
   const tabs = await (await fetch('http://127.0.0.1:' + Number(port) + '/json/list', { signal: AbortSignal.timeout(4000) })).json();
@@ -116,6 +119,7 @@ async function submit() {
       const clickState = await evaluate(`(()=>{const e=${EDITOR_SELECTOR_JS};const b=${SEND_BUTTON_SELECTOR_JS};if(!e)return {clicked:false,reason:'editor_lost'};if(location.pathname!=='/app')return {clicked:false,reason:'tab_navigated_before_send'};if(e.innerText.replace(/\\s+/g,' ').trim()!==${JSON.stringify(expected)})return {clicked:false,reason:'editor_text_mismatch'};if(b.length!==1)return {clicked:false,reason:b.length===0?'send_button_not_ready':'send_button_ambiguous'};b[0].click();return {clicked:true,reason:'ok'}})()`);
       if (clickState?.clicked) {
         clicked = true;
+        const clickedAt = Date.now();
         while (Date.now() < deadline) {
           await delay(350);
           const url = await evaluate('location.origin+location.pathname');
@@ -133,6 +137,22 @@ async function submit() {
               user_turn_verified: Boolean(userTurnVerified),
             }, 0);
             return;
+          }
+          // 高思考模型在 /app 下已受理请求时可能延迟更新 URL；仅在显式开启 --allow-pending-url 且已核验 runMarker 时先放行并发。
+          if (allowPendingUrl && runMarker && Date.now() - clickedAt >= 3000) {
+            const pendingState = await evaluate(`(()=>{const isHome=location.pathname==='/app';const q=[...document.querySelectorAll('user-query')];const markerOk=q.some(el=>(el.innerText||'').includes(${JSON.stringify(runMarker)}));const e=${EDITOR_SELECTOR_JS};const editorEmpty=!e||!(e.innerText||'').trim();const stopVisible=[...document.querySelectorAll('button[aria-label*="Stop" i],button[aria-label*="停止"],button[data-test-id="stop-button"]')].some(b=>{const r=b.getBoundingClientRect();return r.width>0&&r.height>0;});return {isHome,markerOk,editorEmpty,stopVisible};})()`).catch(() => null);
+            if (pendingState?.isHome && pendingState?.markerOk && (pendingState?.editorEmpty || pendingState?.stopVisible)) {
+              emit({
+                ok: true,
+                status: 'sent',
+                stage: 'accepted',
+                chat_url: '',
+                chat_url_pending: true,
+                clicked: true,
+                user_turn_verified: true,
+              }, 0);
+              return;
+            }
           }
         }
         emit({
@@ -180,7 +200,8 @@ async function submit() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const budgetMs = Number(process.argv[5]) || 60000;
+  const cleanArgs = process.argv.slice(2).filter((a) => a !== '--allow-pending-url');
+  const budgetMs = Number(cleanArgs[3]) || 60000;
   setTimeout(() => {
     emit({ ok: false, status: 'send_unknown', stage: 'send_unknown', reason: 'background_submit_watchdog', clicked: null }, 19);
     process.exit(19);

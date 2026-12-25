@@ -85,9 +85,22 @@ function createRealDeps({ cdpPort, workdir, webModel = 'auto' }) {
 
   const findExactTab = async (unit) => {
     const tabs = await listTabs();
-    const sel = selectRecoveryTab({ tabs, targetId: unit.target_id, chatUrl: unit.chat_url });
-    if (sel.action === 'use_tab' && sel.tab) return { ok: true, tab: sel.tab };
-    return { ok: false, reason: sel.reason || 'no_gemini_tab' };
+    if (!unit.chat_url && unit.target_id) {
+      const exact = tabs.filter((t) =>
+        t.id === unit.target_id &&
+        /^https:\/\/gemini\.google\.com\/app(?:\/[0-9a-f]{12,32})?\/?(?:[?#].*)?$/i.test(String(t.url || ''))
+      );
+      if (exact.length === 1) return { ok: true, tab: exact[0] };
+      return { ok: false, reason: exact.length > 1 ? 'duplicate_gemini_tab' : 'no_gemini_tab' };
+    }
+    const sel = selectRecoveryTab(tabs, { chatUrl: unit.chat_url, targetId: unit.target_id });
+    if ((sel.mode === 'matched_target' || sel.mode === 'matched_url') && sel.tab) {
+      return { ok: true, tab: sel.tab };
+    }
+    const reason = sel.mode === 'ambiguous'
+      ? 'duplicate_gemini_tab'
+      : (sel.mode === 'invalid_url' ? 'invalid_chat_url' : 'no_gemini_tab');
+    return { ok: false, reason };
   };
 
   return {
@@ -101,7 +114,7 @@ function createRealDeps({ cdpPort, workdir, webModel = 'auto' }) {
         input: fullPrompt,
         encoding: 'utf8',
         windowsHide: true,
-        timeout: 45000,
+        timeout: 60000,
       });
       const last = String(proc.stdout || '').trim().split(/\r?\n/).pop() || '';
       let parsed = null;
@@ -121,17 +134,18 @@ function createRealDeps({ cdpPort, workdir, webModel = 'auto' }) {
       try {
         const proc = spawnSync(
           process.execPath,
-          [submitScript, String(cdpPort), targetId, pFile, '60000', runId],
-          { encoding: 'utf8', windowsHide: true, timeout: 70000 }
+          [submitScript, String(cdpPort), targetId, pFile, '30000', runId, '--allow-pending-url'],
+          { encoding: 'utf8', windowsHide: true, timeout: 40000 }
         );
         const last = String(proc.stdout || '').trim().split(/\r?\n/).pop() || '';
         let parsed = null;
         try { parsed = last ? JSON.parse(last) : null; } catch {}
-        if (proc.status === 0 && parsed?.status === 'sent' && parsed?.chat_url) {
+        if (proc.status === 0 && parsed?.status === 'sent' && (parsed?.chat_url || parsed?.chat_url_pending === true)) {
           return {
             ok: true,
-            chat_url: String(parsed.chat_url),
-            stage: parsed.stage || 'chat_bound',
+            chat_url: String(parsed.chat_url || ''),
+            chat_url_pending: Boolean(parsed.chat_url_pending),
+            stage: parsed.stage || 'accepted',
             clicked: true,
           };
         }
@@ -198,9 +212,12 @@ function createRealDeps({ cdpPort, workdir, webModel = 'auto' }) {
     async recoverUnit(unit) {
       const tabs = await listTabs().catch(() => null);
       if (!tabs) return { ok: false, reason: 'browser_disconnected' };
-      const sel = selectRecoveryTab({ tabs, targetId: unit.target_id, chatUrl: unit.chat_url });
-      if (sel.action !== 'use_tab' || !sel.tab) {
-        return { ok: false, reason: sel.reason || 'no_gemini_tab' };
+      const sel = selectRecoveryTab(tabs, { chatUrl: unit.chat_url, targetId: unit.target_id });
+      if ((sel.mode !== 'matched_target' && sel.mode !== 'matched_url') || !sel.tab) {
+        const reason = sel.mode === 'ambiguous'
+          ? 'duplicate_gemini_tab'
+          : (sel.mode === 'invalid_url' ? 'invalid_chat_url' : 'no_gemini_tab');
+        return { ok: false, reason };
       }
       let conn;
       try {
@@ -239,7 +256,18 @@ function createRealDeps({ cdpPort, workdir, webModel = 'auto' }) {
           expectedTargetId: unit.target_id || '',
           dryRun: false,
         });
-        return { ok: res.exitCode === 0, reason: res.result?.reason || (res.exitCode === 0 ? 'ok' : 'cleanup_failed') };
+        const ok = res.exitCode === 0;
+        if (ok && unit.target_id) {
+          try {
+            const tabs = await listTabs();
+            if (tabs.length > 1) {
+              await fetch(`http://127.0.0.1:${cdpPort}/json/close/${encodeURIComponent(unit.target_id)}`, {
+                signal: AbortSignal.timeout(4000),
+              });
+            }
+          } catch {}
+        }
+        return { ok, reason: res.result?.reason || (ok ? 'ok' : 'cleanup_failed') };
       } catch {
         return { ok: false, reason: 'cleanup_exception' };
       }
@@ -274,6 +302,12 @@ export async function runBatchExecutor({
   const progressMap = new Map(); // unit_id -> { lastBodyLen, lastProgressAt, readyAtMonotonic, recoveredFromExisting }
   const recoveredIds = new Set();
   const verifiedThisRun = [];
+  const unitCharMap = new Map();
+  let pilotMs = null;
+  let pilotDoneAt = null;
+  let firstExtractAttemptCount = 0;
+  let firstExtractSuccessCount = 0;
+  let cleanupOkCount = 0;
   let submitLockBusy = false;
   let extractLockBusy = false;
   let exitReason = 'ok';
@@ -403,12 +437,12 @@ export async function runBatchExecutor({
         }
 
         const sub = await runtimeDeps.submitPrompt(unit, fullPrompt, prep.target_id, runId);
-        if (sub?.ok && sub?.chat_url) {
+        if (sub?.ok && (sub?.chat_url || sub?.chat_url_pending)) {
           recordUnitOutcome(ledger, unit.unit_id, {
             stage: sub.stage === 'accepted' ? 'accepted' : 'chat_bound',
             status: 'running',
             clicked: true,
-            chat_url: sub.chat_url,
+            chat_url: sub.chat_url || '',
             target_id: prep.target_id,
             last_reason: '',
           });
@@ -470,6 +504,12 @@ export async function runBatchExecutor({
           continue;
         }
 
+        // 延迟绑定：高思考模型从 /app 切到 /app/<hex> 后立刻原子回填 chat_url
+        if (!u.chat_url && typeof poll.pageUrl === 'string' && /^https:\/\/gemini\.google\.com\/app\/[0-9a-f]{12,32}$/i.test(poll.pageUrl)) {
+          recordUnitOutcome(ledger, u.unit_id, { chat_url: poll.pageUrl });
+          saveBatchLedger(absLedger, ledger);
+        }
+
         if (typeof poll.bodyLen === 'number' && poll.bodyLen > track.lastBodyLen) {
           track.lastBodyLen = poll.bodyLen;
           track.lastProgressAt = nowMs;
@@ -516,9 +556,22 @@ export async function runBatchExecutor({
       readyQueue.sort((a, b) => a.readyAt - b.readyAt);
       for (const item of readyQueue) {
         if (extractLockBusy) break;
-        extractLockBusy = true;
         const u = item.unit;
+        if (!/^https:\/\/gemini\.google\.com\/app\/[0-9a-f]{12,32}(?:[?#].*)?$/i.test(String(u.chat_url || ''))) {
+          const track = progressMap.get(u.unit_id);
+          if (track && Date.now() - track.readyAtMonotonic > 15000) {
+            recordUnitOutcome(ledger, u.unit_id, {
+              stage: 'needs_review',
+              status: 'needs_review',
+              last_reason: 'chat_url_not_observed',
+            });
+            saveBatchLedger(absLedger, ledger);
+          }
+          continue;
+        }
+        extractLockBusy = true;
         try {
+          firstExtractAttemptCount += 1;
           const ext = await runtimeDeps.extractTab(u);
           if (!ext?.ok) {
             recordUnitOutcome(ledger, u.unit_id, {
@@ -544,6 +597,7 @@ export async function runBatchExecutor({
             saveBatchLedger(absLedger, ledger);
             continue;
           }
+          firstExtractSuccessCount += 1;
           const absOut = resolve(absWorkdir, u.out_file || `out_${u.unit_id}.md`);
           fs.mkdirSync(path.dirname(absOut), { recursive: true });
           const candidatePath = `${absOut}.${u.run_id || makeRunId()}.partial`;
@@ -560,6 +614,7 @@ export async function runBatchExecutor({
           } else if (!keepChat && typeof runtimeDeps.cleanupTab === 'function') {
             const cRes = await runtimeDeps.cleanupTab(u);
             cleanupReason = cRes?.ok ? 'ok' : (cRes?.reason || 'cleanup_failed');
+            if (cRes?.ok) cleanupOkCount += 1;
           }
 
           recordUnitOutcome(ledger, u.unit_id, {
@@ -571,6 +626,11 @@ export async function runBatchExecutor({
             body_len_bucket: lengthBucket(check.chars),
             last_reason: '',
           });
+          unitCharMap.set(u.unit_id, check.chars);
+          if (u.is_pilot && pilotMs === null) {
+            pilotDoneAt = verifiedNow;
+            pilotMs = Math.max(0, verifiedNow - startMonotonic);
+          }
           verifiedThisRun.push(u.unit_id);
           saveBatchLedger(absLedger, ledger);
         } finally {
@@ -595,8 +655,27 @@ export async function runBatchExecutor({
     if (typeof runtimeDeps.cleanupTemp === 'function') runtimeDeps.cleanupTemp();
   }
 
+  const finishedAt = Date.now();
   const finalSummary = formatBatchStatusSummary(ledger, { runnerActive: false });
   const ok = finalSummary.state === 'completed';
+  if (!ok && exitReason === 'ok') {
+    const unresolvedUnits = ledger.units.filter((u) => !u.isolated && ['send_unknown', 'needs_review'].includes(u.stage));
+    if (unresolvedUnits.some((u) => u.is_pilot)) {
+      exitReason = 'pilot_unresolved';
+    } else if (unresolvedUnits.length > 0) {
+      exitReason = 'unresolved_units';
+    }
+  }
+  const postPilotMs = pilotDoneAt !== null ? Math.max(0, finishedAt - pilotDoneAt) : null;
+  const unitMetrics = ledger.units.map((u) => ({
+    unit_id: u.unit_id,
+    stage: u.stage,
+    attempt_no: Number(u.attempt_no) || 0,
+    out_chars: unitCharMap.has(u.unit_id) ? unitCharMap.get(u.unit_id) : null,
+    ready_to_verified_ms: u.ready_to_verified_ms ?? null,
+    cleanup_reason: u.cleanup_reason || '',
+    last_reason: u.last_reason || '',
+  }));
   return {
     ok,
     exit_code: ok ? 0 : (finalSummary.state === 'completed_with_isolated' ? 22 : (ledger.paused ? 22 : 1)),
@@ -604,7 +683,13 @@ export async function runBatchExecutor({
     reason: ok ? 'ok' : (ledger.pause_reason || exitReason),
     concurrency: cap,
     verified_this_run: verifiedThisRun,
-    elapsed_ms: Math.max(0, Date.now() - startMonotonic),
+    elapsed_ms: Math.max(0, finishedAt - startMonotonic),
+    pilot_ms: pilotMs,
+    post_pilot_ms: postPilotMs,
+    first_extract_attempt_count: firstExtractAttemptCount,
+    first_extract_success_count: firstExtractSuccessCount,
+    cleanup_ok_count: cleanupOkCount,
+    unit_metrics: unitMetrics,
     summary: finalSummary,
   };
 }

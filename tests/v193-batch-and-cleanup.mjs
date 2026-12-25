@@ -454,3 +454,87 @@ test('T10) install.ps1 -RollbackInstall 还原代码/规则/清单，100% 保留
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('T11) selectRecoveryTab 契约匹配 + pilot 未决退出 reason=pilot_unresolved + 脱敏指标汇总', async () => {
+  const { selectRecoveryTab } = await import('../gemlatch-web/recover-chat.mjs');
+  const sampleUrl = 'https://gemini.google.com/app/abcdef1234567890';
+  const tabs = [{ id: 'TAB_A', type: 'page', url: `${sampleUrl}?hl=en` }];
+  const picked = selectRecoveryTab(tabs, { chatUrl: sampleUrl, targetId: 'TAB_A' });
+  assert.equal(picked.mode, 'matched_target');
+  assert.equal(picked.tab.id, 'TAB_A');
+  const runnerSrc = fs.readFileSync(path.resolve('gemlatch-web/batch-runner.mjs'), 'utf8');
+  assert.match(runnerSrc, /selectRecoveryTab\(tabs,\s*\{\s*chatUrl:\s*unit\.chat_url,\s*targetId:\s*unit\.target_id\s*\}\)/);
+  assert.doesNotMatch(runnerSrc, /selectRecoveryTab\(\{\s*tabs,/);
+
+  const tmp = mkTmp('v193-t11-');
+  try {
+    const ledgerPath = path.join(tmp, 'b.json');
+    saveBatchLedger(ledgerPath, createBatchLedger({
+      batchGroupId: 't11',
+      units: [
+        { unit_id: 'u1', prompt: 'pilot', out_file: 'u1.md' },
+        { unit_id: 'u2', prompt: 'second', out_file: 'u2.md' },
+      ],
+      maxParallel: 2,
+    }));
+    const res = await runBatchExecutor({
+      ledgerPath,
+      workdir: tmp,
+      concurrency: 2,
+      pollIntervalMs: 10,
+      deps: {
+        async prepareTab(u) { return { ok: true, target_id: `T_${u.unit_id}`, created_tab: true }; },
+        async submitPrompt() { return { ok: false, clicked: true, reason: 'chat_url_not_observed', stage: 'send_unknown' }; },
+        async pollTab() { return { ok: true, ready: false }; },
+        async extractTab() { return { ok: false, reason: 'extract_failed' }; },
+      },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'pilot_unresolved');
+    assert.equal(res.unit_metrics.length, 2);
+    assert.equal(res.unit_metrics[0].attempt_no, 1);
+    assert.equal(res.unit_metrics[1].attempt_no, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('T12) 延迟绑定 chat_url：submit 返回 chat_url_pending=true，pollTab 观测到 /app/<hex> 后回填并完成提取清理', async () => {
+  const tmp = mkTmp('v193-t12-');
+  try {
+    const ledgerPath = path.join(tmp, 'b.json');
+    saveBatchLedger(ledgerPath, createBatchLedger({
+      batchGroupId: 't12',
+      units: [{ unit_id: 'u1', prompt: 'pending_url', out_file: 'u1.md' }],
+    }));
+    let pollN = 0;
+    const chatUrl = 'https://gemini.google.com/app/1234567890abcdef';
+    let cleanupSawUrl = '';
+    const res = await runBatchExecutor({
+      ledgerPath,
+      workdir: tmp,
+      concurrency: 1,
+      pollIntervalMs: 10,
+      deps: {
+        async prepareTab(u) { return { ok: true, target_id: `T_${u.unit_id}`, created_tab: true }; },
+        async submitPrompt() { return { ok: true, chat_url: '', chat_url_pending: true, stage: 'accepted', clicked: true }; },
+        async pollTab() {
+          pollN += 1;
+          if (pollN === 1) return { ok: true, ready: false, stopVisible: true, responseCount: 0, copyBtnCount: 0, bodyLen: 0, pageUrl: 'https://gemini.google.com/app' };
+          return { ok: true, ready: true, stopVisible: false, responseCount: 1, copyBtnCount: 1, bodyLen: 80, pageUrl: chatUrl };
+        },
+        async extractTab(u) {
+          assert.equal(u.chat_url, chatUrl);
+          return { ok: true, text: `延迟绑定正文\nAGY_END: ${u.run_id}`, method: 'clipboard_hook' };
+        },
+        async cleanupTab(u) { cleanupSawUrl = u.chat_url; return { ok: true, reason: 'ok' }; },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.cleanup_ok_count, 1);
+    assert.equal(cleanupSawUrl, chatUrl);
+    assert.match(fs.readFileSync(path.join(tmp, 'u1.md'), 'utf8'), /延迟绑定正文/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

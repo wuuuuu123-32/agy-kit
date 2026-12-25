@@ -6,7 +6,7 @@
 
 | 验收项 | 结果 | 关键证据 |
 |---|---|---|
-| `tests/v193-batch-and-cleanup.mjs`（T01–T10） | ✅ 10/10 通过 | `-DryRun` 零写入、`-StrictBundle` 拒绝混装（exit 2）、双语清理选择器、公式/围栏完整性、点击前/崩溃防重派、2 路就绪优先落盘、原单恢复禁删、故障域升级暂停、11 批 CLI 闭环、`runner.lock` 互斥（exit 16）、`-RollbackInstall` 保留账本与 `config.json` |
+| `tests/v193-batch-and-cleanup.mjs`（T01–T12） | ✅ 12/12 通过 | 含 T11（`selectRecoveryTab` 契约修复、`pilot_unresolved`、脱敏指标）与 T12（`--allow-pending-url` 延迟绑定 `chat_url`） |
 | `tests/v192-reliability-and-recovery.mjs` | ✅ 10/10 通过 | 三态身份核验、缺项报错、专用窗口保护、防重派台账、提取诊断细分、原单只读恢复、11 批台账、Desktop 合规目录、漂移防护、健康核验与任务中心 |
 | `tests/runner.fixture` 12 用例 | ✅ 通过 | 修复 `--timeout-ms` 参数位置断言后 12/12 全过 |
 | `tests/extract.mjs` 等其余套件 | ✅ 通过 | `extract`、`update`（14/14）、`swarm`（9/9）、`conv-titles`（6/6）、`handoff-health`（6/6）、`desktop`（9/9）、`quiet-browser`、`model-policy` 全绿 |
@@ -28,11 +28,11 @@
 | **O1** 短文合成题（中文“二分查找”） | `auto (Neon)`, 自动清理 | 🟡 诊断拦截（exit 22） | Gemini 返回固定拒答且前端永久保留 `Stop response` 无复制按钮；新版 `no_progress_timeout` 在 **91s**（`elapsed_ms: 90997`）精准拦截。探针发现嵌套标签导致 `response_count: 3`，已在 `extract-core.mjs` 修复去重 |
 | **O1b** 短文合成题（英文 `Binary Search Demo`） | `Helium`, 自动清理 | ✅ **全绿通过** | `exit_code: 0`、`out_chars: 1315`、`extract_method: "clipboard_hook"`、**`ready_to_extract_ms: 313ms`**、`duration_ms: 44695ms`、**`chat_cleaned: true`**、**`cleanup_reason: "ok"`**、**`cleanup_ms: 1657ms`**（真机端到端自动删除已证实生效） |
 | **O2** 长文综述（排序算法 + LaTeX + 表格）+ 冷重开只读恢复 | `Helium`, `--keep-chat` | 🟡 中断且恢复安全拒判 | `last_progress_ms: 89912` 后在 `elapsed_ms: 180634` 触发 `no_progress_timeout`；冷重开 `recover` 时，带与不带 `?hl=en` 打开该未完成会话 URL 均被 Gemini 跳转至 `/app`，`recover-chat.mjs` 正确返回 `needs_review / chat_inaccessible_or_redirected`（绝不误报“已删除”） |
-| **O3** 生产 `batch` 执行器（3 单元、`--concurrency 2`） | `Helium`, 自动清理 | 🟡 验证了锁与防重派，并发完成待复测 | `batch plan`（`dispatched: false`, `mutex_sum: 3`）、`batch run` 获取 `runner.lock` 并仅派发 pilot `u01`；`u01` 点击后 60s 未观测到 URL（`chat_url_not_observed`），严格转 `send_unknown`、`u02`/`u03` 保持 `prepared`、零重派。备注：此场景下 `batch-runner.mjs` 退出 `reason` 字段仍显示 `ok`（建议下版改为 `pilot_unresolved`） |
+| **O3** 生产 `batch` 执行器（3 单元、`--concurrency 2`） | `Helium`, 自动清理 | 🟡 验证了锁与防重派，并发完成待复测 | `batch plan`（`dispatched: false`, `mutex_sum: 3`）、`batch run` 获取 `runner.lock` 并仅派发 pilot `u01`；`u01` 点击后 60s 未观测到 URL（`chat_url_not_observed`），严格转 `send_unknown`、`u02`/`u03` 保持 `prepared`、零重派。*后续 R3 诊断已修复 `selectRecoveryTab` 调用签名、`pilot_unresolved` 与 `--allow-pending-url`，详情见 [BENCHMARK-R3-v1.9.3.md](BENCHMARK-R3-v1.9.3.md)* |
 
 ## 四、尚未完成 / 暂缓验证项（如实单列）
 
-1. **在线多单元 2 路并发完整交付与批量自动清理**：因 O3 的 `u01` 触发 `chat_url_not_observed`，严格遵循防重派原则未重发 `u01`，故在线多单元同时生成/落盘尚待网页稳定窗口复测（离线 T05 已通过）。
+1. **R3 在线 1/2/3/4 路并发对照**：2026-12-25 16:27–16:37 复测窗口内，`Helium High` 与 `Neon High` 即使发送最简 `"Say hi"` / `"Reply with OK"` 亦停留于 `uq: 1, mr: 0, stop: true, path: "/app"`（未见 `StreamGenerate` 请求），已按熔断纪律停止并记录于 [BENCHMARK-R3-v1.9.3.md](BENCHMARK-R3-v1.9.3.md)；生产默认并发维持 `1`。
 2. **R3 大规模 11 批并发对照（1 / 2 / 3 / 4 路）与自适应调优**：尚未启动，维持默认并发 `1`。
 3. **7 天真实日常任务观察**：部署后需按台账统计首次提取成功率、就绪到落盘 P95、重复派单数与实际 AGY 消耗。
 4. **Gemini 历史残留旧对话**：按安全红线未执行任何自动清扫，需用户自行按需手动删除。
