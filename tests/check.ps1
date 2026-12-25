@@ -13,9 +13,10 @@ foreach ($p in 'core', 'full') {
     foreach ($sf in 'diagnose.ps1', 'agy-energy.ps1', 'agy-resume.mjs', 'agy-work.mjs', 'agy-brief.mjs', 'agy-run.ps1', 'agy-map.mjs', 'agy-read.mjs', 'agy-health.mjs', 'page-qa.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
         Assert-True (Test-Path "$d/$p/scripts/$sf") "missing script $sf in $p"
     }
-    foreach ($wf in 'redact.mjs', 'db.mjs', 'tasks.mjs', 'prefs.mjs', 'trace.mjs', 'review.mjs', 'build-id.mjs', 'verify.mjs', 'study.mjs', 'case.mjs') {
+    foreach ($wf in 'redact.mjs', 'db.mjs', 'tasks.mjs', 'prefs.mjs', 'trace.mjs', 'review.mjs', 'build-id.mjs', 'verify.mjs') {
         Assert-True (Test-Path "$d/$p/scripts/work/$wf") "missing work script $wf in $p"
     }
+    Assert-True (Test-Path "$d/$p/skills/agy-workflow/SKILL.md") "missing agy-workflow skill in $p"
     foreach ($bf in 'agy-dashboard.cjs', 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
         Assert-True (Test-Path "$d/$p/scripts/bench/$bf") "missing bench script $bf in $p"
     }

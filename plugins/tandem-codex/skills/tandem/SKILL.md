@@ -15,11 +15,13 @@ description: AGY-Codex 官方桥接与跨模型协作。当用户说「让 Codex
 | 用户说 | 执行动作 |
 |---|---|
 | 让 Codex 设计方案 / 看看报错 | `codex_consult(intent="design"/"diagnose", route="auto")` -> 本轮持续 `codex_job(action="wait")` -> `codex_job(action="result")` |
+| 让之前设计方案的 Codex 逐条复验 | 先查 `codex_threads(action="topics")` 确认原设计者，调 `codex_consult(intent="followup", route="resume", reviewMode="verify", designRef=..., handoff=...)`；返回后再用 `agy-work review verify --stdin` 把 `pass` 映射回本地真实证据（缺实测强降 `insufficient`） |
 | 再问它，如果不能重启呢 | `codex_consult(intent="followup", route="resume", replyToJobId=上次jobId)`，只传新增约束和事实 |
 | 顺便让 Codex 看另一个问题 | `codex_consult(intent="diagnose", route="new")`，保留原议题绑定 |
 | 让 Codex 独立判断（别看你结论） | `codex_consult(intent="independent")`，仅传事实，不传 `hypotheses` / `previousReviews` |
 | 让 Codex 盲审这份方案 | `codex_consult(intent="blindReview")`，只传 `artifact` 和判据，不传 `selfReview` / 作者 / 旧评语 |
-| 你们讨论一下分歧 | `codex_consult(intent="discuss")`，最多 2 轮（首轮 + 核验带新证据追问 1 次） |
+| 你们讨论一下分歧 | `codex_consult(intent="discuss", reviewCycleId=...)`，每周期最多 2 轮（重启不重置；仅新问题开新周期） |
+| 预览 / 归档纯自测对话（默认关闭） | 先 `codex_threads(action="archive_preview", workspace=...)` 只读预览；用户明确确认后才调 `archive_tests(confirmAutoArchive=true)`（遇手动改名或正式后代自动跳过，永不删除） |
 | 用之前做这个项目的 Codex 对话 | `codex_threads(action="list", query=...)` 给出最多 3 条脱敏候选 -> 用户确认后 `bind` 或直接 `codex_consult(route="fork", sourceRef=...)` |
 | 这次用中等，问完恢复 | `codex_consult(..., effort="medium")`，不改偏好 |
 | 以后默认用中等 / 这个项目默认中等 | `codex_preferences(action="set", scope="user"/"project", effort="medium")` |

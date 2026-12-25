@@ -397,6 +397,30 @@ if (-not $SkipGemlatch) {
     }
 }
 
+# 安装公共工作流 Skill（agy-workflow：①②③⑤⑦ 自然语言入口）
+$wfSkillSrc = Join-Path $repoRoot "skills\agy-workflow\SKILL.md"
+if (Test-Path -LiteralPath $wfSkillSrc -PathType Leaf) {
+    $wfSkillDst = Join-Path $skillsDst "agy-workflow\SKILL.md"
+    Copy-ManagedFile -Src $wfSkillSrc -Dst $wfSkillDst -RelKey "skills/agy-workflow/SKILL.md"
+    if (-not $DryRun) {
+        Write-Host "[agy-workflow] Installed skill -> $(Split-Path -Parent $wfSkillDst)" -ForegroundColor Green
+    }
+}
+
+# 清理已移出公共仓库的旧个人模块（仅移除原受管清单内登记的 study.mjs / case.mjs，不动用户数据）
+if (-not $DryRun) {
+    foreach ($retiredRel in @("scripts/work/study.mjs", "scripts/work/case.mjs")) {
+        if ($manifestFiles.ContainsKey($retiredRel)) {
+            $retiredDst = Join-Path $TargetRoot ($retiredRel -replace '/', '\')
+            if (Test-Path -LiteralPath $retiredDst -PathType Leaf) {
+                Remove-Item -LiteralPath $retiredDst -Force
+                Write-Host "[cleanup] Removed retired module moved to private skill: $retiredRel" -ForegroundColor Yellow
+            }
+            $manifestFiles.Remove($retiredRel)
+        }
+    }
+}
+
 $installedPlugins = @()
 if (-not $SkipPlugins) {
     $pluginsSrc = Join-Path $repoRoot "plugins"
@@ -516,6 +540,10 @@ if (-not $SkipGemlatch) {
     foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\run-background-batch.ps1", "scripts\run-swarm.ps1", "scripts\plan-swarm.mjs", "scripts\model-policy.mjs", "scripts\isolated.ps1", "scripts\quiet-browser.ps1", "scripts\web-auth.mjs", "scripts\recover-chat.mjs", "scripts\batch-ledger.mjs", "scripts\batch-runner.mjs", "scripts\extract-core.mjs", "scripts\progress-state.mjs", "scripts\background-text.mjs", "scripts\desktop.mjs", "scripts\verify-office.ps1", "scripts\dispatch-desktop.ps1", "scripts\handoff.mjs", "scripts\gemlatch-cli.mjs", "scripts\mcp-server.mjs", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
         $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\" + $f)))
     }
+}
+$wfSkillCheck = Join-Path $repoRoot "skills\agy-workflow\SKILL.md"
+if (Test-Path -LiteralPath $wfSkillCheck -PathType Leaf) {
+    $requiredChecks.Add((Join-Path $skillsDst "agy-workflow\SKILL.md"))
 }
 foreach ($pName in $installedPlugins) {
     $requiredChecks.Add((Join-Path $pluginsDst ($pName + "\plugin.json")))

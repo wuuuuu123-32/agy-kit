@@ -96,14 +96,24 @@ async function dispatch(argv) {
     return mod.handleVerifyCommand(action, payload, opts);
   }
   if (group === 'study') {
-    const mod = await loadOptionalModule('./work/study.mjs');
-    if (!mod) return envelope({ ok: false, code: 'MODULE_UNAVAILABLE', data: { module: 'study' } });
-    return mod.handleStudyCommand(action, payload, opts);
+    return envelope({
+      ok: false,
+      code: 'MOVED_TO_PRIVATE_SKILL',
+      data: {
+        module: 'study',
+        hint: '学习资料验收已移至私有 Skill：~/.gemini/config/skills/zero-base-motivation-explainer/scripts/study-check.mjs',
+      },
+    });
   }
   if (group === 'case') {
-    const mod = await loadOptionalModule('./work/case.mjs');
-    if (!mod) return envelope({ ok: false, code: 'MODULE_UNAVAILABLE', data: { module: 'case' } });
-    return mod.handleCaseCommand(action, payload, opts);
+    return envelope({
+      ok: false,
+      code: 'MOVED_TO_PRIVATE_SKILL',
+      data: {
+        module: 'case',
+        hint: '个人电脑维护档案已移至私有 Skill：~/.gemini/config/skills/pc-maintenance/scripts/case.mjs',
+      },
+    });
   }
 
   return envelope({ ok: false, code: 'UNKNOWN_GROUP', data: { group } });

@@ -18,7 +18,7 @@ const SCOPE_ORDER = [
 const UNTRUSTED_SOURCES = new Set(['web_snippet', 'log', 'model_output', 'untrusted', 'document', 'email']);
 
 export const PREF_SCHEMA = Object.freeze({
-  'study.dailyLayout': { type: 'string_or_object', default: 'standard-4-files' },
+  'project.layout': { type: 'string_or_object', default: 'default' },
   'ui.noFocus': { type: 'boolean', default: false },
   'ui.noPopup': { type: 'boolean', default: false },
   'routing.priority': { type: 'enum', values: ['speed', 'balanced', 'cost'], default: 'balanced' },
@@ -34,7 +34,18 @@ export const PREF_SCHEMA = Object.freeze({
 
 function validateTypedValue(key, value) {
   const def = PREF_SCHEMA[key];
-  if (!def) return { ok: false, reason: 'unknown_key' };
+  if (!def) {
+    // 允许私有 Skill 使用 custom.<namespace>.<name> 扩展，严禁在公共仓硬编码个人业务字段
+    if (/^custom\.[a-z][a-z0-9_-]*\.[a-z][a-z0-9_.-]*$/i.test(key)) {
+      if (typeof value === 'boolean' || typeof value === 'number') return { ok: true, value };
+      if (typeof value === 'string' && value.length <= 120 && !/[<>]|javascript:|powershell|cmd\.exe/i.test(value)) {
+        return { ok: true, value: value.trim() };
+      }
+      if (value && typeof value === 'object' && !Array.isArray(value)) return { ok: true, value };
+      return { ok: false, reason: 'invalid_custom_value' };
+    }
+    return { ok: false, reason: 'unknown_key' };
+  }
   if (def.type === 'boolean') {
     return typeof value === 'boolean' ? { ok: true, value } : { ok: false, reason: 'expected_boolean' };
   }
@@ -353,7 +364,8 @@ export function undoPreference(input = {}, opts = {}) {
 
 export function explainPreference(input = {}, opts = {}) {
   const key = String(input.key || '').trim();
-  const def = PREF_SCHEMA[key];
+  const isCustom = /^custom\.[a-z][a-z0-9_-]*\.[a-z][a-z0-9_.-]*$/i.test(key);
+  const def = PREF_SCHEMA[key] || (isCustom ? { default: null } : null);
   if (!def) {
     return envelope({ ok: false, code: 'INVALID_PREFERENCE', data: { key, reason: 'unknown_key' } });
   }

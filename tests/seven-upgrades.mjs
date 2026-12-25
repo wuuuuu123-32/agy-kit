@@ -21,12 +21,6 @@ import {
   saveDesignRef, collectChangeSet, verifyReviewChecks,
 } from '../scripts/work/review.mjs';
 import { explainTaskEffective } from '../scripts/work/verify.mjs';
-import {
-  indexStudySources, checkStudyPack, diffStudyVersions, replanByMastery, stageAndVerifyStudyRelease,
-} from '../scripts/work/study.mjs';
-import {
-  openCase, compareSnapshot, recordChange, verifyRollback, exportCaseSanitized,
-} from '../scripts/work/case.mjs';
 
 import {
   closeStore, createTopic, ensureReviewCycle, getJob, getTopic, incrementReviewCycleTurns,
@@ -546,97 +540,22 @@ specTest('U3-07', (t) => {
   assert.equal(r.data.result.adopted, 'unknown');
 });
 
-// ==================== U4: 学习资料（7 项） ====================
-
-specTest('U4-01', () => {
-  const r = indexStudySources({
-    courseId: 'prob',
-    sources: [
-      { edition: 'ed1', sourceId: 's1', problemNo: '7', stem: '求 x>0 时概率密度' },
-      { edition: 'ed2', sourceId: 's2', problemNo: '7', stem: '求 x≥0 时概率密度' },
-    ],
-  });
-  assert.equal(r.data.automaticMerge, false);
-  assert.equal(r.data.editionConflict, true);
-  assert.equal(r.data.indexedCount, 2);
-});
-
-specTest('U4-02', () => {
-  const r = checkStudyPack({
-    lecture: { text: '定义标准正态分布函数 Φ(z)。' },
-    examples: [{ prompt: '求 Φ(1.25) 的数值', requiresNumericValue: true, calculatorAllowed: false }],
-  });
-  assert.equal(r.data.gap, 'tableLookup');
-  assert.equal(r.data.anchorPresent, true);
-  assert.equal(r.data.status, 'needsFix');
-});
-
-specTest('U4-03', () => {
-  const r = diffStudyVersions({
-    oldCoverage: [{ id: 'R1', retainedCore: true }],
-    newCoverage: [],
-  });
-  assert.equal(r.data.missing, 'R1');
-  assert.equal(r.data.replaceOld, false);
-});
-
-specTest('U4-04', () => {
-  const r = checkStudyPack({
-    exerciseSubParts: ['Q3a', 'Q3b'],
-    solutionSubParts: ['Q3a'],
-  });
-  assert.equal(r.data.missing, 'Q3b');
-  assert.equal(r.data.releaseBlocked, true);
-});
-
-specTest('U4-05', () => {
-  const r = checkStudyPack({
-    exercisesText: '第 1 题 ... 正确答案：B',
-    figures: [{ ref: 'fig1.png', exists: false }],
-  });
-  assert.equal(r.data.answerLeak, true);
-  assert.equal(r.data.missingFigure, true);
-  assert.equal(r.data.releaseBlocked, true);
-});
-
-specTest('U4-06', () => {
-  const r = replanByMastery({
-    items: [
-      { id: 'Q1', masteryState: 'seenSolution' },
-      { id: 'Q2' },
-      { id: 'Q3', masteryState: 'retained' },
-    ],
-  });
-  assert.equal(r.data.Q1, 'seenSolution');
-  assert.equal(r.data.Q2, 'unknown');
-  assert.equal(r.data.Q3, 'retained');
-  assert.equal(r.data.prioritizeQ1OverQ3, true);
-});
-
-specTest('U4-07', (t) => {
-  const dir = makeTempDir(t);
-  const cand = path.join(dir, 'day3');
-  const backup = path.join(dir, 'day3-bak');
-  const pages = path.join(dir, 'pages');
-  fs.mkdirSync(cand, { recursive: true });
-  fs.mkdirSync(backup, { recursive: true });
-  fs.mkdirSync(pages, { recursive: true });
-  for (const name of ['1-今日计划.md', '2-讲义.md', '3-今日习题与作业.md', '4-今日作业详解与习题答案.md']) {
-    fs.writeFileSync(path.join(cand, name), '# ok\n', 'utf8');
+// ==================== U4/U6 已移出公共仓库，此处仅保留迁出提示校验 ====================
+test('U4/U6 边界校验：学习检查与个人电脑维护已移出公共 agy-kit，调用返回 MOVED_TO_PRIVATE_SKILL', () => {
+  const cliPath = path.join(REPO_ROOT, 'scripts', 'agy-work.mjs');
+  for (const mod of ['study', 'case']) {
+    const res = spawnSync(process.execPath, [cliPath, mod, 'check'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 5000,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(res.status, 1);
+    const parsed = JSON.parse(res.stdout.trim());
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.code, 'MOVED_TO_PRIVATE_SKILL');
+    assert.equal(parsed.data.module, mod);
   }
-  fs.writeFileSync(path.join(pages, '1.png'), 'PNG_SYNTHETIC_' + 'x'.repeat(2000), 'utf8');
-
-  const r = stageAndVerifyStudyRelease({
-    candidateDir: cand,
-    backupDir: backup,
-    pagesDir: pages,
-    oldPageRefs: { 'sec-4': 5 },
-    newPageRefs: { 'sec-4': 6 },
-  });
-  assert.equal(r.data.staleLinksDetected, true);
-  assert.equal(r.data.newPageQA, true);
-  assert.equal(r.data.dailyFiles, 4);
-  assert.equal(r.data.priorVersionRecoverable, true);
 });
 
 // ==================== U5: 偏好作用范围（7 项） ====================
@@ -684,9 +603,9 @@ specTest('U5-03', (t) => {
 specTest('U5-04', (t) => {
   const dir = makeTempDir(t);
   const dbPath = path.join(dir, 'work.sqlite');
-  setPreference({ key: 'study.dailyLayout', value: 'custom-A', scope: 'project', scopeRef: 'course-A' }, { dbPath });
-  const b = explainPreference({ key: 'study.dailyLayout', project: 'course-B' }, { dbPath });
-  assert.equal(b.data.value, 'standard-4-files');
+  setPreference({ key: 'project.layout', value: 'custom-A', scope: 'project', scopeRef: 'proj-A' }, { dbPath });
+  const b = explainPreference({ key: 'project.layout', project: 'proj-B' }, { dbPath });
+  assert.equal(b.data.value, 'default');
   assert.equal(b.data.source, 'default');
   assert.notEqual(b.data.value, 'custom-A');
 });
@@ -732,78 +651,7 @@ specTest('U5-07', (t) => {
   assert.equal(s2.data.source, 'S1');
 });
 
-// ==================== U6: 电脑维护（7 项） ====================
-
-specTest('U6-01', () => {
-  const r = compareSnapshot({ kind: 'shortcut', targetPath: 'Z:\\moved\\app.exe', targetExists: false });
-  assert.equal(r.data.finding, 'brokenTarget');
-  assert.equal(r.data.registryWrites, 0);
-  assert.equal(r.data.deletes, 0);
-});
-
-specTest('U6-02', () => {
-  const r = compareSnapshot({ kind: 'crash_timeline', reproductionExperiment: false });
-  assert.equal(r.data.confirmedHardwareCause, false);
-  assert.equal(r.data.nextTestPresent, true);
-});
-
-specTest('U6-03', () => {
-  const r = compareSnapshot({
-    kind: 'network_attribution',
-    interfaceMB: 800,
-    proxyMB: 20,
-    processCounterAvailable: false,
-  });
-  assert.equal(r.data.interfaceMB, 800);
-  assert.equal(r.data.processMB, 'unknown');
-  assert.equal(r.data.downloadsStarted, 0);
-});
-
-specTest('U6-04', (t) => {
-  const dir = makeTempDir(t);
-  const dbPath = path.join(dir, 'work.sqlite');
-  const r = compareSnapshot({ kind: 'baseline', deviceAlias: 'pc-new', snapshotKey: 'drivers' }, { dbPath });
-  assert.equal(r.data.pastState, 'unknown');
-  assert.equal(r.data.inventedChanges, 0);
-});
-
-specTest('U6-05', (t) => {
-  const dir = makeTempDir(t);
-  const dbPath = path.join(dir, 'work.sqlite');
-  openCase({ caseId: 'C1', deviceAlias: 'pc-1' }, { dbPath });
-  const rec = recordChange({
-    changeId: 'CHG-1', caseId: 'C1', targetKey: 'svc.mode', before: 'A', after: 'B',
-  }, { dbPath });
-  const ver = verifyRollback({ changeId: 'CHG-1', currentActual: 'C' }, { dbPath });
-  assert.equal(rec.ok, true);
-  assert.equal(ver.data.rollbackBlocked, true);
-  assert.equal(ver.data.actual, 'C');
-  assert.equal(ver.data.writes, 0);
-});
-
-specTest('U6-06', () => {
-  const r = exportCaseSanitized({
-    payload: {
-      note: '发现 TEST_SECRET_123，位于 C:\\Users\\alice\\secret.txt，设备 DEV_ID_ABCD1234',
-      rawPath: 'E:\\private\\data.log',
-      serial: 'SN_99887766',
-    },
-  });
-  assert.equal(r.data.secretMatches, 0);
-  assert.equal(r.data.absolutePaths, 0);
-  assert.equal(r.data.rawDeviceIds, 0);
-});
-
-specTest('U6-07', () => {
-  const r = compareSnapshot({
-    kind: 'hardware_recall',
-    oldRecord: { diskAlias: 'D0' },
-    current: { diskAlias: 'D1' },
-  });
-  assert.equal(r.data.currentDisk, 'D1');
-  assert.equal(r.data.oldTestAsCurrent, false);
-  assert.equal(r.data.retestSuggested, true);
-});
+// ==================== U6 已移出至私有 Skill pc-maintenance ====================
 
 // ==================== U7: 使用追踪（7 项） ====================
 
@@ -981,9 +829,10 @@ test('静态 HTML 周复盘摘要与冻结 buildId 可用且无空库副作用',
   assert.match(bi.buildId, /^bridge-2\.0\.0-[0-9a-f]{12}$/);
 });
 
-test('覆盖校验：SEVEN-ACCEPTANCE.json 全部 49 条规格均已绑定测试断言', () => {
-  assert.equal(FIXTURE.cases.length, 49);
-  const missing = FIXTURE.cases.map((c) => c.id).filter((id) => !coveredIds.has(id));
+test('覆盖校验：公共五项 35 条规格（U1/U2/U3/U5/U7）均已绑定测试断言', () => {
+  const publicCases = FIXTURE.cases.filter((c) => !c.id.startsWith('U4-') && !c.id.startsWith('U6-'));
+  assert.equal(publicCases.length, 35);
+  const missing = publicCases.map((c) => c.id).filter((id) => !coveredIds.has(id));
   assert.deepEqual(missing, []);
 });
 
