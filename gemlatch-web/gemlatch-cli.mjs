@@ -194,6 +194,9 @@ function buildPsCommand(meta, opts = {}) {
     if (opts.webModel) params.push(`-WebModel ${psSingleQuote(opts.webModel)}`);
     if (opts.keepChat) params.push('-KeepChat');
     if (opts.allowTextSentinel) params.push('-AllowTextSentinel');
+    if (opts.noProgressMs) params.push(`-NoProgressMs ${Math.max(3000, Number(opts.noProgressMs) || 90000)}`);
+    if (opts.firstTextMs) params.push(`-FirstTextTimeoutMs ${Math.max(3000, Number(opts.firstTextMs) || 150000)}`);
+    if (opts.stallMs) params.push(`-StallTimeoutMs ${Math.max(3000, Number(opts.stallMs) || 90000)}`);
   }
 
   const command = `& ${psSingleQuote(scriptPath)} ${params.join(' ')}`;
@@ -324,8 +327,13 @@ export function runDelegate(opts = {}) {
     elapsed_ms: parsed?.elapsed_ms ?? parsed?.duration_ms ?? null,
     extract_exit: parsed?.extract_exit ?? null,
     extract_reason: parsed?.extract_reason || '',
+    detail_reason: parsed?.detail_reason || '',
+    last_confirmed_stage: parsed?.last_confirmed_stage || '',
+    first_text_ms: parsed?.first_text_ms ?? null,
+    last_text_ms: parsed?.last_text_ms ?? null,
     last_progress_ms: parsed?.last_progress_ms ?? null,
     can_recover: Boolean(parsed?.can_recover),
+    forbid_redispatch: parsed?.forbid_redispatch !== undefined ? Boolean(parsed.forbid_redispatch) : (exitCode === 22),
     next_action: parsed?.next_action || '',
     cleanup_skipped_reason: parsed?.cleanup_skipped_reason || '',
     succeeded: parsed?.succeeded,
@@ -346,8 +354,14 @@ export function runDelegate(opts = {}) {
     meta_path: metaPath,
     extract_exit: parsed?.extract_exit ?? null,
     extract_reason: parsed?.extract_reason || '',
+    detail_reason: parsed?.detail_reason || '',
+    last_confirmed_stage: parsed?.last_confirmed_stage || '',
+    first_text_ms: parsed?.first_text_ms ?? null,
+    last_text_ms: parsed?.last_text_ms ?? null,
+    effective_budgets: parsed?.effective_budgets || null,
     last_progress_ms: parsed?.last_progress_ms ?? null,
     can_recover: Boolean(parsed?.can_recover),
+    forbid_redispatch: parsed?.forbid_redispatch !== undefined ? Boolean(parsed.forbid_redispatch) : (exitCode === 22),
     next_action: parsed?.next_action || '',
   };
   if (diag.error_reason) result.error_reason = diag.error_reason;
@@ -467,6 +481,12 @@ export function parseCliArgs(argv) {
         break;
       case 'no-progress-ms':
         opts.noProgressMs = Number(nextVal());
+        break;
+      case 'first-text-ms':
+        opts.firstTextMs = Number(nextVal());
+        break;
+      case 'stall-ms':
+        opts.stallMs = Number(nextVal());
         break;
       case 'reason':
         opts.reason = nextVal();
@@ -592,6 +612,8 @@ function runBatchWrapper(opts) {
   if (opts.concurrency) params.push(`-Concurrency ${Math.min(4, Math.max(1, Number(opts.concurrency) || 1))}`);
   if (opts.timeoutSec) params.push(`-TimeoutSec ${Math.max(10, Number(opts.timeoutSec) || 1800)}`);
   if (opts.noProgressMs) params.push(`-NoProgressMs ${Math.max(3000, Number(opts.noProgressMs) || 90000)}`);
+  if (opts.firstTextMs) params.push(`-FirstTextTimeoutMs ${Math.max(3000, Number(opts.firstTextMs) || 150000)}`);
+  if (opts.stallMs) params.push(`-StallTimeoutMs ${Math.max(3000, Number(opts.stallMs) || 90000)}`);
   if (opts.webModel) params.push(`-WebModel ${psSingleQuote(opts.webModel)}`);
   if (opts.keepChat) params.push('-KeepChat');
   if (opts.dryRun) params.push('-DryRun');

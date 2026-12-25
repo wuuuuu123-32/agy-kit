@@ -10,6 +10,8 @@ param(
     [string]$WebModel = "auto",
     [switch]$KeepChat,
     [int]$NoProgressMs = 90000,
+    [int]$FirstTextTimeoutMs = 0,
+    [int]$StallTimeoutMs = 0,
     [switch]$DryRun
 )
 
@@ -95,6 +97,8 @@ try {
         '--timeout-sec', "$TimeoutSec",
         '--no-progress-ms', "$NoProgressMs"
     )
+    if ($FirstTextTimeoutMs -gt 0) { $argsList += @('--first-text-ms', "$FirstTextTimeoutMs") }
+    if ($StallTimeoutMs -gt 0) { $argsList += @('--stall-ms', "$StallTimeoutMs") }
     if ($KeepChat) { $argsList += '--keep-chat' }
 
     $ErrorActionPreference = "Continue"

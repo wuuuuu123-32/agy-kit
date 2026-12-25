@@ -22,7 +22,10 @@ param(
     [switch]$BackgroundText,
     [switch]$KeepChat,
     [switch]$CleanupDryRun,
-    [ValidateRange(0,600)][int]$CleanupDelaySec = 0
+    [ValidateRange(0,600)][int]$CleanupDelaySec = 0,
+    [int]$NoProgressMs = 0,
+    [int]$FirstTextTimeoutMs = 0,
+    [int]$StallTimeoutMs = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -602,6 +605,12 @@ try {
     $readyObservedAt = $null
     $readyToExtractMs = $null
     $verifiedAt = $null
+    $detailReason = ''
+    $lastConfirmedStage = 'accepted'
+    $firstTextMs = $null
+    $lastTextMs = $null
+    $effectiveBudgets = $null
+    $forbidRedispatch = $false
     $method = 'none'
     $exitCode = $delExit
     $isNewChat = $false
@@ -643,8 +652,14 @@ try {
                     $extErrFile = [IO.Path]::GetTempFileName()
                     $extRaw = ''
                     $extExit = 0
-                    $extNoProgressMs = [Math]::Min(90000, [Math]::Max(15000, [int]($extBudgetMs * 0.6)))
+                    $extNoProgressMs = if ($NoProgressMs -gt 0) { [Math]::Min($extBudgetMs, [Math]::Max(3000, $NoProgressMs)) } else { [Math]::Min(90000, [Math]::Max(15000, [int]($extBudgetMs * 0.6))) }
                     $extArgs = @($extractScript, $partial, $chatUrl, $CdpPort, $tsTag, '--wait-done', '--timeout-ms', $extBudgetMs, '--no-progress-ms', $extNoProgressMs)
+                    if ($FirstTextTimeoutMs -gt 0) {
+                        $extArgs += @('--first-text-ms', [Math]::Min($extBudgetMs, [Math]::Max(3000, $FirstTextTimeoutMs)))
+                    }
+                    if ($StallTimeoutMs -gt 0) {
+                        $extArgs += @('--stall-ms', [Math]::Min($extBudgetMs, [Math]::Max(3000, $StallTimeoutMs)))
+                    }
                     if ($cleanupTargetId) {
                         $extArgs += @('--target-id', $cleanupTargetId)
                     }
@@ -673,12 +688,18 @@ try {
                             $nextAction = 'read_only_recover'
                         } else {
                             if ($extObj.PSObject.Properties['reason'] -and $extObj.reason) { $extractReason = [string]$extObj.reason }
+                            if ($extObj.PSObject.Properties['detail_reason'] -and $extObj.detail_reason) { $detailReason = [string]$extObj.detail_reason }
                             if ($extObj.PSObject.Properties['stage'] -and $extObj.stage) { $stage = [string]$extObj.stage }
+                            if ($extObj.PSObject.Properties['last_confirmed_stage'] -and $extObj.last_confirmed_stage) { $lastConfirmedStage = [string]$extObj.last_confirmed_stage }
                             if ($extObj.PSObject.Properties['elapsed_ms'] -and $null -ne $extObj.elapsed_ms) { $extractElapsedMs = [int]$extObj.elapsed_ms }
                             if ($extObj.PSObject.Properties['last_progress_ms'] -and $null -ne $extObj.last_progress_ms) { $lastProgressMs = [int]$extObj.last_progress_ms }
+                            if ($extObj.PSObject.Properties['first_text_ms']) { $firstTextMs = $extObj.first_text_ms }
+                            if ($extObj.PSObject.Properties['last_text_ms']) { $lastTextMs = $extObj.last_text_ms }
+                            if ($extObj.PSObject.Properties['effective_budgets'] -and $extObj.effective_budgets) { $effectiveBudgets = $extObj.effective_budgets }
                             if ($extObj.PSObject.Properties['ready_observed_at'] -and $extObj.ready_observed_at) { $readyObservedAt = [string]$extObj.ready_observed_at }
                             if ($extObj.PSObject.Properties['ready_to_extract_ms'] -and $null -ne $extObj.ready_to_extract_ms) { $readyToExtractMs = [int]$extObj.ready_to_extract_ms }
                             if ($extObj.PSObject.Properties['can_recover']) { $canRecover = [bool]$extObj.can_recover }
+                            if ($extObj.PSObject.Properties['forbid_redispatch']) { $forbidRedispatch = [bool]$extObj.forbid_redispatch }
                             if ($extObj.PSObject.Properties['next_action'] -and $extObj.next_action) { $nextAction = [string]$extObj.next_action }
                             if ($extObj.PSObject.Properties['signals'] -and $extObj.signals) { $extSignals = $extObj.signals }
                         }
@@ -789,15 +810,21 @@ try {
         delegate_exit            = $delExit
         status                   = $reason
         stage                    = $stage
+        last_confirmed_stage     = $lastConfirmedStage
         reason                   = if ($extractReason -and -not $verified) { $extractReason } else { $reason }
+        detail_reason            = $detailReason
         extract_exit             = $extractExit
         extract_reason           = $extractReason
         elapsed_ms               = if ($extractElapsedMs -gt 0) { $extractElapsedMs } else { [int]$totalSw.ElapsedMilliseconds }
         last_progress_ms         = $lastProgressMs
+        first_text_ms            = $firstTextMs
+        last_text_ms             = $lastTextMs
+        effective_budgets        = $effectiveBudgets
         ready_observed_at        = $readyObservedAt
         ready_to_extract_ms      = $readyToExtractMs
         verified_at              = $verifiedAt
         can_recover              = $canRecover
+        forbid_redispatch        = $forbidRedispatch
         next_action              = $nextAction
         signals                  = $extSignals
         out_file                 = $absOutFile

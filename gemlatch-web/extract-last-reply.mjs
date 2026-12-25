@@ -5,11 +5,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   BUILD_CLIPBOARD_EXTRACT_JS,
-  BUILD_POLL_STATE_JS,
+  buildPollStateJs,
   classifyFailureReason,
   lengthBucket,
   stripTrailingSentinels,
 } from './extract-core.mjs';
+import {
+  createProgressState,
+  resolveStageBudgets,
+  stepProgressState,
+} from './progress-state.mjs';
 
 export { lengthBucket, stripTrailingSentinels };
 
@@ -17,6 +22,8 @@ const rawArgs = process.argv.slice(2);
 const waitDone = rawArgs.includes('--wait-done');
 let customTimeoutMs = 0;
 let customNoProgressMs = 0;
+let customFirstTextMs = 0;
+let customStallMs = 0;
 let expectedTargetId = '';
 let candidateFile = '';
 const posArgs = [];
@@ -30,6 +37,16 @@ for (let i = 0; i < rawArgs.length; i++) {
   }
   if (a === '--no-progress-ms' && rawArgs[i + 1]) {
     customNoProgressMs = Number(rawArgs[i + 1]) || 0;
+    i++;
+    continue;
+  }
+  if (a === '--first-text-ms' && rawArgs[i + 1]) {
+    customFirstTextMs = Number(rawArgs[i + 1]) || 0;
+    i++;
+    continue;
+  }
+  if (a === '--stall-ms' && rawArgs[i + 1]) {
+    customStallMs = Number(rawArgs[i + 1]) || 0;
     i++;
     continue;
   }
@@ -53,18 +70,26 @@ const task = (posArgs[3] || '').trim();
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const totalTimeoutMs = customTimeoutMs > 0 ? Math.max(5000, customTimeoutMs) : (waitDone ? 120000 : 18000);
-const noProgressMs = customNoProgressMs > 0
-  ? Math.max(3000, customNoProgressMs)
-  : Math.min(90000, Math.max(30000, Math.floor(totalTimeoutMs * 0.6)));
+const stageBudgets = resolveStageBudgets({
+  totalTimeoutMs,
+  firstTextTimeoutMs: customFirstTextMs,
+  stallTimeoutMs: customStallMs,
+  legacyNoProgressMs: customNoProgressMs,
+});
+const noProgressMs = stageBudgets.stall_timeout_ms;
 const startTime = Date.now();
 const deadline = startTime + totalTimeoutMs;
 let lastProgressMs = 0;
-let lastBodyLen = -1;
+let firstTextMs = null;
+let lastTextMs = null;
+let detailReason = '';
+let lastConfirmedStage = 'accepted';
 let readyObservedAt = null;
 let readyObservedMonotonicMs = null;
 let lastSignals = {
   stop_visible: false,
   response_count: 0,
+  response_shell: false,
   copy_button_count: 0,
   body_len_bucket: '0',
 };
@@ -77,14 +102,20 @@ function emitAndExit(payload, code) {
   const out = {
     ok: Boolean(payload.ok),
     stage: payload.stage || (payload.ok ? 'extracted' : 'needs_review'),
+    last_confirmed_stage: payload.last_confirmed_stage || lastConfirmedStage,
     reason: payload.reason || (payload.ok ? 'ok' : 'extract_failed'),
+    detail_reason: payload.detail_reason !== undefined ? payload.detail_reason : detailReason,
     method: payload.method || 'none',
     elapsed_ms: elapsedMs,
     last_progress_ms: lastProgressMs,
+    first_text_ms: firstTextMs,
+    last_text_ms: lastTextMs,
     no_progress_ms: noProgressMs,
+    effective_budgets: stageBudgets,
     ready_observed_at: readyObservedAt,
     ready_to_extract_ms: readyObservedMonotonicMs !== null ? Math.max(0, elapsedMs - readyObservedMonotonicMs) : null,
     can_recover: payload.can_recover !== undefined ? Boolean(payload.can_recover) : !payload.ok,
+    forbid_redispatch: payload.forbid_redispatch !== undefined ? Boolean(payload.forbid_redispatch) : !payload.ok,
     next_action: payload.next_action || (payload.ok ? 'verify_document' : 'read_only_recover'),
     signals: payload.signals || lastSignals,
   };
@@ -186,14 +217,25 @@ async function main() {
       let finished = false;
       const pollReserveMs = 6000;
       const maxWaitSec = Math.max(90, Math.ceil(totalTimeoutMs / 1000));
+      const pollExpr = buildPollStateJs(task);
+      const pState = createProgressState({
+        nowMs: 0,
+        initialStage: 'accepted',
+        firstTextTimeoutMs: stageBudgets.first_text_timeout_ms,
+        firstTextSoftMs: stageBudgets.first_text_soft_ms,
+        stallTimeoutMs: stageBudgets.stall_timeout_ms,
+        stallSoftMs: stageBudgets.stall_soft_ms,
+        stablePollsRequired: 2,
+        maxProbeFailures: 4,
+      });
       let lastPollState = null;
 
       for (let w = 0; w < maxWaitSec; w++) {
         if (Date.now() > deadline - pollReserveMs && w > 0) break;
         const pollVal = await send('Runtime.evaluate', {
           returnByValue: true,
-          expression: BUILD_POLL_STATE_JS,
-        }, 5000).then((r) => r?.result?.value).catch(() => null);
+          expression: pollExpr,
+        }, 5000).then((r) => r?.result?.value).catch(() => ({ probeError: true }));
 
         // 兼容旧离线测试 mock 直接返回布尔值
         if (typeof pollVal === 'boolean') {
@@ -206,29 +248,44 @@ async function main() {
             break;
           }
           lastPollState = { ready: false, stopVisible: true, responseCount: 0, copyBtnCount: 0, bodyLen: 0, pageUrl: url };
-        } else if (pollVal && typeof pollVal === 'object') {
-          lastPollState = pollVal;
+        } else {
           const elapsedNow = Math.max(0, Date.now() - startTime);
-          if (typeof pollVal.bodyLen === 'number' && pollVal.bodyLen > lastBodyLen) {
-            lastBodyLen = pollVal.bodyLen;
-            lastProgressMs = elapsedNow;
+          const snap = (pollVal && typeof pollVal === 'object') ? pollVal : { probeError: true };
+          if (!snap.probeError) lastPollState = snap;
+          const step = stepProgressState(pState, snap, { nowMs: elapsedNow, expectedUrl: url });
+          firstTextMs = step.first_text_ms;
+          lastTextMs = step.last_text_ms;
+          lastConfirmedStage = step.last_confirmed_stage;
+          if (step.progressed && step.last_text_ms !== null) {
+            lastProgressMs = step.last_text_ms;
           }
-          lastSignals = {
-            stop_visible: Boolean(pollVal.stopVisible),
-            response_count: Number(pollVal.responseCount) || 0,
-            copy_button_count: Number(pollVal.copyBtnCount) || 0,
-            body_len_bucket: lengthBucket(pollVal.bodyLen),
-          };
-          if (pollVal.pageUrl && pollVal.pageUrl !== url) {
+          if (!snap.probeError) {
+            lastSignals = {
+              stop_visible: Boolean(snap.stopVisible),
+              response_count: Number(snap.responseCount) || 0,
+              response_shell: Boolean(snap.responseShell || Number(snap.responseCount) > 0),
+              copy_button_count: Number(snap.copyBtnCount) || 0,
+              body_len_bucket: lengthBucket(step.effective_text_len),
+              effective_text_len: step.effective_text_len,
+              turn_matched: Boolean(snap.turnMatched),
+              alt_visible_text_len: Number(snap.altVisibleTextLen) || 0,
+              alt_block_count: Number(snap.altBlockCount) || 0,
+            };
+          }
+          if (step.action === 'fail') {
+            detailReason = step.detail_reason;
             emitAndExit({
               ok: false,
               stage: 'needs_review',
-              reason: 'chat_url_mismatch',
-              can_recover: false,
-              next_action: 'manual_review',
+              last_confirmed_stage: step.last_confirmed_stage,
+              reason: step.reason,
+              detail_reason: step.detail_reason,
+              can_recover: step.can_recover,
+              forbid_redispatch: step.forbid_redispatch,
+              next_action: step.next_action,
             }, 4);
           }
-          if (pollVal.ready) {
+          if (step.action === 'candidate_ready') {
             if (readyObservedMonotonicMs === null) {
               readyObservedMonotonicMs = elapsedNow;
               readyObservedAt = new Date().toISOString();
@@ -236,36 +293,33 @@ async function main() {
             finished = true;
             break;
           }
-          if (elapsedNow - lastProgressMs >= noProgressMs && w > 0) {
-            const stallReason = pollVal.stopVisible
-              ? 'no_progress_timeout'
-              : (pollVal.responseCount === 0
-                  ? 'response_not_found'
-                  : (pollVal.copyBtnCount === 0 ? 'copy_button_missing' : 'no_progress_timeout'));
-            emitAndExit({
-              ok: false,
-              stage: pollVal.stopVisible ? 'generating' : 'needs_review',
-              reason: stallReason,
-              can_recover: true,
-              next_action: 'read_only_recover',
-            }, 4);
-          }
         }
         if (Date.now() > deadline - pollReserveMs) break;
         await sleep(1000);
       }
 
       if (!finished) {
+        const notReadyDetail = pState.firstTextMs === null
+          ? (pState.consecutiveMismatch >= 2
+              ? 'detector_mismatch'
+              : (pState.responseShellSeen ? 'empty_response_shell' : 'waiting_response'))
+          : (lastPollState?.stopVisible
+              ? 'generation_stalled'
+              : (lastPollState?.copyBtnCount === 0 ? 'copy_button_missing' : 'generation_stalled'));
         const notReadyReason = lastPollState?.stopVisible
           ? 'still_generating'
           : (lastPollState?.responseCount === 0
               ? 'response_not_found'
               : (lastPollState?.copyBtnCount === 0 ? 'copy_button_missing' : 'still_generating'));
+        detailReason = notReadyDetail;
         emitAndExit({
           ok: false,
-          stage: notReadyReason === 'still_generating' ? 'generating' : 'needs_review',
+          stage: 'needs_review',
+          last_confirmed_stage: pState.lastConfirmedStage,
           reason: notReadyReason,
+          detail_reason: notReadyDetail,
           can_recover: true,
+          forbid_redispatch: true,
           next_action: 'read_only_recover',
         }, 4);
       }

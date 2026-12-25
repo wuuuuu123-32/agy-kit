@@ -25,6 +25,12 @@ export const UNIT_EXTRACT_FAULTS = new Set([
   'extract_failed',
   'copy_unverified',
   'no_progress_timeout',
+  'empty_response_shell',
+  'waiting_response',
+  'generation_stalled',
+  'detector_mismatch',
+  'probe_unavailable',
+  'probe_error',
   'response_not_found',
   'still_generating',
 ]);
@@ -118,7 +124,13 @@ export function createBatchLedger({
       attempt_no: 0,
       isolated: false,
       last_reason: '',
+      detail_reason: '',
+      last_confirmed_stage: 'prepared',
       cleanup_reason: '',
+      first_text_ms: null,
+      last_text_ms: null,
+      effective_body_len: null,
+      last_body_progress_at: null,
       ready_observed_at: null,
       verified_at: null,
       ready_to_verified_ms: null,
@@ -179,7 +191,12 @@ export function recordUnitOutcome(ledger, unitId, patch = {}) {
   if (patch.target_id !== undefined) unit.target_id = String(patch.target_id || '');
   if (patch.run_id !== undefined) unit.run_id = String(patch.run_id || '');
   if (patch.last_reason !== undefined) unit.last_reason = String(patch.last_reason || '');
+  if (patch.detail_reason !== undefined) unit.detail_reason = String(patch.detail_reason || '');
+  if (patch.last_confirmed_stage !== undefined) unit.last_confirmed_stage = String(patch.last_confirmed_stage || unit.last_confirmed_stage || 'prepared');
   if (patch.cleanup_reason !== undefined) unit.cleanup_reason = String(patch.cleanup_reason || '');
+  if (patch.first_text_ms !== undefined) unit.first_text_ms = patch.first_text_ms === null ? null : Number(patch.first_text_ms);
+  if (patch.last_text_ms !== undefined) unit.last_text_ms = patch.last_text_ms === null ? null : Number(patch.last_text_ms);
+  if (patch.effective_body_len !== undefined) unit.effective_body_len = patch.effective_body_len === null ? null : Number(patch.effective_body_len);
   if (patch.ready_observed_at !== undefined) unit.ready_observed_at = patch.ready_observed_at || null;
   if (patch.verified_at !== undefined) unit.verified_at = patch.verified_at || null;
   if (patch.ready_to_verified_ms !== undefined) unit.ready_to_verified_ms = patch.ready_to_verified_ms;
@@ -188,13 +205,18 @@ export function recordUnitOutcome(ledger, unitId, patch = {}) {
   if (patch.attempt_no !== undefined) unit.attempt_no = Number(patch.attempt_no);
   const nowIso = new Date().toISOString();
   unit.updated_at = nowIso;
+  if (patch.body_progress_at) {
+    unit.last_body_progress_at = String(patch.body_progress_at);
+    ledger.last_effective_progress_at = String(patch.body_progress_at);
+  }
   if (!Array.isArray(unit.events)) unit.events = [];
   if (patch.stage && patch.stage !== prevStage) {
     unit.events.push({
       at: nowIso,
       stage: patch.stage,
       reason: String(patch.last_reason || patch.reason || ''),
-      body_len_bucket: patch.body_len_bucket || '0',
+      detail_reason: String(patch.detail_reason || ''),
+      body_len_bucket: patch.body_len_bucket !== undefined ? patch.body_len_bucket : null,
     });
     if (unit.events.length > 40) unit.events = unit.events.slice(-40);
     if (['accepted', 'generating', 'extracted', 'verified', 'content_approved'].includes(patch.stage)) {

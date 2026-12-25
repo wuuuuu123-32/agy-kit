@@ -16,11 +16,16 @@ import {
 } from './batch-ledger.mjs';
 import {
   BUILD_CLIPBOARD_EXTRACT_JS,
-  BUILD_POLL_STATE_JS,
+  buildPollStateJs,
   atomicPromoteFile,
   lengthBucket,
   validateExtractedMarkdown,
 } from './extract-core.mjs';
+import {
+  createProgressState,
+  resolveStageBudgets,
+  stepProgressState,
+} from './progress-state.mjs';
 import { cleanupChatById } from './cleanup-chat.mjs';
 import { evaluateRecoveryProbe, selectRecoveryTab } from './recover-chat.mjs';
 import { BUILD_AUTH_PROBE_JS, evaluateAuthState } from './web-auth.mjs';
@@ -165,12 +170,12 @@ function createRealDeps({ cdpPort, workdir, webModel = 'auto' }) {
       let conn;
       try {
         conn = await openCdpWs(found.tab.webSocketDebuggerUrl);
-        const r = await conn.send('Runtime.evaluate', { expression: BUILD_POLL_STATE_JS, returnByValue: true }, 5000);
+        const r = await conn.send('Runtime.evaluate', { expression: buildPollStateJs(unit.run_id || ''), returnByValue: true }, 5000);
         const val = r?.result?.value;
-        if (!val || typeof val !== 'object') return { ok: false, reason: 'poll_empty' };
+        if (!val || typeof val !== 'object') return { ok: false, probeError: true, reason: 'probe_unavailable' };
         return { ok: true, ...val };
       } catch {
-        return { ok: false, reason: 'browser_disconnected' };
+        return { ok: false, probeError: true, reason: 'browser_disconnected' };
       } finally {
         if (conn) try { conn.ws.close(); } catch {}
       }
@@ -284,6 +289,8 @@ export async function runBatchExecutor({
   timeoutSec = 1800,
   keepChat = false,
   noProgressMs = 90000,
+  firstTextTimeoutMs = 0,
+  stallTimeoutMs = 0,
   pollIntervalMs = 1000,
   stopFile = '',
   deps = null,
@@ -295,11 +302,31 @@ export async function runBatchExecutor({
   ledger.concurrency = cap;
   const effStopFile = stopFile || `${absLedger}.STOP`;
   const startMonotonic = Date.now();
-  const deadline = startMonotonic + Math.max(10, Number(timeoutSec) || 1800) * 1000;
+  const totalBudgetMs = Math.max(10, Number(timeoutSec) || 1800) * 1000;
+  const stageBudgets = resolveStageBudgets({
+    totalTimeoutMs: totalBudgetMs,
+    firstTextTimeoutMs,
+    stallTimeoutMs,
+    legacyNoProgressMs: noProgressMs,
+  });
+  const deadline = startMonotonic + totalBudgetMs;
   ledger.deadline_at = new Date(deadline).toISOString();
 
   const runtimeDeps = deps || createRealDeps({ cdpPort, workdir: absWorkdir, webModel });
-  const progressMap = new Map(); // unit_id -> { lastBodyLen, lastProgressAt, readyAtMonotonic, recoveredFromExisting }
+  const progressMap = new Map(); // unit_id -> { pState, readyAtMonotonic }
+  const makeUnitTracker = (initialStage = 'accepted') => ({
+    pState: createProgressState({
+      nowMs: Date.now(),
+      initialStage,
+      firstTextTimeoutMs: stageBudgets.first_text_timeout_ms,
+      firstTextSoftMs: stageBudgets.first_text_soft_ms,
+      stallTimeoutMs: stageBudgets.stall_timeout_ms,
+      stallSoftMs: stageBudgets.stall_soft_ms,
+      stablePollsRequired: 2,
+      maxProbeFailures: 4,
+    }),
+    readyAtMonotonic: null,
+  });
   const recoveredIds = new Set();
   const verifiedThisRun = [];
   const unitCharMap = new Map();
@@ -350,7 +377,7 @@ export async function runBatchExecutor({
             chat_url: rec.chat_url || u.chat_url,
             last_reason: '',
           });
-          progressMap.set(u.unit_id, { lastBodyLen: -1, lastProgressAt: Date.now(), readyAtMonotonic: null });
+          progressMap.set(u.unit_id, makeUnitTracker(rec.stage || 'accepted'));
         } else {
           recordUnitOutcome(ledger, u.unit_id, {
             stage: 'needs_review',
@@ -446,7 +473,7 @@ export async function runBatchExecutor({
             target_id: prep.target_id,
             last_reason: '',
           });
-          progressMap.set(unit.unit_id, { lastBodyLen: -1, lastProgressAt: Date.now(), readyAtMonotonic: null });
+          progressMap.set(unit.unit_id, makeUnitTracker(sub.stage === 'accepted' ? 'accepted' : 'chat_bound'));
         } else if (sub?.clicked === false) {
           recordUnitOutcome(ledger, unit.unit_id, {
             stage: 'prepared',
@@ -489,46 +516,69 @@ export async function runBatchExecutor({
         const nowMs = Date.now();
         let track = progressMap.get(u.unit_id);
         if (!track) {
-          track = { lastBodyLen: -1, lastProgressAt: nowMs, readyAtMonotonic: null };
+          track = makeUnitTracker(u.stage || 'accepted');
           progressMap.set(u.unit_id, track);
         }
 
-        if (!poll?.ok) {
-          const errReason = poll?.reason || 'browser_disconnected';
+        // 延迟绑定：高思考模型从 /app 切到 /app/<hex> 后立刻原子回填 chat_url
+        if (poll?.ok && !u.chat_url && typeof poll.pageUrl === 'string' && /^https:\/\/gemini\.google\.com\/app\/[0-9a-f]{12,32}$/i.test(poll.pageUrl)) {
+          recordUnitOutcome(ledger, u.unit_id, { chat_url: poll.pageUrl });
+          saveBatchLedger(absLedger, ledger);
+        }
+
+        const isProbeErr = !poll || !poll.ok;
+        const fatalTabMissing = isProbeErr && ['duplicate_gemini_tab', 'invalid_chat_url', 'no_gemini_tab'].includes(poll?.reason);
+        if (fatalTabMissing) {
           recordUnitOutcome(ledger, u.unit_id, {
             stage: 'needs_review',
             status: 'needs_review',
-            last_reason: errReason,
+            last_reason: poll.reason,
+            detail_reason: poll.reason,
+            last_confirmed_stage: track.pState.lastConfirmedStage,
           });
           saveBatchLedger(absLedger, ledger);
           continue;
         }
 
-        // 延迟绑定：高思考模型从 /app 切到 /app/<hex> 后立刻原子回填 chat_url
-        if (!u.chat_url && typeof poll.pageUrl === 'string' && /^https:\/\/gemini\.google\.com\/app\/[0-9a-f]{12,32}$/i.test(poll.pageUrl)) {
-          recordUnitOutcome(ledger, u.unit_id, { chat_url: poll.pageUrl });
+        const step = stepProgressState(
+          track.pState,
+          isProbeErr ? { probeError: true, reason: poll?.reason || 'browser_disconnected' } : poll,
+          { nowMs, expectedUrl: u.chat_url || '' }
+        );
+
+        if (step.progressed) {
+          const patch = {
+            stage: 'generating',
+            status: 'running',
+            first_text_ms: step.first_text_ms,
+            last_text_ms: step.last_text_ms,
+            effective_body_len: step.effective_text_len,
+            body_len_bucket: lengthBucket(step.effective_text_len),
+            last_confirmed_stage: step.last_confirmed_stage,
+            body_progress_at: new Date(nowMs).toISOString(),
+            last_reason: '',
+            detail_reason: '',
+          };
+          recordUnitOutcome(ledger, u.unit_id, patch);
+          saveBatchLedger(absLedger, ledger);
+        } else if (step.effective_text_len === 0 && u.effective_body_len === null) {
+          recordUnitOutcome(ledger, u.unit_id, {
+            effective_body_len: 0,
+            detail_reason: step.detail_reason,
+            last_confirmed_stage: step.last_confirmed_stage,
+          });
           saveBatchLedger(absLedger, ledger);
         }
 
-        if (typeof poll.bodyLen === 'number' && poll.bodyLen > track.lastBodyLen) {
-          track.lastBodyLen = poll.bodyLen;
-          track.lastProgressAt = nowMs;
-          if (u.stage !== 'generating') {
-            recordUnitOutcome(ledger, u.unit_id, {
-              stage: 'generating',
-              status: 'running',
-              body_len_bucket: lengthBucket(poll.bodyLen),
-              last_reason: '',
-            });
-            saveBatchLedger(absLedger, ledger);
-          }
-        }
-
-        if (poll.ready) {
+        if (step.action === 'candidate_ready') {
           if (track.readyAtMonotonic === null) {
             track.readyAtMonotonic = nowMs;
             recordUnitOutcome(ledger, u.unit_id, {
               ready_observed_at: new Date(nowMs).toISOString(),
+              first_text_ms: step.first_text_ms,
+              last_text_ms: step.last_text_ms,
+              effective_body_len: step.effective_text_len,
+              last_confirmed_stage: step.last_confirmed_stage,
             });
             saveBatchLedger(absLedger, ledger);
           }
@@ -536,17 +586,17 @@ export async function runBatchExecutor({
           continue;
         }
 
-        // 无进展超时：仅标记/隔离该单元，不阻塞其他健康页
-        if (nowMs - track.lastProgressAt >= noProgressMs) {
-          const stallReason = poll.stopVisible
-            ? 'no_progress_timeout'
-            : (poll.responseCount === 0
-                ? 'response_not_found'
-                : (poll.copyBtnCount === 0 ? 'copy_button_missing' : 'no_progress_timeout'));
+        if (step.action === 'fail') {
           recordUnitOutcome(ledger, u.unit_id, {
             stage: 'needs_review',
             status: 'needs_review',
-            last_reason: stallReason,
+            last_reason: step.reason || 'no_progress_timeout',
+            detail_reason: step.detail_reason || '',
+            last_confirmed_stage: step.last_confirmed_stage,
+            first_text_ms: step.first_text_ms,
+            last_text_ms: step.last_text_ms,
+            effective_body_len: step.effective_text_len,
+            body_len_bucket: step.effective_text_len === null ? null : lengthBucket(step.effective_text_len),
           });
           saveBatchLedger(absLedger, ledger);
         }
@@ -670,11 +720,16 @@ export async function runBatchExecutor({
   const unitMetrics = ledger.units.map((u) => ({
     unit_id: u.unit_id,
     stage: u.stage,
+    last_confirmed_stage: u.last_confirmed_stage || u.stage,
     attempt_no: Number(u.attempt_no) || 0,
     out_chars: unitCharMap.has(u.unit_id) ? unitCharMap.get(u.unit_id) : null,
+    first_text_ms: u.first_text_ms ?? null,
+    last_text_ms: u.last_text_ms ?? null,
+    effective_body_len: u.effective_body_len ?? null,
     ready_to_verified_ms: u.ready_to_verified_ms ?? null,
     cleanup_reason: u.cleanup_reason || '',
     last_reason: u.last_reason || '',
+    detail_reason: u.detail_reason || '',
   }));
   return {
     ok,
@@ -682,6 +737,7 @@ export async function runBatchExecutor({
     status: finalSummary.state,
     reason: ok ? 'ok' : (ledger.pause_reason || exitReason),
     concurrency: cap,
+    effective_budgets: stageBudgets,
     verified_this_run: verifiedThisRun,
     elapsed_ms: Math.max(0, finishedAt - startMonotonic),
     pilot_ms: pilotMs,
@@ -705,6 +761,8 @@ function parseArgs(argv) {
     else if (a === '--concurrency' && argv[i + 1]) opts.concurrency = Number(argv[++i]);
     else if (a === '--timeout-sec' && argv[i + 1]) opts.timeoutSec = Number(argv[++i]);
     else if (a === '--no-progress-ms' && argv[i + 1]) opts.noProgressMs = Number(argv[++i]);
+    else if (a === '--first-text-ms' && argv[i + 1]) opts.firstTextTimeoutMs = Number(argv[++i]);
+    else if (a === '--stall-ms' && argv[i + 1]) opts.stallTimeoutMs = Number(argv[++i]);
     else if (a === '--poll-ms' && argv[i + 1]) opts.pollIntervalMs = Number(argv[++i]);
     else if (a === '--stop-file' && argv[i + 1]) opts.stopFile = argv[++i];
     else if (a === '--keep-chat') opts.keepChat = true;
