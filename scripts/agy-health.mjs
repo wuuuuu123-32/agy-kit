@@ -1467,12 +1467,18 @@ function parseArgs(argv) {
     effective: false,
     repoRoot: '',
     days: 7,
+    explainTask: '',
+    workDb: '',
+    targetRoot: '',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--pretty') opts.pretty = true;
     else if (a === '--skip-version') opts.skipVersion = true;
     else if (a === '--effective') opts.effective = true;
+    else if (a === '--explain-task' && i + 1 < argv.length) opts.explainTask = argv[++i];
+    else if (a === '--work-db' && i + 1 < argv.length) opts.workDb = argv[++i];
+    else if (a === '--target-root' && i + 1 < argv.length) opts.targetRoot = argv[++i];
     else if (a === '--repo-root' && i + 1 < argv.length) opts.repoRoot = argv[++i];
     else if (a === '--days' && i + 1 < argv.length) opts.days = Number(argv[++i]);
     else if (a === '--workspace' && i + 1 < argv.length) opts.workspace = argv[++i];
@@ -1484,16 +1490,34 @@ function parseArgs(argv) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  try {
-    const opts = parseArgs(process.argv.slice(2));
-    const report = runHealthAudit(opts);
-    if (opts.pretty) {
-      process.stdout.write(formatPrettyReport(report) + '\n');
-    } else {
-      process.stdout.write(JSON.stringify(report) + '\n');
+  (async () => {
+    try {
+      const opts = parseArgs(process.argv.slice(2));
+      if (opts.explainTask) {
+        const verifyUrl = new URL('./work/verify.mjs', import.meta.url);
+        const mod = await import(verifyUrl);
+        const explained = mod.explainTaskEffective({
+          taskId: opts.explainTask,
+          repoRoot: opts.repoRoot || opts.workspace,
+          targetRoot: opts.targetRoot || join(opts.geminiHome, 'config'),
+          dbPath: opts.workDb || '',
+        });
+        if (opts.pretty) {
+          process.stdout.write(`${explained.data.oneLine}\n最高证实层级: ${explained.data.highestProvenLayer}\n`);
+        } else {
+          process.stdout.write(JSON.stringify(explained) + '\n');
+        }
+        return;
+      }
+      const report = runHealthAudit(opts);
+      if (opts.pretty) {
+        process.stdout.write(formatPrettyReport(report) + '\n');
+      } else {
+        process.stdout.write(JSON.stringify(report) + '\n');
+      }
+    } catch (err) {
+      process.stdout.write(JSON.stringify({ ok: false, error: err?.message || String(err) }) + '\n');
+      process.exit(1);
     }
-  } catch (err) {
-    process.stdout.write(JSON.stringify({ ok: false, error: err?.message || String(err) }) + '\n');
-    process.exit(1);
-  }
+  })();
 }
