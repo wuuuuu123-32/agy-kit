@@ -1,12 +1,23 @@
 /**
  * tandem-codex MCP Server (零依赖 stdio JSON-RPC 2.0)
- * 桥接 dsh-tandem/index.js 的 5 个工具（通过环境变量 AGY_TANDEM_DIR 或父目录自动解析）：
- *   tandem_status / tandem_delegate / tandem_consult / tandem_check / tandem_reject
+ *
+ * 1) 优先提供原生官方 Codex ChatGPT 桥接工具（codex_*）：
+ *    codex_status / codex_threads / codex_consult / codex_job / codex_preferences
+ *    零外部 DSH 依赖；initialize / tools/list 绝不启动 Codex 或加载 DSH。
+ * 2) 保留旧 dsh-tandem 通道（tandem_*）惰性加载兼容：
+ *    DSH 缺失、报错或挂起均不会阻塞 codex_*。
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { readMessages } from '../../mcp-frames.mjs';
+import {
+  CODEX_TOOL_DEFINITIONS,
+  executeCodexBridgeTool,
+  isCodexBridgeTool,
+} from './bridge/tools.mjs';
+import { BRIDGE_VERSION } from './bridge/constants.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
@@ -17,7 +28,8 @@ console.log = (...a) => console.error(...a);
 console.info = (...a) => console.error(...a);
 console.warn = (...a) => console.error(...a);
 
-const toolsMap = new Map();
+const LEGACY_DESC_PREFIX = '[旧第三方/DSH 通道，仅在用户明确指定原 tandem/DSH 通道时使用] ';
+const legacyToolsMap = new Map();
 
 function loadUserTandemConfig() {
   let base = {};
@@ -33,7 +45,6 @@ function loadUserTandemConfig() {
   return {
     ...base,
     workRoots: [...roots],
-    // AGY 下不走 DSH 宿主 user-role 注入，保留工具本身的会审标记与账本能力
     reviewGuardNotice: 'off',
     autoRescue: false,
   };
@@ -48,8 +59,8 @@ function makeCordisMockCtx() {
   };
   const toolsService = {
     register(def) {
-      if (def && def.name) toolsMap.set(def.name, def);
-      return () => { toolsMap.delete(def?.name); };
+      if (def && def.name) legacyToolsMap.set(def.name, def);
+      return () => { legacyToolsMap.delete(def?.name); };
     },
   };
   const services = { tools: toolsService };
@@ -73,7 +84,7 @@ function normalizeSchema(params) {
   return { type: 'object', properties: params };
 }
 
-function renderResult(tool, args, value) {
+function renderLegacyResult(tool, args, value) {
   try {
     if (tool.output && typeof tool.output.render === 'function') {
       const blocks = tool.output.render(args, value);
@@ -89,10 +100,10 @@ function renderResult(tool, args, value) {
   return [{ type: 'text', text: JSON.stringify(value, null, 2) }];
 }
 
-let bootPromise = null;
-async function ensureBooted() {
-  if (bootPromise) return bootPromise;
-  bootPromise = (async () => {
+let legacyBootPromise = null;
+async function ensureLegacyBooted() {
+  if (legacyBootPromise) return legacyBootPromise;
+  legacyBootPromise = (async () => {
     const upstreamDir = process.env.AGY_TANDEM_DIR || path.resolve(PLUGIN_ROOT, '..');
     const upstreamEntry = path.join(upstreamDir, 'index.js');
     if (!fs.existsSync(upstreamEntry)) {
@@ -103,7 +114,38 @@ async function ensureBooted() {
     const cfg = loadUserTandemConfig();
     await mod.apply(ctx, cfg);
   })();
-  return bootPromise;
+  // 若加载失败，清除 Promise 以允许后续诊断或显式重试，同时不影响 codex_*
+  legacyBootPromise.catch(() => {
+    legacyBootPromise = null;
+  });
+  return legacyBootPromise;
+}
+
+async function probeLegacyToolsBounded(timeoutMs = 1500) {
+  if (process.env.AGY_TANDEM_DISABLE_LEGACY === '1') return [];
+  const upstreamDir = process.env.AGY_TANDEM_DIR || path.resolve(PLUGIN_ROOT, '..');
+  const upstreamEntry = path.join(upstreamDir, 'index.js');
+  if (!fs.existsSync(upstreamEntry)) return [];
+
+  let timer = null;
+  try {
+    await Promise.race([
+      ensureLegacyBooted(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('legacy_probe_timeout')), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    return [...legacyToolsMap.values()].map((t) => ({
+      name: t.name,
+      description: `${LEGACY_DESC_PREFIX}${t.description || ''}`,
+      inputSchema: normalizeSchema(t.parameters),
+    }));
+  } catch {
+    return [];
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function send(msg) {
@@ -122,7 +164,7 @@ async function handleMessage(raw) {
       result: {
         protocolVersion: params?.protocolVersion || '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'tandem-codex-mcp', version: '1.0.1' },
+        serverInfo: { name: 'tandem-codex-mcp', version: BRIDGE_VERSION },
       },
     });
     return;
@@ -133,23 +175,9 @@ async function handleMessage(raw) {
     return;
   }
 
-  try {
-    await ensureBooted();
-  } catch (e) {
-    send({
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32603, message: `tandem boot failed: ${e?.stack || e?.message || e}` },
-    });
-    return;
-  }
-
   if (method === 'tools/list') {
-    const tools = [...toolsMap.values()].map((t) => ({
-      name: t.name,
-      description: t.description || '',
-      inputSchema: normalizeSchema(t.parameters),
-    }));
+    const legacyTools = await probeLegacyToolsBounded(1500);
+    const tools = [...CODEX_TOOL_DEFINITIONS, ...legacyTools];
     send({ jsonrpc: '2.0', id, result: { tools } });
     return;
   }
@@ -157,12 +185,42 @@ async function handleMessage(raw) {
   if (method === 'tools/call') {
     const toolName = params?.name;
     const args = params?.arguments || {};
-    const tool = toolsMap.get(toolName);
+
+    // 新官方 Codex 桥接分支：零 DSH 依赖
+    if (isCodexBridgeTool(toolName)) {
+      const resp = await executeCodexBridgeTool(toolName, args);
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: !resp.ok,
+          content: [{ type: 'text', text: JSON.stringify(resp) }],
+        },
+      });
+      return;
+    }
+
+    // 旧 tandem_* 显式调用分支：惰性加载，绝不牵连 codex_*
+    try {
+      await ensureLegacyBooted();
+    } catch (e) {
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: `旧 tandem/DSH 通道不可用: ${e?.message || e}` }],
+        },
+      });
+      return;
+    }
+
+    const tool = legacyToolsMap.get(toolName);
     if (!tool) {
       send({
         jsonrpc: '2.0',
         id,
-        result: { isError: true, content: [{ type: 'text', text: `Unknown tandem tool: ${toolName}` }] },
+        result: { isError: true, content: [{ type: 'text', text: `Unknown tool: ${toolName}` }] },
       });
       return;
     }
@@ -174,13 +232,13 @@ async function handleMessage(raw) {
         cwd: process.cwd(),
       };
       const value = await tool.execute(args, execCtx);
-      const content = renderResult(tool, args, value);
+      const content = renderLegacyResult(tool, args, value);
       send({ jsonrpc: '2.0', id, result: { content } });
     } catch (e) {
       send({
         jsonrpc: '2.0',
         id,
-        result: { isError: true, content: [{ type: 'text', text: String(e?.stack || e?.message || e) }] },
+        result: { isError: true, content: [{ type: 'text', text: String(e?.message || e) }] },
       });
     }
     return;
@@ -189,5 +247,4 @@ async function handleMessage(raw) {
   send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
 }
 
-import { readMessages } from '../../mcp-frames.mjs';
 readMessages(process.stdin, handleMessage);

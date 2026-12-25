@@ -1,11 +1,11 @@
 {
   "name": "tandem-codex",
-  "displayName": "双 Agent 协作（主 Agent + 本地 Codex）",
-  "version": "1.0.1",
-  "description": "移植自 dsh-tandem：把本地 Codex(GPT) 的 5 个协作工具（tandem_status / tandem_delegate / tandem_consult / tandem_check / tandem_reject）以 MCP 形式接入 Antigravity，实现跨模型独立方案盲审、并行派活与冻结判据机械验收闭环。",
+  "displayName": "AGY-Codex 官方桥接与协作",
+  "version": "2.0.0",
+  "description": "默认通过本机官方 Codex（ChatGPT 登录通道，GPT-6.3 Astra / High）提供只读技术咨询、续聊、独立盲审、历史分支、受限讨论与桥接偏好管理（codex_* 工具族，零 DSH 依赖）。同时保留旧 tandem_* 第三方/DSH 通道的惰性兼容。",
   "suggestedPrompts": [
-    "调用 tandem_status 检查本地 Codex 协作环境是否就绪",
-    "用 tandem_consult 让 Codex 盲审一下这个架构方案",
-    "把这几个独立子任务用 tandem_delegate 派给 Codex 并行执行并验收"
+    "让 Codex 设计一下这个功能的优化方案",
+    "让 Codex 盲审这份方案，不要给它看你的结论",
+    "检查 Codex 桥接通道状态和当前生效偏好"
   ]
 }

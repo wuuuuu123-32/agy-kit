@@ -276,3 +276,6 @@ if ($LASTEXITCODE) { throw 'desktop tests failed' }
 & ./tests/quiet-browser.ps1
 node tests/model-policy.mjs
 if ($LASTEXITCODE) { throw 'model policy tests failed' }
+
+node --test tests/codex-bridge.mjs
+if ($LASTEXITCODE) { throw 'codex-bridge tests failed' }

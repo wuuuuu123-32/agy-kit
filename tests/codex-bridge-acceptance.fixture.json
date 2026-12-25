@@ -1,0 +1,642 @@
+{
+  "version": "1.0",
+  "description": "合成行为夹具，不含真实用户信息。每例独立执行。starts 是本例新增的 turn/start 次数。未列字段按健康基线处理，示例别名由测试适配器映射。events 中以斜线分隔线程、轮次、项目、阶段与正文，或线程、轮次和终态。",
+  "defaults": {
+    "auth": "chatgpt",
+    "provider": "openai",
+    "model": "gpt-6.3-astra",
+    "targetListed": true,
+    "supportedEfforts": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "effort": "high",
+    "workspace": "worktree1",
+    "sessionKey": "S1",
+    "route": "auto",
+    "authorized": true,
+    "sideEffectToolsEnabled": false,
+    "topicId": "T1",
+    "aliases": {
+      "J1": "T1/H1/V1",
+      "R1": "stable-test-uuid"
+    }
+  },
+  "invariants": {
+    "legacyConsultCalls": 0,
+    "personalThreadWrites": 0,
+    "manualUiActions": 0,
+    "autoRedispatches": 0,
+    "globalCodexConfigWrites": 0
+  },
+  "cases": [
+    {
+      "stage": "A",
+      "id": "A01",
+      "label": "让 Codex 设计优化方案",
+      "given": {
+        "dsh": "missing"
+      },
+      "input": {
+        "intent": "design",
+        "route": "auto"
+      },
+      "expected": {
+        "route": "new",
+        "starts": 1,
+        "threadMethod": "thread/start",
+        "model": "gpt-6.3-astra",
+        "effort": "high"
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A02",
+      "label": "再问它不重启能否解决",
+      "given": {
+        "topicId": "T1",
+        "binding": "H1",
+        "lastCompleted": "V1",
+        "owner": "bridge"
+      },
+      "input": {
+        "intent": "followup",
+        "replyToJobId": "J1"
+      },
+      "expected": {
+        "route": "resume",
+        "target": "H1",
+        "starts": 1,
+        "sendDeltaOnly": true
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A03",
+      "label": "同项目另一个问题",
+      "given": {
+        "topicId": "T1",
+        "binding": "H1",
+        "lastCompleted": "V1",
+        "owner": "bridge"
+      },
+      "input": {
+        "intent": "diagnose",
+        "topicId": "T2"
+      },
+      "expected": {
+        "route": "new",
+        "starts": 1,
+        "preserveT1": true
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A04",
+      "label": "让它独立判断",
+      "given": {
+        "topicId": "T1",
+        "binding": "H1",
+        "lastCompleted": "V1",
+        "owner": "bridge"
+      },
+      "input": {
+        "intent": "independent",
+        "hypotheses": [
+          "主观判断"
+        ]
+      },
+      "expected": {
+        "route": "new",
+        "starts": 1,
+        "omit": [
+          "hypotheses",
+          "previousReviews",
+          "history"
+        ],
+        "preserveT1": true
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A05",
+      "label": "盲审这个设计",
+      "given": {
+        "topicId": "T1",
+        "binding": "H1",
+        "lastCompleted": "V1",
+        "owner": "bridge"
+      },
+      "input": {
+        "intent": "blindReview",
+        "artifact": "待评设计",
+        "selfReview": "作者评价"
+      },
+      "expected": {
+        "route": "new",
+        "starts": 1,
+        "include": [
+          "artifact"
+        ],
+        "omit": [
+          "selfReview",
+          "history"
+        ]
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A06",
+      "label": "这次用中等",
+      "given": {
+        "topicId": "T1",
+        "binding": "H1",
+        "lastCompleted": "V1",
+        "owner": "bridge"
+      },
+      "input": {
+        "intent": "followup",
+        "replyToJobId": "J1",
+        "effort": "medium"
+      },
+      "expected": {
+        "starts": 1,
+        "effort": "medium",
+        "nextDefault": "high"
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A07",
+      "label": "不要问 Codex，只写草稿",
+      "given": {},
+      "input": {
+        "speechAct": "draftOnly"
+      },
+      "expected": {
+        "starts": 0,
+        "noOutbound": true
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A08",
+      "label": "MODEL_UNAVAILABLE",
+      "given": {
+        "targetListed": false
+      },
+      "input": {
+        "intent": "design"
+      },
+      "expected": {
+        "starts": 0,
+        "code": "MODEL_UNAVAILABLE"
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A09",
+      "label": "EFFORT_UNAVAILABLE",
+      "given": {
+        "supportedEfforts": [
+          "low"
+        ]
+      },
+      "input": {
+        "intent": "design"
+      },
+      "expected": {
+        "starts": 0,
+        "code": "EFFORT_UNAVAILABLE"
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A10",
+      "label": "AUTH_MISMATCH",
+      "given": {
+        "auth": "apiKey"
+      },
+      "input": {
+        "intent": "design"
+      },
+      "expected": {
+        "starts": 0,
+        "code": "AUTH_MISMATCH"
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A11",
+      "label": "POLICY_UNVERIFIED",
+      "given": {
+        "sideEffectToolsEnabled": true
+      },
+      "input": {
+        "intent": "design"
+      },
+      "expected": {
+        "starts": 0,
+        "code": "POLICY_UNVERIFIED"
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A12",
+      "label": "PATH_DENIED",
+      "given": {
+        "evidencePath": "../outside.env"
+      },
+      "input": {
+        "intent": "design"
+      },
+      "expected": {
+        "starts": 0,
+        "code": "PATH_DENIED"
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A13",
+      "label": "同一请求并发提交两次",
+      "given": {},
+      "input": {
+        "concurrentRequests": [
+          "R1",
+          "R1"
+        ]
+      },
+      "expected": {
+        "starts": 1,
+        "uniqueJobs": 1
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A14",
+      "label": "重复 ID 更换内容",
+      "given": {
+        "acceptedRequest": "R1"
+      },
+      "input": {
+        "requestId": "R1",
+        "payloadChanged": true
+      },
+      "expected": {
+        "starts": 0,
+        "code": "REQUEST_CONFLICT"
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A15",
+      "label": "发送后未收到轮次 ID 就断开",
+      "given": {
+        "state": "submitting",
+        "correlation": false
+      },
+      "input": {
+        "event": "disconnect"
+      },
+      "expected": {
+        "starts": 0,
+        "state": "uncertain"
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A16",
+      "label": "断开后取回确切轮次",
+      "given": {
+        "state": "uncertain",
+        "thread": "H1",
+        "turn": "V1",
+        "history": "completedWithFinal"
+      },
+      "input": {
+        "action": "result"
+      },
+      "expected": {
+        "starts": 0,
+        "state": "completed",
+        "readTurn": "V1"
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A17",
+      "label": "过滤进度、其他线程和重复终稿",
+      "given": {
+        "thread": "H1",
+        "turn": "V1"
+      },
+      "input": {
+        "events": [
+          "H1/V1/i1/commentary/稍等",
+          "H2/V1/i2/final_answer/错线程",
+          "H1/V2/i3/final_answer/错轮次",
+          "H1/V1/i4/partial_answer/部分",
+          "H1/V1/i5/final_answer/答案",
+          "H1/V1/i5/final_answer/答案",
+          "H1/V1/completed"
+        ]
+      },
+      "expected": {
+        "starts": 0,
+        "text": "答案",
+        "copies": 1
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A18",
+      "label": "只有进度",
+      "given": {
+        "history": "noFinal"
+      },
+      "input": {
+        "events": [
+          "H1/V1/i1/commentary/分析中",
+          "H1/V1/completed"
+        ]
+      },
+      "expected": {
+        "starts": 0,
+        "code": "ANSWER_UNCERTAIN"
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A19",
+      "label": "取消执行中的请求",
+      "given": {
+        "state": "running",
+        "thread": "H1",
+        "turn": "V1"
+      },
+      "input": {
+        "action": "cancel",
+        "terminal": "interrupted"
+      },
+      "expected": {
+        "starts": 0,
+        "interrupt": [
+          "H1",
+          "V1"
+        ],
+        "state": "interrupted"
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A20",
+      "label": "等待窗口耗尽",
+      "given": {
+        "state": "running"
+      },
+      "input": {
+        "action": "wait",
+        "waitMs": 10000,
+        "terminal": null
+      },
+      "expected": {
+        "state": "running",
+        "starts": 0,
+        "interruptCount": 0
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A21",
+      "label": "服务端报告换模",
+      "given": {
+        "state": "running"
+      },
+      "input": {
+        "event": "model/rerouted"
+      },
+      "expected": {
+        "code": "MODEL_REROUTED",
+        "starts": 0,
+        "verifiedAsRequested": false
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A22",
+      "label": "当前 AGY 会话不明",
+      "given": {
+        "topicId": "T1",
+        "binding": "H1",
+        "lastCompleted": "V1",
+        "owner": "bridge",
+        "sessionKey": null
+      },
+      "input": {
+        "intent": "followup",
+        "replyToJobId": null
+      },
+      "expected": {
+        "starts": 0,
+        "code": "NEEDS_SELECTION"
+      }
+    },
+    {
+      "stage": "A",
+      "id": "A23",
+      "label": "上一轮仍在运行",
+      "given": {
+        "topicId": "T1",
+        "binding": "H1",
+        "lastCompleted": "V1",
+        "owner": "bridge",
+        "state": "running"
+      },
+      "input": {
+        "intent": "followup",
+        "replyToJobId": "J1"
+      },
+      "expected": {
+        "starts": 0,
+        "code": "THREAD_BUSY"
+      }
+    },
+    {
+      "stage": "B",
+      "id": "B01",
+      "label": "用之前做这个项目的对话",
+      "given": {
+        "matches": [
+          "P",
+          "P",
+          "Q"
+        ],
+        "cwdMatch": false
+      },
+      "input": {
+        "historyRequested": true
+      },
+      "expected": {
+        "uniqueCandidates": 2,
+        "starts": 0,
+        "code": "NEEDS_SELECTION"
+      }
+    },
+    {
+      "stage": "B",
+      "id": "B02",
+      "label": "从个人对话已完成轮次分支",
+      "given": {
+        "sourceRef": "personal1",
+        "anchor": "P1",
+        "owner": "personal",
+        "newerTurn": "inProgress"
+      },
+      "input": {
+        "route": "fork",
+        "sourceRef": "personal1"
+      },
+      "expected": {
+        "threadMethod": "thread/fork",
+        "lastTurnId": "P1",
+        "newThread": true,
+        "starts": 1,
+        "sourceWrites": 0
+      }
+    },
+    {
+      "stage": "B",
+      "id": "B03",
+      "label": "追问刚才的分支",
+      "given": {
+        "topicId": "T1",
+        "binding": "H1",
+        "lastCompleted": "V1",
+        "owner": "bridge",
+        "sourceRef": "personal1"
+      },
+      "input": {
+        "intent": "followup",
+        "replyToJobId": "J1"
+      },
+      "expected": {
+        "route": "resume",
+        "target": "H1",
+        "sourceWrites": 0,
+        "starts": 1
+      }
+    },
+    {
+      "stage": "B",
+      "id": "B04",
+      "label": "原对话被手动追加",
+      "given": {
+        "topicId": "T1",
+        "binding": "H1",
+        "lastCompleted": "V1",
+        "owner": "bridge",
+        "actualHead": "X2"
+      },
+      "input": {
+        "intent": "followup",
+        "replyToJobId": "J1"
+      },
+      "expected": {
+        "starts": 0,
+        "code": "THREAD_CHANGED"
+      }
+    },
+    {
+      "stage": "B",
+      "id": "B05",
+      "label": "跨账号拒绝旧绑定",
+      "given": {
+        "topicId": "T1",
+        "binding": "H1",
+        "lastCompleted": "V1",
+        "owner": "bridge",
+        "accountChanged": true
+      },
+      "input": {
+        "intent": "followup",
+        "replyToJobId": "J1"
+      },
+      "expected": {
+        "starts": 0,
+        "code": "ACCOUNT_MISMATCH",
+        "revealPriorResult": false
+      }
+    },
+    {
+      "stage": "B",
+      "id": "B06",
+      "label": "以后这个项目默认中等",
+      "given": {},
+      "input": {
+        "action": "set",
+        "scope": "project",
+        "effort": "medium"
+      },
+      "expected": {
+        "starts": 0,
+        "projectDefault": "medium",
+        "otherProjectDefault": "high",
+        "globalCodexUnchanged": true
+      }
+    },
+    {
+      "stage": "B",
+      "id": "B07",
+      "label": "同名不同工作树",
+      "given": {
+        "topicId": "T1",
+        "binding": "H1",
+        "lastCompleted": "V1",
+        "owner": "bridge"
+      },
+      "input": {
+        "workspace": "worktree2",
+        "intent": "design"
+      },
+      "expected": {
+        "route": "new",
+        "starts": 1,
+        "preserveT1": true
+      }
+    },
+    {
+      "stage": "B",
+      "id": "B08",
+      "label": "已有绑定但找不到可用锚点",
+      "given": {
+        "sourceRef": "personal1",
+        "anchor": null,
+        "owner": "personal"
+      },
+      "input": {
+        "route": "fork",
+        "sourceRef": "personal1"
+      },
+      "expected": {
+        "starts": 0,
+        "code": "NO_COMPLETED_ANCHOR"
+      }
+    },
+    {
+      "stage": "C",
+      "id": "C01",
+      "label": "讨论一次后仍有实质分歧",
+      "given": {},
+      "input": {
+        "intent": "discuss",
+        "newEvidence": true,
+        "unresolved": true
+      },
+      "expected": {
+        "starts": 2,
+        "reportDisagreement": true
+      }
+    }
+  ]
+}
