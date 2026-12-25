@@ -137,16 +137,50 @@ function initSchema(db) {
     );
   `);
 
-  // 幂等平滑迁移旧库：按需补齐自动命名与议题复用字段
+  // 幂等平滑迁移旧库：按需补齐自动命名、议题复用、角色指针、讨论周期与自测归档字段
   ensureColumn(db, 'topics', 'topic_key', 'TEXT');
   ensureColumn(db, 'topics', 'topic_kind', "TEXT NOT NULL DEFAULT 'formal'");
   ensureColumn(db, 'topics', 'thread_name', 'TEXT');
   ensureColumn(db, 'topics', 'thread_named', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'topics', 'purpose', "TEXT NOT NULL DEFAULT 'production'");
+  ensureColumn(db, 'topics', 'test_run_id', 'TEXT');
+  ensureColumn(db, 'topics', 'user_renamed', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'topics', 'parent_topic_id', 'TEXT');
+  ensureColumn(db, 'topics', 'derived_from_thread_id', 'TEXT');
+  ensureColumn(db, 'topics', 'archived_at', 'INTEGER');
+  ensureColumn(db, 'topics', 'role', 'TEXT');
   ensureColumn(db, 'jobs', 'topic_title', 'TEXT');
   ensureColumn(db, 'jobs', 'thread_name', 'TEXT');
+  ensureColumn(db, 'jobs', 'purpose', "TEXT NOT NULL DEFAULT 'production'");
+  ensureColumn(db, 'jobs', 'test_run_id', 'TEXT');
+  ensureColumn(db, 'jobs', 'review_mode', 'TEXT');
+  ensureColumn(db, 'jobs', 'design_ref', 'TEXT');
+  ensureColumn(db, 'jobs', 'review_cycle_id', 'TEXT');
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_topics_key
       ON topics (account_hash, workspace_key, topic_key, topic_kind);
+
+    CREATE TABLE IF NOT EXISTS session_pointers (
+      account_hash TEXT NOT NULL,
+      workspace_key TEXT NOT NULL,
+      session_key TEXT NOT NULL,
+      main_topic_id TEXT,
+      last_consult_job_id TEXT,
+      designer_job_id TEXT,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (account_hash, workspace_key, session_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS review_cycles (
+      cycle_id TEXT PRIMARY KEY,
+      account_hash TEXT NOT NULL,
+      workspace_key TEXT NOT NULL,
+      topic_id TEXT,
+      turns_used INTEGER NOT NULL DEFAULT 0,
+      max_turns INTEGER NOT NULL DEFAULT 2,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
   `);
 }
 
@@ -258,6 +292,12 @@ export function createTopic(db, {
   topicKind = 'formal',
   threadName = null,
   threadNamed = 0,
+  purpose = 'production',
+  testRunId = null,
+  userRenamed = 0,
+  parentTopicId = null,
+  derivedFromThreadId = null,
+  role = null,
   bridgeThreadId = null,
   owner = 'bridge',
   lastCompletedTurnId = null,
@@ -270,13 +310,16 @@ export function createTopic(db, {
     INSERT INTO topics (
       topic_id, account_hash, workspace_key, session_key, label,
       topic_key, topic_kind, thread_name, thread_named,
+      purpose, test_run_id, user_renamed, parent_topic_id, derived_from_thread_id, role,
       bridge_thread_id, owner, last_completed_turn_id,
       source_thread_id, source_anchor_turn_id, head_commit,
       turn_count, discuss_turns, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
   `).run(
     topicId, accountHash, workspaceKey, sessionKey, label,
     topicKey, topicKind, threadName, threadNamed ? 1 : 0,
+    purpose || 'production', testRunId || null, userRenamed ? 1 : 0,
+    parentTopicId || null, derivedFromThreadId || null, role || null,
     bridgeThreadId, owner, lastCompletedTurnId,
     sourceThreadId, sourceAnchorTurnId, headCommit,
     now, now
@@ -344,11 +387,13 @@ export function updateTopic(db, topicId, patch) {
     'bridge_thread_id', 'last_completed_turn_id', 'source_thread_id',
     'source_anchor_turn_id', 'head_commit', 'turn_count', 'discuss_turns',
     'label', 'topic_key', 'topic_kind', 'thread_name', 'thread_named',
+    'purpose', 'test_run_id', 'user_renamed', 'parent_topic_id',
+    'derived_from_thread_id', 'archived_at', 'role',
   ];
   for (const k of allowed) {
     if (patch[k] !== undefined) {
       fields.push(`${k} = ?`);
-      values.push(k === 'thread_named' ? (patch[k] ? 1 : 0) : patch[k]);
+      values.push(k === 'thread_named' || k === 'user_renamed' ? (patch[k] ? 1 : 0) : patch[k]);
     }
   }
   if (!fields.length) return getTopic(db, topicId);
@@ -493,4 +538,84 @@ export function getCandidate(db, ref, accountHash, workspaceKey) {
     return null;
   }
   return row;
+}
+
+export function getSessionPointers(db, accountHash, workspaceKey, sessionKey) {
+  if (!sessionKey) return null;
+  return db.prepare(`
+    SELECT * FROM session_pointers
+    WHERE account_hash = ? AND workspace_key = ? AND session_key = ?
+  `).get(accountHash, workspaceKey, sessionKey) || null;
+}
+
+export function upsertSessionPointers(db, {
+  accountHash,
+  workspaceKey,
+  sessionKey,
+  mainTopicId = undefined,
+  lastConsultJobId = undefined,
+  designerJobId = undefined,
+}) {
+  if (!sessionKey) return null;
+  const existing = getSessionPointers(db, accountHash, workspaceKey, sessionKey);
+  const now = Date.now();
+  const nextMain = mainTopicId !== undefined ? mainTopicId : (existing?.main_topic_id || null);
+  const nextLast = lastConsultJobId !== undefined ? lastConsultJobId : (existing?.last_consult_job_id || null);
+  const nextDesigner = designerJobId !== undefined ? designerJobId : (existing?.designer_job_id || null);
+  db.prepare(`
+    INSERT INTO session_pointers (
+      account_hash, workspace_key, session_key, main_topic_id, last_consult_job_id, designer_job_id, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(account_hash, workspace_key, session_key) DO UPDATE SET
+      main_topic_id = excluded.main_topic_id,
+      last_consult_job_id = excluded.last_consult_job_id,
+      designer_job_id = excluded.designer_job_id,
+      updated_at = excluded.updated_at
+  `).run(accountHash, workspaceKey, sessionKey, nextMain, nextLast, nextDesigner, now);
+  return getSessionPointers(db, accountHash, workspaceKey, sessionKey);
+}
+
+export function getReviewCycle(db, cycleId) {
+  if (!cycleId) return null;
+  return db.prepare('SELECT * FROM review_cycles WHERE cycle_id = ?').get(String(cycleId)) || null;
+}
+
+export function ensureReviewCycle(db, {
+  cycleId,
+  accountHash,
+  workspaceKey,
+  topicId = null,
+  maxTurns = DEFAULTS.maxDiscussTurns,
+}) {
+  const existing = getReviewCycle(db, cycleId);
+  if (existing) return existing;
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO review_cycles (cycle_id, account_hash, workspace_key, topic_id, turns_used, max_turns, created_at, updated_at)
+    VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+  `).run(String(cycleId), accountHash, workspaceKey, topicId, maxTurns, now, now);
+  return getReviewCycle(db, cycleId);
+}
+
+export function incrementReviewCycleTurns(db, cycleId) {
+  const existing = getReviewCycle(db, cycleId);
+  if (!existing) return null;
+  db.prepare('UPDATE review_cycles SET turns_used = turns_used + 1, updated_at = ? WHERE cycle_id = ?')
+    .run(Date.now(), String(cycleId));
+  return getReviewCycle(db, cycleId);
+}
+
+export function listDerivedTopics(db, accountHash, workspaceKey, topicOrThreadId) {
+  return db.prepare(`
+    SELECT * FROM topics
+    WHERE account_hash = ? AND workspace_key = ?
+      AND (parent_topic_id = ? OR source_thread_id = ? OR derived_from_thread_id = ?)
+  `).all(accountHash, workspaceKey, topicOrThreadId, topicOrThreadId, topicOrThreadId);
+}
+
+export function invalidateAccountEphemeralState(db, activeAccountHash) {
+  if (!activeAccountHash) return;
+  try {
+    db.prepare('DELETE FROM candidates WHERE account_hash != ?').run(activeAccountHash);
+  } catch {}
 }

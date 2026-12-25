@@ -36,6 +36,17 @@ export const INTENTS = Object.freeze([
   'discuss',
 ]);
 
+export const PURPOSES = Object.freeze([
+  'production',
+  'review',
+  'independent',
+  'e2e',
+]);
+
+export const REVIEW_MODES = Object.freeze(['verify']);
+
+export const AUTO_ARCHIVE_SELF_TEST_DEFAULT = false;
+
 export const ROUTES = Object.freeze(['auto', 'new', 'resume', 'fork']);
 
 export const JOB_STATES = Object.freeze([

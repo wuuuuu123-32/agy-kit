@@ -1,8 +1,11 @@
 import {
+  ACTIVE_JOB_STATES,
   BRIDGE_VERSION,
   DEFAULTS,
   EFFORT_VALUES,
   INTENTS,
+  PURPOSES,
+  REVIEW_MODES,
   ROUTES,
 } from './constants.mjs';
 import {
@@ -27,6 +30,8 @@ import {
   getCandidate,
   getJob,
   getTopic,
+  invalidateAccountEphemeralState,
+  listDerivedTopics,
   listTopicsForWorkspace,
   openStore,
   resolveEffectivePreferences,
@@ -94,12 +99,14 @@ export const CODEX_TOOL_DEFINITIONS = [
       additionalProperties: false,
       required: ['action', 'workspace'],
       properties: {
-        action: { type: 'string', enum: ['list', 'bind', 'unbind', 'topics', 'rename'] },
+        action: { type: 'string', enum: ['list', 'bind', 'unbind', 'topics', 'rename', 'archive_preview', 'archive_tests'] },
         workspace: { type: 'string' },
         topicId: { type: 'string' },
         topicTitle: { type: 'string', description: 'rename 时的新议题标题（仅重命名桥接拥有的议题）' },
         query: { type: 'string' },
         candidateRef: { type: 'string' },
+        testRunId: { type: 'string', description: '可选自测批次 ID' },
+        confirmAutoArchive: { type: 'boolean', description: '显式确认自动归档纯自测终态线程（默认关闭）' },
       },
     },
   },
@@ -119,6 +126,11 @@ export const CODEX_TOOL_DEFINITIONS = [
         topicTitle: { type: 'string', description: '简洁议题标题，用于自动命名对话及正式咨询跨会话按议题复用' },
         replyToJobId: { type: 'string' },
         sourceRef: { type: 'string' },
+        reviewMode: { type: 'string', enum: [...REVIEW_MODES] },
+        designRef: { type: 'string' },
+        reviewCycleId: { type: 'string' },
+        purpose: { type: 'string', enum: [...PURPOSES] },
+        testRunId: { type: 'string' },
         model: { type: 'string' },
         effort: { type: 'string', enum: [...EFFORT_VALUES] },
         handoff: {
@@ -163,6 +175,7 @@ export const CODEX_TOOL_DEFINITIONS = [
       properties: {
         action: { type: 'string', enum: ['status', 'wait', 'result', 'cancel'] },
         jobId: { type: 'string' },
+        workspace: { type: 'string' },
         waitMs: { type: 'integer', minimum: 0, maximum: 20000 },
         cursor: { type: 'integer', minimum: 0 },
       },
@@ -269,12 +282,18 @@ export async function executeCodexBridgeTool(name, args = {}) {
     }
 
     if (name === 'codex_threads') {
-      rejectUnknownKeys(args, new Set(['action', 'workspace', 'topicId', 'topicTitle', 'query', 'candidateRef']));
+      rejectUnknownKeys(args, new Set([
+        'action', 'workspace', 'topicId', 'topicTitle', 'query', 'candidateRef',
+        'testRunId', 'confirmAutoArchive',
+      ]));
       const ws = canonicalizeWorkspace(args.workspace);
       const db = openStore();
 
       if (args.action === 'topics') {
+        const { accountHash } = await resolveCurrentAccountHash(ws.realPath);
+        invalidateAccountEphemeralState(db, accountHash);
         const rows = listTopicsForWorkspace(db, ws.workspaceKey, {
+          accountHash,
           query: args.query || '',
           limit: 20,
         });
@@ -285,7 +304,10 @@ export async function executeCodexBridgeTool(name, args = {}) {
             topicKey: r.topic_key || null,
             topicTitle: r.label || null,
             topicKind: r.topic_kind || 'formal',
-            reusable: Boolean(r.owner === 'bridge' && r.bridge_thread_id && (r.topic_kind || 'formal') === 'formal'),
+            purpose: r.purpose || 'production',
+            userRenamed: Boolean(r.user_renamed),
+            archived: Boolean(r.archived_at),
+            reusable: Boolean(r.owner === 'bridge' && r.bridge_thread_id && (r.topic_kind || 'formal') === 'formal' && !r.archived_at),
             owner: r.owner,
             threadShort: shortId(r.bridge_thread_id, 8),
             threadName: r.thread_name || null,
@@ -299,6 +321,87 @@ export async function executeCodexBridgeTool(name, args = {}) {
             hasAnchor: Boolean(r.last_completed_turn_id),
             updatedAt: new Date(r.updated_at).toISOString(),
           })),
+        });
+      }
+
+      if (args.action === 'archive_preview' || args.action === 'archive_tests') {
+        const { accountHash } = await resolveCurrentAccountHash(ws.realPath);
+        const allTopics = listTopicsForWorkspace(db, ws.workspaceKey, { accountHash, limit: 200 });
+        const eligible = [];
+        const skipped = [];
+
+        for (const t of allTopics) {
+          if (args.testRunId && t.test_run_id !== args.testRunId) continue;
+          if (t.purpose !== 'e2e') {
+            if (args.testRunId) skipped.push({ topicId: t.topic_id, reason: 'not_e2e_purpose' });
+            continue;
+          }
+          if (t.archived_at) {
+            skipped.push({ topicId: t.topic_id, reason: 'already_archived' });
+            continue;
+          }
+          if (t.user_renamed) {
+            skipped.push({ topicId: t.topic_id, reason: 'user_renamed' });
+            continue;
+          }
+          if (t.owner !== 'bridge' || !t.bridge_thread_id) {
+            skipped.push({ topicId: t.topic_id, reason: 'not_bridge_owned' });
+            continue;
+          }
+          const activeJobs = db.prepare('SELECT job_id, state FROM jobs WHERE topic_id = ?').all(t.topic_id)
+            .filter((j) => ACTIVE_JOB_STATES.has(j.state));
+          if (activeJobs.length > 0) {
+            skipped.push({ topicId: t.topic_id, reason: 'active_job_present' });
+            continue;
+          }
+          const derived = listDerivedTopics(db, accountHash, ws.workspaceKey, t.topic_id)
+            .concat(listDerivedTopics(db, accountHash, ws.workspaceKey, t.bridge_thread_id));
+          const hasProductionDescendant = derived.some((d) => d.topic_id !== t.topic_id && d.purpose !== 'e2e');
+          if (hasProductionDescendant) {
+            skipped.push({ topicId: t.topic_id, reason: 'has_production_descendant' });
+            continue;
+          }
+          eligible.push(t);
+        }
+
+        // 叶到根排序（有 parent_topic_id 的先归档）
+        eligible.sort((a, b) => (b.parent_topic_id ? 1 : 0) - (a.parent_topic_id ? 1 : 0));
+
+        if (args.action === 'archive_preview' || !args.confirmAutoArchive) {
+          return ok(CODES.OK, {
+            preview: true,
+            testEligibleCount: eligible.length,
+            eligible: eligible.map((t) => ({ topicId: t.topic_id, threadShort: shortId(t.bridge_thread_id, 8), threadName: t.thread_name })),
+            skipped,
+            archives: 0,
+            renames: 0,
+            deletes: 0,
+            skipReasonPresent: skipped.length > 0,
+          });
+        }
+
+        const rt = resolveRuntimeCandidate({ workspace: ws.realPath });
+        const client = createConnectedClient(rt);
+        const archivedIds = [];
+        try {
+          await client.initialize();
+          for (const t of eligible) {
+            await client.call('thread/archive', { threadId: t.bridge_thread_id });
+            updateTopic(db, t.topic_id, { archived_at: Date.now() });
+            archivedIds.push(t.topic_id);
+          }
+        } finally {
+          await client.close().catch(() => {});
+        }
+        return ok(CODES.OK, {
+          preview: false,
+          archived: archivedIds,
+          testArchived: archivedIds.length,
+          productionArchived: 0,
+          skipped,
+          renames: 0,
+          deletes: 0,
+          skipReasonPresent: skipped.length > 0,
         });
       }
 
@@ -343,6 +446,7 @@ export async function executeCodexBridgeTool(name, args = {}) {
           topic_key: newKey || topic.topic_key,
           thread_name: newThreadName,
           thread_named: named ? 1 : 0,
+          user_renamed: 1,
         });
         return ok(CODES.OK, {
           topicId: updated.topic_id,
@@ -416,7 +520,8 @@ export async function executeCodexBridgeTool(name, args = {}) {
     if (name === 'codex_consult') {
       rejectUnknownKeys(args, new Set([
         'requestId', 'workspace', 'intent', 'route', 'topicId', 'topicTitle',
-        'replyToJobId', 'sourceRef', 'model', 'effort', 'handoff',
+        'replyToJobId', 'sourceRef', 'reviewMode', 'designRef', 'reviewCycleId',
+        'purpose', 'testRunId', 'model', 'effort', 'handoff',
       ]));
       if (!INTENTS.includes(args.intent)) {
         throw new BridgeError(CODES.INVALID_INPUT, `不支持的 intent: ${args.intent}`);
@@ -436,6 +541,11 @@ export async function executeCodexBridgeTool(name, args = {}) {
         topicTitle: args.topicTitle || null,
         replyToJobId: args.replyToJobId || null,
         sourceRef: args.sourceRef || null,
+        reviewMode: args.reviewMode || null,
+        designRef: args.designRef || null,
+        reviewCycleId: args.reviewCycleId || null,
+        purpose: args.purpose || 'production',
+        testRunId: args.testRunId || null,
         model: args.model || null,
         effort: args.effort || null,
         sessionKey: resolveSessionKey(args),
@@ -445,10 +555,13 @@ export async function executeCodexBridgeTool(name, args = {}) {
     }
 
     if (name === 'codex_job') {
-      rejectUnknownKeys(args, new Set(['action', 'jobId', 'waitMs', 'cursor']));
+      rejectUnknownKeys(args, new Set(['action', 'jobId', 'workspace', 'waitMs', 'cursor']));
+      const ws = args.workspace ? canonicalizeWorkspace(args.workspace) : null;
+      const { accountHash } = await resolveCurrentAccountHash(ws?.realPath || null);
       const db = openStore();
       const job = getJob(db, args.jobId);
-      if (!job) {
+      // 跨账号/跨工作区保护：一律返回 JOB_NOT_FOUND，绝不泄露标题、内容与任务存在性
+      if (!job || job.account_hash !== accountHash || (ws && job.workspace_key !== ws.workspaceKey)) {
         throw new BridgeError(CODES.JOB_NOT_FOUND, '未找到指定任务');
       }
 
@@ -456,18 +569,19 @@ export async function executeCodexBridgeTool(name, args = {}) {
         return ok(CODES.OK, formatJobSummary(job));
       }
       if (args.action === 'wait') {
-        const data = await waitForJob({ jobId: args.jobId, waitMs: args.waitMs });
+        const data = await waitForJob({ jobId: args.jobId, waitMs: args.waitMs, accountHash });
         return ok(CODES.OK, data);
       }
       if (args.action === 'result') {
         const data = await reconcileAndReadResult({
           jobId: args.jobId,
           cursor: args.cursor || 0,
+          accountHash,
         });
         return ok(data.code || CODES.OK, data);
       }
       if (args.action === 'cancel') {
-        const data = await cancelJob({ jobId: args.jobId });
+        const data = await cancelJob({ jobId: args.jobId, accountHash });
         return ok(CODES.OK, data);
       }
       throw new BridgeError(CODES.INVALID_INPUT, `不支持的 action: ${args.action}`);

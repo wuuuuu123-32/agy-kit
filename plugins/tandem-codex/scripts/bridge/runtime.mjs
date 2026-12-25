@@ -12,6 +12,7 @@ import {
   assertIsolationVerified,
 } from './policy.mjs';
 import { CodexRpcClient } from './rpc.mjs';
+import { getProcessBuildInfo } from './build-info.mjs';
 
 function isInsideRepoDir(candidatePath, workspace) {
   if (!workspace || !candidatePath) return false;
@@ -296,11 +297,27 @@ export function createConnectedClient(runtime) {
   });
 }
 
+function getAuthFingerprint() {
+  const parts = [];
+  if (process.env.FAKE_CODEX_SCENARIO) {
+    parts.push(`fake:${sha256Hex(process.env.FAKE_CODEX_SCENARIO).slice(0, 16)}`);
+  }
+  const authPath = path.join(resolveCodexHome(), 'auth.json');
+  try {
+    const st = fs.statSync(authPath);
+    parts.push(`auth:${st.size}:${Math.trunc(st.mtimeMs)}`);
+  } catch {
+    parts.push('auth:missing');
+  }
+  return parts.join('|');
+}
+
 export async function runProbe({ workspace = null, targetModel = DEFAULTS.model, targetEffort = DEFAULTS.effort, useCache = true } = {}) {
   const runtime = resolveRuntimeCandidate({ workspace });
   const cfgHash = getConfigFingerprint();
+  const authFp = getAuthFingerprint();
   const { probeCachePath } = resolveBridgePaths();
-  const cacheKey = sha256Hex(`${runtime.sha256}|${cfgHash}`);
+  const cacheKey = sha256Hex(`${runtime.sha256}|${cfgHash}|${authFp}`);
 
   if (useCache && !runtime.fingerprintChanged) {
     const cached = readJsonIfExists(probeCachePath);
@@ -322,6 +339,7 @@ export async function runProbe({ workspace = null, targetModel = DEFAULTS.model,
         authType: cached.authType,
         planType: cached.planType,
         accountHash: cached.accountHash,
+        identityStrength: cached.identityStrength || 'strong',
         policy: cached.policy,
         modelCheck,
         models: cached.models,
@@ -343,8 +361,11 @@ export async function runProbe({ workspace = null, targetModel = DEFAULTS.model,
     assertIsolationVerified(policy);
 
     const modelCheck = validateModelAndEffort(models, targetModel, targetEffort);
+    const identityStrength = account.userId ? 'strong' : 'weak';
     const accountIdSeed = account.userId || `${account.authType}:${account.workspaceName || 'default'}`;
     const accountHash = saltedHash(`acct:${account.authType}:${accountIdSeed}`);
+    const prevCached = readJsonIfExists(probeCachePath);
+    const accountChanged = Boolean(prevCached?.accountHash && prevCached.accountHash !== accountHash);
 
     // 首次确认可用且非 env 临时二进制时固定入口路径与指纹
     if (!process.env.AGY_CODEX_BIN && (!runtime.pinned || runtime.fingerprintChanged)) {
@@ -372,6 +393,8 @@ export async function runProbe({ workspace = null, targetModel = DEFAULTS.model,
       authType: account.authType,
       planType: account.planType,
       accountHash,
+      identityStrength,
+      accountChanged,
       policy,
       models: compactModels,
     });
@@ -387,6 +410,8 @@ export async function runProbe({ workspace = null, targetModel = DEFAULTS.model,
       authType: account.authType,
       planType: account.planType,
       accountHash,
+      identityStrength,
+      accountChanged,
       policy,
       modelCheck,
       models: compactModels,
@@ -398,6 +423,7 @@ export async function runProbe({ workspace = null, targetModel = DEFAULTS.model,
 
 export function getLocalRuntimeStatus({ workspace = null } = {}) {
   const pinned = loadPinnedRuntime();
+  const processBuild = getProcessBuildInfo();
   if (pinned) {
     const exists = fs.existsSync(pinned.path);
     const shaMatches = exists ? fileSha256Hex(pinned.path) === pinned.sha256 : false;
@@ -410,6 +436,7 @@ export function getLocalRuntimeStatus({ workspace = null } = {}) {
       shaMatches,
       envOverride: Boolean(process.env.AGY_CODEX_BIN),
       insideRepo: isInsideRepoDir(pinned.path, workspace),
+      processBuild,
     };
   }
   return {
@@ -421,5 +448,6 @@ export function getLocalRuntimeStatus({ workspace = null } = {}) {
     shaMatches: false,
     envOverride: Boolean(process.env.AGY_CODEX_BIN),
     insideRepo: false,
+    processBuild,
   };
 }

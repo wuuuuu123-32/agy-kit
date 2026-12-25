@@ -219,6 +219,18 @@ rl.on('line', (line) => {
     return;
   }
 
+  if (method === 'thread/archive') {
+    const tid = params?.threadId;
+    const th = state.threads.get(tid);
+    if (!th) {
+      sendError(id, -32001, 'thread not found');
+      return;
+    }
+    th.archived = true;
+    sendResult(id, { threadId: tid, archived: true });
+    return;
+  }
+
   if (method === 'thread/name/set') {
     if (scenario.failSetName) {
       sendError(id, -32002, 'set name temporarily unavailable');

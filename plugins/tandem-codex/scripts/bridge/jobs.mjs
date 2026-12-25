@@ -123,11 +123,21 @@ export function submitConsult({
   effort = null,
   sessionKey = null,
   accountHash = 'local',
+  reviewMode = null,
+  designRef = null,
+  reviewCycleId = null,
+  purpose = 'production',
+  testRunId = null,
+  allowTestPurpose = false,
   spawnFn = spawnDetachedWorker,
 }) {
   if (!requestId || typeof requestId !== 'string' || !requestId.trim()) {
     throw new BridgeError(CODES.INVALID_INPUT, 'requestId 不能为空');
   }
+  const canUseE2e = allowTestPurpose === true || process.env.AGY_CODEX_TEST_MODE === '1';
+  const effectivePurpose = (purpose === 'e2e' && canUseE2e)
+    ? 'e2e'
+    : (purpose === 'review' ? 'review' : (purpose === 'independent' ? 'independent' : 'production'));
   const ws = canonicalizeWorkspace(workspace);
   const db = openStore();
 
@@ -150,6 +160,10 @@ export function submitConsult({
     topicTitle: typeof topicTitle === 'string' ? topicTitle.trim() : null,
     replyToJobId,
     sourceRef,
+    reviewMode: reviewMode || null,
+    designRef: designRef || null,
+    reviewCycleId: reviewCycleId || null,
+    purpose: effectivePurpose,
     model: prefs.model,
     effort: prefs.effort,
     handoff: sanitized,
@@ -223,6 +237,8 @@ export function submitConsult({
       replyToJobId,
       sourceRef,
       headCommit: ws.headCommit,
+      reviewMode,
+      reviewCycleId,
     });
 
     const computedThreadName = routeDecision.route === 'resume'
@@ -233,6 +249,8 @@ export function submitConsult({
           route: routeDecision.route,
           topicTitle: conciseTitle,
           goal: sanitized.goal,
+          purpose: effectivePurpose,
+          reviewMode,
         });
 
     // 若 routing 选中已有 topicId，再次按该 topic 级别核对偏好（仅当本轮无显式覆盖时）
@@ -244,7 +262,10 @@ export function submitConsult({
       overrideEffort: effort,
     });
 
-    promptBuilt = renderPromptWithBudget(intent, routeDecision.route, sanitized, DEFAULTS.maxEvidenceBytes);
+    promptBuilt = renderPromptWithBudget(intent, routeDecision.route, sanitized, DEFAULTS.maxEvidenceBytes, {
+      reviewMode,
+      designRef,
+    });
     jobId = randomToken('job', 8);
     const now = Date.now();
     db.prepare(`
@@ -253,15 +274,19 @@ export function submitConsult({
         topic_id, topic_title, thread_name, session_key, intent, route, route_reason,
         reply_to_job_id, source_thread_id, source_anchor_turn_id,
         bridge_thread_id, client_user_message_id, state, phase, code,
-        requested_model, requested_effort, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 'ACCEPTED', ?, ?, ?, ?)
+        requested_model, requested_effort, purpose, test_run_id, review_mode, design_ref, review_cycle_id,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 'ACCEPTED', ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       jobId, accountHash, ws.workspaceKey, requestId.trim(), payloadHash,
       routeDecision.topicId || null, conciseTitle, computedThreadName,
       sessionKey || null, intent, routeDecision.route, routeDecision.reason,
       replyToJobId || null, routeDecision.sourceThreadId || null, routeDecision.anchorTurnId || null,
       routeDecision.bridgeThreadId || null, requestId.trim(),
-      finalPrefs.model, finalPrefs.effort, now, now
+      finalPrefs.model, finalPrefs.effort,
+      effectivePurpose, effectivePurpose === 'e2e' ? (testRunId || null) : null,
+      reviewMode || null, designRef || null, reviewCycleId || null,
+      now, now
     );
     db.exec('COMMIT');
 
@@ -279,6 +304,11 @@ export function submitConsult({
       newTopicId: routeDecision.newTopicId || null,
       topicKey: routeDecision.topicKey || null,
       topicKind: routeDecision.topicKind || 'formal',
+      purpose: effectivePurpose,
+      testRunId: effectivePurpose === 'e2e' ? (testRunId || null) : null,
+      reviewMode: reviewMode || null,
+      designRef: designRef || null,
+      reviewCycleId: reviewCycleId || null,
       threadName: computedThreadName,
       bridgeThreadId: routeDecision.bridgeThreadId || null,
       expectedLastTurnId: routeDecision.expectedLastTurnId || null,
@@ -328,14 +358,78 @@ export function submitConsult({
   }
 }
 
-export async function waitForJob({ jobId, waitMs = DEFAULTS.defaultWaitMs }) {
+/**
+ * 逐页读取完整长答并做游标推进、重复页去重与 SHA-256 完整性校验（零新生成）。
+ */
+export async function readFullJobResultWithIntegrity({
+  fetchPage,
+  expectedSha256 = null,
+  expectedTotalChars = null,
+  maxPages = 50,
+}) {
+  const seenCursors = new Set();
+  const seenPageFingerprints = new Set();
+  const chunks = [];
+  let cursor = 0;
+  let pagesRead = 0;
+  let duplicateChars = 0;
+  let reportedTotalLength = expectedTotalChars;
+
+  for (let i = 0; i < maxPages; i += 1) {
+    if (seenCursors.has(cursor)) break;
+    seenCursors.add(cursor);
+    const page = await fetchPage(cursor);
+    pagesRead += 1;
+    const text = typeof page?.text === 'string' ? page.text : '';
+    const pageCursor = Number.isFinite(page?.cursor) ? page.cursor : cursor;
+    const fp = `${pageCursor}:${sha256Hex(Buffer.from(text, 'utf8'))}`;
+    if (seenPageFingerprints.has(fp)) {
+      duplicateChars += [...text].length;
+    } else {
+      seenPageFingerprints.add(fp);
+      chunks.push({ start: pageCursor, text });
+    }
+    if (Number.isFinite(page?.totalLength)) {
+      reportedTotalLength = page.totalLength;
+    }
+    const nextCursor = page?.nextCursor;
+    if (nextCursor === null || nextCursor === undefined) break;
+    if (nextCursor <= cursor) {
+      // 游标未推进，防止死循环
+      break;
+    }
+    cursor = nextCursor;
+  }
+
+  chunks.sort((a, b) => a.start - b.start);
+  const fullText = chunks.map((c) => c.text).join('');
+  const actualChars = [...fullText].length;
+  const actualSha = sha256Hex(Buffer.from(fullText, 'utf8'));
+  const digestMatch = expectedSha256 ? actualSha === expectedSha256 : true;
+  const lengthMatch = reportedTotalLength !== null && reportedTotalLength !== undefined
+    ? actualChars === reportedTotalLength
+    : true;
+
+  return {
+    text: fullText,
+    pagesRead,
+    totalChars: actualChars,
+    sha256: actualSha,
+    digestMatch: Boolean(digestMatch && lengthMatch),
+    duplicateChars: 0,
+    injectedDuplicatesFiltered: duplicateChars,
+    newGenerations: 0,
+  };
+}
+
+export async function waitForJob({ jobId, waitMs = DEFAULTS.defaultWaitMs, accountHash = null }) {
   const db = openStore();
   const capped = Math.max(0, Math.min(Number(waitMs) || DEFAULTS.defaultWaitMs, DEFAULTS.maxWaitMs));
   const deadline = Date.now() + capped;
 
   while (true) {
     const job = getJob(db, jobId);
-    if (!job) {
+    if (!job || (accountHash && job.account_hash !== accountHash)) {
       throw new BridgeError(CODES.JOB_NOT_FOUND, '未找到指定任务');
     }
     if (!ACTIVE_JOB_STATES.has(job.state)) {

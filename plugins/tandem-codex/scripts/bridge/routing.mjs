@@ -2,11 +2,14 @@ import { ACTIVE_JOB_STATES, DEFAULTS, HISTORY_SOURCE_KINDS } from './constants.m
 import { BridgeError, CODES, shortId } from './errors.mjs';
 import { randomToken } from './crypto.mjs';
 import {
+  ensureReviewCycle,
   findFormalTopicBySession,
   findTopicByKeyOrId,
   getBinding,
   getCandidate,
   getJob,
+  getReviewCycle,
+  getSessionPointers,
   getTopic,
   saveCandidates,
 } from './store.mjs';
@@ -203,7 +206,7 @@ export function findTopicBySession(db, accountHash, workspaceKey, sessionKey, to
   return findFormalTopicBySession(db, accountHash, workspaceKey, sessionKey);
 }
 
-function buildResumeDecision(topic, intent, headCommit, reason) {
+function buildResumeDecision(topic, intent, headCommit, reason, { reviewCycleId = null } = {}) {
   const active = findActiveJobForTopic(topic._db, topic.topic_id)
     || findActiveJobForThread(topic._db, topic.bridge_thread_id);
   if (active) {
@@ -219,12 +222,26 @@ function buildResumeDecision(topic, intent, headCommit, reason) {
       '拒绝直接续写非桥接拥有的个人对话，请先通过 fork 分支'
     );
   }
-  if (intent === 'discuss' && topic.discuss_turns >= DEFAULTS.maxDiscussTurns) {
-    throw new BridgeError(
-      CODES.DISCUSS_LIMIT_REACHED,
-      `受限讨论已达上限（${DEFAULTS.maxDiscussTurns} 轮），请基于现有结论与分歧由用户裁决`,
-      { discussTurns: topic.discuss_turns, reportDisagreement: true }
-    );
+  let effectiveCycleId = reviewCycleId || null;
+  if (intent === 'discuss') {
+    if (effectiveCycleId) {
+      const cycle = getReviewCycle(topic._db, effectiveCycleId);
+      const used = cycle ? cycle.turns_used : 0;
+      const limit = cycle ? cycle.max_turns : DEFAULTS.maxDiscussTurns;
+      if (used >= limit) {
+        throw new BridgeError(
+          CODES.DISCUSS_LIMIT_REACHED,
+          `受限讨论周期 ${effectiveCycleId} 已达上限（${limit} 轮），请基于现有结论裁决或发起新周期`,
+          { reviewCycleId: effectiveCycleId, discussTurns: used, reportDisagreement: true }
+        );
+      }
+    } else if (topic.discuss_turns >= DEFAULTS.maxDiscussTurns) {
+      throw new BridgeError(
+        CODES.DISCUSS_LIMIT_REACHED,
+        `受限讨论已达上限（${DEFAULTS.maxDiscussTurns} 轮），请基于现有结论与分歧由用户裁决`,
+        { discussTurns: topic.discuss_turns, reportDisagreement: true }
+      );
+    }
   }
   const rolloverSuggested = Boolean(
     topic.turn_count >= DEFAULTS.rolloverTurnThreshold ||
@@ -244,12 +261,13 @@ function buildResumeDecision(topic, intent, headCommit, reason) {
     sourceThreadId: topic.source_thread_id,
     anchorTurnId: topic.last_completed_turn_id,
     threadName: topic.thread_name || null,
+    reviewCycleId: effectiveCycleId,
     rolloverSuggested,
   };
 }
 
 /**
- * 确定性路由决策引擎（DESIGN.md §4.2 + 正式咨询按议题复用增强）
+ * 确定性路由决策引擎（DESIGN.md §4.2 + 正式咨询按议题复用增强 + 原设计者角色指针）
  */
 export function decideRoute({
   db,
@@ -263,6 +281,8 @@ export function decideRoute({
   replyToJobId = null,
   sourceRef = null,
   headCommit = null,
+  reviewMode = null,
+  reviewCycleId = null,
 }) {
   const normalizedTopicKey = normalizeTopicKey(topicTitle || '');
   const attachDb = (t) => (t ? { ...t, _db: db } : null);
@@ -338,7 +358,23 @@ export function decideRoute({
     } else if (normalizedTopicKey) {
       topic = findTopicByKeyOrId(db, accountHash, workspaceKey, { topicKey: normalizedTopicKey, formalOnly: true });
     } else if (sessionKey) {
-      topic = findFormalTopicBySession(db, accountHash, workspaceKey, sessionKey);
+      // 优先使用显式角色指针：verify 指向原设计者 H1，不误落到晚完成的盲审 H2
+      const ptr = getSessionPointers(db, accountHash, workspaceKey, sessionKey);
+      if (reviewMode === 'verify' && ptr?.designer_job_id) {
+        const dj = getJob(db, ptr.designer_job_id);
+        if (dj && dj.account_hash === accountHash && dj.workspace_key === workspaceKey && dj.topic_id) {
+          topic = getTopic(db, dj.topic_id);
+        }
+      }
+      if (!topic && ptr?.main_topic_id) {
+        const mt = getTopic(db, ptr.main_topic_id);
+        if (mt && mt.account_hash === accountHash && mt.workspace_key === workspaceKey && mt.topic_kind === 'formal') {
+          topic = mt;
+        }
+      }
+      if (!topic) {
+        topic = findFormalTopicBySession(db, accountHash, workspaceKey, sessionKey);
+      }
     } else {
       throw new BridgeError(
         CODES.NEEDS_SELECTION,
@@ -360,7 +396,7 @@ export function decideRoute({
       );
     }
 
-    return buildResumeDecision(attachDb(topic), intent, headCommit, '精确续聊同一桥接议题');
+    return buildResumeDecision(attachDb(topic), intent, headCommit, '精确续聊同一桥接议题', { reviewCycleId });
   }
 
   // 规则 4：显式 fork 或引用 sourceRef
@@ -410,7 +446,7 @@ export function decideRoute({
           formalOnly: true,
         });
     if (existing && existing.bridge_thread_id) {
-      return buildResumeDecision(attachDb(existing), intent, headCommit, '按议题 ID 复用已有桥接对话');
+      return buildResumeDecision(attachDb(existing), intent, headCommit, '按议题 ID 复用已有桥接对话', { reviewCycleId });
     }
     // 未命中：新建并持久化该自定义 topicId，后续再次传同一 topicId 即可直接复用
     const canKeepId = !getTopic(db, topicId);
@@ -437,7 +473,7 @@ export function decideRoute({
       formalOnly: true,
     });
     if (existingByTitle && existingByTitle.bridge_thread_id) {
-      return buildResumeDecision(attachDb(existingByTitle), intent, headCommit, '按议题标题复用已有桥接对话（跨会话免新建）');
+      return buildResumeDecision(attachDb(existingByTitle), intent, headCommit, '按议题标题复用已有桥接对话（跨会话免新建）', { reviewCycleId });
     }
     // 显式传了新的 topicTitle：新开命名议题，不串入同会话的旧议题
     const pinnedForTitle = getBinding(db, accountHash, workspaceKey, normalizedTopicKey);
@@ -475,11 +511,27 @@ export function decideRoute({
     };
   }
 
-  // 未传 topicId 与 topicTitle：复用当前会话最近的 formal 议题（绝不误复用 independent/blindReview 隔离线程）
+  // 未传 topicId 与 topicTitle：优先主线指针，再复用当前会话最近的 formal 议题（绝不误复用 independent/blindReview 隔离线程）
   if (sessionKey) {
+    const ptr = getSessionPointers(db, accountHash, workspaceKey, sessionKey);
+    if (reviewMode === 'verify' && ptr?.designer_job_id) {
+      const dj = getJob(db, ptr.designer_job_id);
+      if (dj && dj.account_hash === accountHash && dj.workspace_key === workspaceKey && dj.topic_id) {
+        const dt = getTopic(db, dj.topic_id);
+        if (dt && dt.bridge_thread_id) {
+          return buildResumeDecision(attachDb(dt), intent, headCommit, '回到原设计者主线进行增量复验', { reviewCycleId });
+        }
+      }
+    }
+    if (ptr?.main_topic_id) {
+      const mt = getTopic(db, ptr.main_topic_id);
+      if (mt && mt.account_hash === accountHash && mt.workspace_key === workspaceKey && mt.bridge_thread_id && mt.topic_kind === 'formal') {
+        return buildResumeDecision(attachDb(mt), intent, headCommit, '复用当前会话主线正式议题', { reviewCycleId });
+      }
+    }
     const existingBySession = findFormalTopicBySession(db, accountHash, workspaceKey, sessionKey);
     if (existingBySession && existingBySession.bridge_thread_id) {
-      return buildResumeDecision(attachDb(existingBySession), intent, headCommit, '复用当前会话同工作区正式议题');
+      return buildResumeDecision(attachDb(existingBySession), intent, headCommit, '复用当前会话同工作区正式议题', { reviewCycleId });
     }
   }
 

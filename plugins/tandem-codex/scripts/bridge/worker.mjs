@@ -16,13 +16,16 @@ import {
   acquireLock,
   closeStore,
   createTopic,
+  ensureReviewCycle,
   getJob,
   getTopic,
+  incrementReviewCycleTurns,
   openStore,
   releaseLock,
   renewLock,
   updateJob,
   updateTopic,
+  upsertSessionPointers,
 } from './store.mjs';
 import { findLastCompletedTurnId } from './routing.mjs';
 
@@ -105,6 +108,10 @@ export async function runWorkerPayload(payload) {
     newTopicId = null,
     topicKey = null,
     topicKind = 'formal',
+    purpose = 'production',
+    testRunId = null,
+    reviewMode = null,
+    reviewCycleId = null,
     threadName: desiredThreadName = null,
     bridgeThreadId: existingBridgeThreadId,
     expectedLastTurnId,
@@ -269,6 +276,10 @@ export async function runWorkerPayload(payload) {
 
     const trySetThreadName = async () => {
       if (!isFreshBridgeThread || !appliedThreadName || threadNamed) return;
+      if (topicId) {
+        const existingTopic = getTopic(db, topicId);
+        if (existingTopic?.user_renamed) return;
+      }
       try {
         await client.call('thread/name/set', {
           threadId: activeThreadId,
@@ -300,11 +311,15 @@ export async function runWorkerPayload(payload) {
         label: payload.topicLabel || null,
         topicKey: topicKey || null,
         topicKind: topicKind || 'formal',
+        purpose: purpose || 'production',
+        testRunId: purpose === 'e2e' ? (testRunId || null) : null,
+        role: intent === 'design' ? 'designer' : (intent === 'blindReview' ? 'blind_reviewer' : (intent === 'independent' ? 'independent' : null)),
         threadName: appliedThreadName,
         threadNamed: threadNamed ? 1 : 0,
         bridgeThreadId: activeThreadId,
         owner: 'bridge',
         sourceThreadId: route === 'fork' ? sourceThreadId : null,
+        derivedFromThreadId: route === 'fork' ? sourceThreadId : null,
         sourceAnchorTurnId: route === 'fork' ? anchorTurnId : null,
         headCommit,
       });
@@ -543,11 +558,40 @@ export async function runWorkerPayload(payload) {
         discuss_turns: intent === 'discuss'
           ? (currentTopic.discuss_turns || 0) + 1
           : (currentTopic.discuss_turns || 0),
-        ...(isFreshBridgeThread && appliedThreadName ? {
+        ...(isFreshBridgeThread && appliedThreadName && !currentTopic.user_renamed ? {
           thread_name: appliedThreadName,
           thread_named: threadNamed ? 1 : 0,
         } : {}),
       });
+    }
+
+    if (intent === 'discuss' && reviewCycleId) {
+      ensureReviewCycle(db, {
+        cycleId: reviewCycleId,
+        accountHash: job.account_hash,
+        workspaceKey,
+        topicId: finalTopicId,
+        maxTurns: DEFAULTS.maxDiscussTurns,
+      });
+      incrementReviewCycleTurns(db, reviewCycleId);
+    }
+
+    // 更新显式会话指针：independent / blindReview / e2e 绝不覆盖 mainTopicId 与 designerJobId
+    if (sessionKey) {
+      const isIsolatedOrTest = intent === 'independent' || intent === 'blindReview' || purpose === 'e2e';
+      const patch = {
+        accountHash: job.account_hash,
+        workspaceKey,
+        sessionKey,
+        lastConsultJobId: jobId,
+      };
+      if (!isIsolatedOrTest) {
+        patch.mainTopicId = finalTopicId;
+        if (intent === 'design' || (intent === 'diagnose' && !reviewMode)) {
+          patch.designerJobId = jobId;
+        }
+      }
+      upsertSessionPointers(db, patch);
     }
 
     updateJob(db, jobId, {
