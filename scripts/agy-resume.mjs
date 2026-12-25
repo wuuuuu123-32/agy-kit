@@ -52,11 +52,22 @@ async function main(){
   const input=()=>read(0);
   const changes=()=>hash(git('status','--porcelain=v1','-z','--untracked-files=normal'));
   if(action==='save'){
-    const x=input(),jobs=x.jobs??[];
+    const x=input(),jobs=x.jobs??[],jobRefs=x.jobRefs??[];
     check(Array.isArray(jobs)&&jobs.length<=30&&jobs.every(j=>/^gl_\d{8}_\d{6}_[0-9a-f]{6}$/.test(j)));
+    check(Array.isArray(jobRefs)&&jobRefs.length<=30&&jobRefs.every(r=>{
+      if(!r||typeof r!=='object') return false;
+      const b=r.backend,id=r.jobId;
+      if(typeof id!=='string') return false;
+      if(b==='gemlatch') return /^gl_\d{8}_\d{6}_[0-9a-f]{6}$/.test(id);
+      if(b==='codex') return /^[a-zA-Z0-9_-]{4,64}$/.test(id);
+      if(b==='local') return /^[a-zA-Z0-9_.:-]{2,64}$/.test(id);
+      return false;
+    }));
     check(Array.isArray(x.verified)&&x.verified.length<=50);
-    save(file,{session,at:new Date().toISOString(),head,changes:changes(),goal:line(x.goal),constraints:line(x.constraints),
-      verified:x.verified.map(record),pending:line(x.pending),next:line(x.next),jobs:[...new Set(jobs)]});
+    const saved={session,at:new Date().toISOString(),head,changes:changes(),goal:line(x.goal),constraints:line(x.constraints),
+      verified:x.verified.map(record),pending:line(x.pending),next:line(x.next),jobs:[...new Set(jobs)]};
+    if(jobRefs.length) saved.jobRefs=jobRefs.map(r=>({backend:r.backend,jobId:r.jobId,lastSeen:typeof r.lastSeen==='string'?line(r.lastSeen,32):'unknown'}));
+    save(file,saved);
     return {saved:true};
   }
   if(action==='remember'){save(fact(),{key,...record(input())});return {saved:true};}
@@ -65,21 +76,29 @@ async function main(){
   if(action==='resume'){
     const x=read(file);
     check(x.session===session);
+    const glIdsFromRefs=Array.isArray(x.jobRefs)?x.jobRefs.filter(r=>r.backend==='gemlatch').map(r=>r.jobId):[];
     let dir=process.env.AGY_JOBS_DIR;
-    if(x.jobs.length&&!dir){
+    if((x.jobs.length||glIdsFromRefs.length)&&!dir){
       const installed=new URL('../skills/gemlatch-web/scripts/handoff.mjs',import.meta.url);
       try{dir=(await import(fs.existsSync(installed)?installed:new URL('../gemlatch-web/handoff.mjs',import.meta.url))).resolveDefaultJobsDir('',root);}
       catch{}
     }
-    const jobs=x.jobs.map(job=>{
+    const readGl=job=>{
       try{
         const m=read(path.join(dir,job+'.json'));
         if(m.job_id===job&&/^[a-z_]{1,32}$/.test(m.status))return {job,recorded:m.status};
       }catch{}
       return {job,recorded:'unknown'};
-    });
-    return {...x,headChanged:x.head!==head,statusChanged:x.changes!==changes(),changes:undefined,
+    };
+    const jobs=x.jobs.map(readGl);
+    const jobRefs=Array.isArray(x.jobRefs)?x.jobRefs.map(r=>{
+      if(r.backend==='gemlatch') return {backend:'gemlatch',jobId:r.jobId,recorded:readGl(r.jobId).recorded,lastSeen:r.lastSeen||'unknown'};
+      return {backend:r.backend,jobId:r.jobId,recorded:'unknown',lastSeen:r.lastSeen||'unknown'};
+    }):undefined;
+    const out={...x,headChanged:x.head!==head,statusChanged:x.changes!==changes(),changes:undefined,
       verified:x.verified.map(review),jobs,factKeys:names(facts).map(f=>read(path.join(facts,f)).key)};
+    if(jobRefs!==undefined) out.jobRefs=jobRefs;
+    return out;
   }
   throw Error('未知命令');
 }

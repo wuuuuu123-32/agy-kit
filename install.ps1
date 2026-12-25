@@ -341,9 +341,10 @@ function Copy-ManagedFile {
 $pluginsDst = Join-Path $TargetRoot "plugins"
 $skillsDst = Join-Path $TargetRoot "skills"
 $scriptsDst = Join-Path $TargetRoot "scripts"
+$workDst = Join-Path $scriptsDst "work"
 $benchDst = Join-Path $scriptsDst "bench"
 if (-not $DryRun) {
-    New-Item -ItemType Directory -Force -Path $pluginsDst, $skillsDst, $scriptsDst, $benchDst | Out-Null
+    New-Item -ItemType Directory -Force -Path $pluginsDst, $skillsDst, $scriptsDst, $workDst, $benchDst | Out-Null
     if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
         New-Item -ItemType Directory -Force -Path $releaseBackupRoot | Out-Null
         $releaseManifestBackup = Join-Path $releaseBackupRoot "agy-install-manifest.json"
@@ -357,10 +358,16 @@ if (-not $DryRun) {
     }
 }
 
-foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
+foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-work.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
     $srcScript = Join-Path $repoRoot ("scripts\" + $sf)
     if (Test-Path -LiteralPath $srcScript) {
         Copy-ManagedFile -Src $srcScript -Dst (Join-Path $scriptsDst $sf) -RelKey ("scripts/" + $sf)
+    }
+}
+$workSrcDir = Join-Path $repoRoot "scripts\work"
+if (Test-Path -LiteralPath $workSrcDir -PathType Container) {
+    Get-ChildItem -LiteralPath $workSrcDir -Filter "*.mjs" -File | Sort-Object Name | ForEach-Object {
+        Copy-ManagedFile -Src $_.FullName -Dst (Join-Path $workDst $_.Name) -RelKey ("scripts/work/" + $_.Name)
     }
 }
 foreach ($bf in @("agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
@@ -493,8 +500,14 @@ if ($RegisterGemlatchMcp -and -not $SkipGemlatch) {
 }
 
 $requiredChecks = New-Object System.Collections.Generic.List[string]
-foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
+foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-work.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
     $requiredChecks.Add((Join-Path $scriptsDst $sf))
+}
+$workSrcCheckDir = Join-Path $repoRoot "scripts\work"
+if (Test-Path -LiteralPath $workSrcCheckDir -PathType Container) {
+    Get-ChildItem -LiteralPath $workSrcCheckDir -Filter "*.mjs" -File | Sort-Object Name | ForEach-Object {
+        $requiredChecks.Add((Join-Path $workDst $_.Name))
+    }
 }
 foreach ($bf in @("agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
     $requiredChecks.Add((Join-Path $benchDst $bf))
