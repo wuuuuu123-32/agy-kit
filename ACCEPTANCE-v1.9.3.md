@@ -42,3 +42,16 @@
 
 - 已对本次全部改动与新增文件执行脱敏检查（不含真实邮箱、密钥/token、ngrok 域名、本机用户名路径或原始对话正文）。
 - 如需代码回滚，可执行：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File E:\agy\agy-kit\install.ps1 -RollbackInstall`（仅还原受管程序、规则与清单，保留 `config.json`、任务账本与笔记）。
+
+## 六、`v1.9.3.1` 热修补充验收（2026-12-25）
+
+| 验收项 | 结果 | 关键证据 |
+|---|---|---|
+| `tests/v1931-progress-and-mode.mjs`（T01–T10） | ✅ 10/10 通过 | 覆盖 GPT 3.1 四行空壳/标题模拟表、80s 首字软检/双预算分离、等长改写与 A↔B 防振荡、无 Stop 一次性完成与代码块复制排除、`detector_mismatch` / `probe_unavailable`、延迟绑定/回首页/串单、异步提交与观测解耦（T08）、`minimized` 独立契约与 MCP 禁暴露（T09） |
+| `plugins/token-guard/scripts/hook.mjs` UTF-8 BOM 修复 | ✅ 通过 | 修复 PS 5.1 管道带 BOM UTF-8（`EF BB BF`）导致 `JSON.parse` 静默返回 `{}` |
+| 双 Shell `tests/check.ps1`（PS 5.1 + pwsh 7） | ✅ 双 Shell 全绿（exit 0） | `CHECK_PS1_BOM=EF BB BF`、PS 5.1 与 pwsh 7 全部退出 `0`（含 `v192` 10/10、`v193` 12/12、`v1931` 10/10） |
+| 本机 `-StrictBundle -SyncGlobalRules` 部署 | ✅ 生效一致 | `套件就绪=是(v1.9.3.1)`、`漂移=0`、`8/8 L5`、`GEMINI.md=10,907` 字节 |
+| 离线 `minimized` 5+5 焦点实测 | ⚠️ 已按红线停用 | 冷启动 `5/5` 零抢焦点；复用第 1 次 `/json/new` 触发 **1 次抢焦点（843ms）** → 默认抛 `minimized_mode_disabled_focus_stolen` |
+| 实机单条 `d01`（`headless`, `Helium High`, `--keep-chat`） | ✅ 1/1 通过 | `first_text_ms=16,269`、`last_text_ms=91,127`、`elapsed_ms=101,761`、`out_chars=390`、首次提取 `1/1`、`ready_to_verified_ms=288ms`、`poll_gap_ms={p50:1011, max:1078, samples:90}`（详细数据见 [BENCHMARK-R3-v1.9.3.md](BENCHMARK-R3-v1.9.3.md)） |
+
+- **尚未验证项**：完整 R3 5 单元 `c=1` 与 `2/3/4` 路多轮轮换对照、独立合成长文（L3）、以及 7 天真实日常任务观察；生产默认并发维持 `1`。
