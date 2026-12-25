@@ -108,5 +108,8 @@ export function appendAuditLog(entry) {
 export function shortId(id, len = 8) {
   if (typeof id !== 'string' || !id) return null;
   if (id.length <= len) return id;
+  if (id.length > 10 && len >= 8) {
+    return `${id.slice(0, 4)}..${id.slice(-4)}`;
+  }
   return id.slice(0, len);
 }

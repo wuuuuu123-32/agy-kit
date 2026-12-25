@@ -265,3 +265,67 @@ export function renderPromptWithBudget(intent, route, sanitized, maxBytes = DEFA
     omitted,
   };
 }
+
+/**
+ * 归一化议题匹配键：去首尾空白、折叠空白、ASCII 小写、去标点，
+ * 让 "批处理超时恢复" 与 "批处理 超时恢复！" 稳定命中同一议题。
+ */
+export function normalizeTopicKey(text) {
+  if (typeof text !== 'string') return '';
+  const cleaned = redactLogText(text)
+    .toLowerCase()
+    .replace(/[\p{P}\p{S}\s]+/gu, '')
+    .trim();
+  if (!cleaned) return '';
+  return [...cleaned].slice(0, 48).join('');
+}
+
+function truncateByCodePoints(text, maxChars) {
+  const chars = [...String(text ?? '')];
+  if (chars.length <= maxChars) return chars.join('');
+  return chars.slice(0, maxChars).join('');
+}
+
+/**
+ * 提炼简洁脱敏议题标题：优先用显式 topicTitle，否则从 goal 去除客套前缀后取首句/前 24 码点。
+ */
+export function deriveConciseTopicTitle(topicTitle, goal) {
+  const explicit = typeof topicTitle === 'string'
+    ? redactLogText(topicTitle).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
+    : '';
+  if (explicit) {
+    return truncateByCodePoints(explicit, 28);
+  }
+  let raw = typeof goal === 'string'
+    ? redactLogText(goal).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
+    : '';
+  raw = raw
+    .replace(/^(?:请帮我|麻烦帮我|帮我|请先|请|麻烦|顺便|让\s*codex\s*|问一下\s*codex\s*)+/i, '')
+    .replace(/^(?:看看|分析一下|设计一下|优化一下|排查一下|检查一下|评估一下|盲审一下|盲审|独立判断)\s*/i, '')
+    .trim();
+  const firstClause = raw.split(/[。！？；!?;]/)[0]?.trim() || raw;
+  return truncateByCodePoints(firstClause || '技术咨询', 24);
+}
+
+/**
+ * 构造桥接对话自动命名（上限 60 码点），区分正式/分支/独立/盲审。
+ */
+export function buildAutoThreadName({
+  workspaceShort = '',
+  intent = 'design',
+  route = 'new',
+  topicTitle = '',
+  goal = '',
+}) {
+  let prefix = '[AGY]';
+  if (intent === 'blindReview') prefix = '[AGY·盲审]';
+  else if (intent === 'independent') prefix = '[AGY·独立]';
+  else if (route === 'fork') prefix = '[AGY·分支]';
+
+  const wsPart = typeof workspaceShort === 'string'
+    ? redactLogText(workspaceShort).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
+    : '';
+  const titlePart = deriveConciseTopicTitle(topicTitle, goal);
+  const full = wsPart ? `${prefix} ${wsPart} · ${titlePart}` : `${prefix} ${titlePart}`;
+  return truncateByCodePoints(full, 60);
+}

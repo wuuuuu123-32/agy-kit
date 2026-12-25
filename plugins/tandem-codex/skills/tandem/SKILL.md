@@ -26,16 +26,22 @@ description: AGY-Codex 官方桥接与跨模型协作。当用户说「让 Codex
 | 进度呢 / 停止这次咨询 / 给我看原文 | `codex_job(action="status"/"cancel"/"result", jobId=...)`，均不得重发模型请求 |
 | 先别问 Codex / 帮我写一句发给它的提示 | 不调任何咨询工具；后者只输出草稿 |
 
-## 三、本轮等待、回传与简报格式
+## 三、正式咨询按议题复用与自动命名
+1. **减少不必要的新对话**：新 AGY 会话首次发起**正式咨询**（`design` / `diagnose` / `discuss`）前，先零成本调用 `codex_threads(action="topics", workspace=...)` 查看本工作区已有可复用议题。
+   - 若属于同一议题且未提示 `rolloverSuggested: true`，直接传入相同的 `topicTitle`（或 `topicId`）与 `route="auto"`，桥接会自动 `resume` 复用原线程，无需新开对话。
+   - 仅当确属不同新议题、用户要求新建、或明确为 `independent` / `blindReview` 时才新建对话（独立判断与盲审不会污染后续同会话的正式议题）。
+2. **自动命名规则**：新建或分支桥接线程时，桥接会自动通过 `thread/name/set` 命名（`[AGY] <工作区> · <议题标题>` / `[AGY·分支]` / `[AGY·独立]` / `[AGY·盲审]`），绝不修改个人源对话。传简洁稳定的中文 `topicTitle` 命名最清晰；如需改名桥接议题，调用 `codex_threads(action="rename", workspace=..., topicId=..., topicTitle=...)`。
+
+## 四、本轮等待、回传与简报格式
 1. 调用 `codex_consult` 前先生成唯一 UUID 作为 `requestId`；逻辑重试保持原 `requestId`，新追问生成新 `requestId`。
 2. `codex_consult` 受理返回 `jobId` 后，**本轮必须主动调用 `codex_job(action="wait", jobId=..., waitMs=15000)`** 持续等待直至终态，超过约 60 秒可向用户简报一次进度。若达到宿主时长上限，留下 `jobId` 方便下次取回。
 3. 终态为 `completed` 后调用 `codex_job(action="result", jobId=...)`（有 `nextCursor` 时继续翻页取全）。
-4. 默认简报包含三栏：**Codex 建议**、**AGY 核实结果**、**尚未解决的分歧**，并附本次路由（新建/续聊/分支）、设置证据（requested / serverReported / rerouted）与可追问 `jobId`。用户索要原文时原样展示，不二次改写。
+4. 默认简报包含三栏：**Codex 建议**、**AGY 核实结果**、**尚未解决的分歧**，并附本次路由（新建/续聊/分支及是否复用议题）、对话名称 `threadName`、设置证据（requested / serverReported / rerouted）与可追问 `jobId`。用户索要原文时原样展示，不二次改写。
 5. 遇 `uncertain` / 断线 / 超时，禁止自动重派；先调用 `codex_job(action="result")` 做只读对账。
 
-## 四、5 个核心工具
+## 五、5 个核心工具
 - `codex_status(scope="local"|"probe")`
-- `codex_threads(action="list"|"bind"|"unbind"|"topics", workspace, ...)`
-- `codex_consult(requestId, workspace, intent, route, handoff, ...)`
+- `codex_threads(action="list"|"bind"|"unbind"|"topics"|"rename", workspace, ...)`
+- `codex_consult(requestId, workspace, intent, route, handoff, topicTitle?, ...)`
 - `codex_job(action="status"|"wait"|"result"|"cancel", jobId, ...)`
 - `codex_preferences(action="get"|"set"|"reset", scope="user"|"project"|"topic", ...)`

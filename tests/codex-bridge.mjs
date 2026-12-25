@@ -29,6 +29,9 @@ import {
   canonicalizeWorkspace,
   sanitizeHandoff,
   renderPromptWithBudget,
+  buildAutoThreadName,
+  deriveConciseTopicTitle,
+  normalizeTopicKey,
 } from '../plugins/tandem-codex/scripts/bridge/evidence.mjs';
 import {
   decideRoute,
@@ -56,7 +59,8 @@ import {
 import {
   executeCodexBridgeTool,
 } from '../plugins/tandem-codex/scripts/bridge/tools.mjs';
-import { CODES } from '../plugins/tandem-codex/scripts/bridge/errors.mjs';
+import { CODES, shortId } from '../plugins/tandem-codex/scripts/bridge/errors.mjs';
+import { DatabaseSync } from 'node:sqlite';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const FAKE_SERVER = path.join(REPO_ROOT, 'tests', 'codex-bridge-fake-server.mjs');
@@ -774,4 +778,360 @@ test('空目录工作区独立 detached worker 端到端异步完成与重启读
   assert.equal(res.ok, true);
   assert.equal(res.data.result.text, '独立子进程✅完成');
   assert.equal(env.readLedger().filter((x) => x.method === 'turn/start').length, 1);
+});
+
+// ============================================================
+// 3. 自动命名、正式咨询按议题复用、隔离防护、rename 与旧库迁移
+// ============================================================
+test('自动命名生成器支持正式/分支/独立/盲审前缀、脱敏与码点截断', () => {
+  assert.equal(
+    buildAutoThreadName({ workspaceShort: 'agy-kit', intent: 'design', route: 'new', topicTitle: '批处理恢复' }),
+    '[AGY] agy-kit · 批处理恢复'
+  );
+  assert.equal(
+    buildAutoThreadName({ workspaceShort: 'agy-kit', intent: 'design', route: 'fork', topicTitle: '历史延续' }),
+    '[AGY·分支] agy-kit · 历史延续'
+  );
+  assert.equal(
+    buildAutoThreadName({ workspaceShort: 'agy-kit', intent: 'independent', route: 'new', topicTitle: '独立诊断' }),
+    '[AGY·独立] agy-kit · 独立诊断'
+  );
+  assert.equal(
+    buildAutoThreadName({ workspaceShort: 'agy-kit', intent: 'blindReview', route: 'new', topicTitle: '方案评审' }),
+    '[AGY·盲审] agy-kit · 方案评审'
+  );
+  assert.equal(
+    deriveConciseTopicTitle('', '请帮我让 Codex 分析一下批处理超时后的恢复方案。补充说明'),
+    '批处理超时后的恢复方案'
+  );
+  const redacted = buildAutoThreadName({
+    workspaceShort: 'ws',
+    intent: 'design',
+    route: 'new',
+    topicTitle: '排查 sk-1234567890abcdefghijklmn 报错',
+  });
+  assert.ok(!redacted.includes('sk-1234567890'));
+  assert.equal(normalizeTopicKey('批处理  超时！恢复'), normalizeTopicKey('批处理 超时 恢复'));
+});
+
+test('UUIDv7 shortId 显示前4后4以区分同分钟线程', () => {
+  const a = shortId('01a2ad21-363a-73a2-8246-7d4d8e616053', 8);
+  const b = shortId('01a2ad21-7e3b-70e2-b561-9206602dc3ec', 8);
+  assert.equal(a, '01a2..6053');
+  assert.equal(b, '01a2..c3ec');
+  assert.notEqual(a, b);
+});
+
+test('新建与分支自动调用 thread/name/set 且不重命名个人源对话，失败时非阻塞', async (t) => {
+  const env = makeSandboxEnv(t, { replyText: 'ok-named' });
+  const r1 = submitConsult({
+    requestId: 'nm-1',
+    workspace: env.ws1,
+    intent: 'design',
+    topicTitle: '命名测试议题',
+    handoff: { goal: '验证自动命名' },
+    accountHash: 'acct_n',
+    sessionKey: 'SN1',
+    spawnFn: (p) => { t.p1 = p; return null; },
+  });
+  const w1 = await runWorkerPayload(t.p1);
+  assert.equal(w1.state, 'completed');
+  const setNames = env.readLedger().filter((x) => x.method === 'thread/name/set');
+  assert.equal(setNames.length, 1);
+  assert.equal(setNames[0].params.name, '[AGY] worktree1 · 命名测试议题');
+  const db = openStore();
+  const top = db.prepare('SELECT thread_name, thread_named FROM topics WHERE topic_id = ?').get(getJob(db, r1.data.jobId).topic_id);
+  assert.equal(top.thread_named, 1);
+  assert.equal(top.thread_name, '[AGY] worktree1 · 命名测试议题');
+
+  // fork 仅命名新分支线程，绝不重命名个人源线程
+  saveCandidates(db, {
+    accountHash: 'acct_n',
+    workspaceKey: canonicalizeWorkspace(env.ws1).workspaceKey,
+    candidates: [{
+      ref: 'cand_src',
+      threadId: 'TH_SRC_PERSONAL',
+      anchorTurnId: 'PT1',
+      titleSanitized: '个人原聊',
+      cwdShort: 'Codex',
+      dateStr: '2026-12-25',
+      sourceKind: 'vscode',
+    }],
+  });
+  setScenario({
+    threads: [{ id: 'TH_SRC_PERSONAL', name: '个人原标题', turns: [{ id: 'PT1', status: 'completed' }] }],
+    replyText: 'ok-fork-named',
+  });
+  submitConsult({
+    requestId: 'nm-fork',
+    workspace: env.ws1,
+    intent: 'design',
+    route: 'fork',
+    sourceRef: 'cand_src',
+    topicTitle: '分支议题',
+    handoff: { goal: '验证分支命名' },
+    accountHash: 'acct_n',
+    sessionKey: 'SN2',
+    spawnFn: (p) => { t.pf = p; return null; },
+  });
+  const wf = await runWorkerPayload(t.pf);
+  assert.equal(wf.state, 'completed');
+  const forkSetNames = env.readLedger().filter((x) => x.method === 'thread/name/set');
+  assert.equal(forkSetNames.length, 2);
+  assert.notEqual(forkSetNames[1].params.threadId, 'TH_SRC_PERSONAL');
+  assert.equal(forkSetNames[1].params.name, '[AGY·分支] worktree1 · 分支议题');
+
+  // thread/name/set 报错时仍正常完成交付（非阻塞）
+  setScenario({ failSetName: true, replyText: 'ok-despite-name-fail' });
+  const rFail = submitConsult({
+    requestId: 'nm-fail',
+    workspace: env.ws1,
+    intent: 'design',
+    topicTitle: '失败容错议题',
+    handoff: { goal: '验证命名失败不阻塞' },
+    accountHash: 'acct_n',
+    sessionKey: 'SN3',
+    spawnFn: (p) => { t.pfail = p; return null; },
+  });
+  const wFail = await runWorkerPayload(t.pfail);
+  assert.equal(wFail.state, 'completed');
+  const topFail = db.prepare('SELECT thread_named FROM topics WHERE topic_id = ?').get(getJob(db, rFail.data.jobId).topic_id);
+  assert.equal(topFail.thread_named, 0);
+});
+
+test('正式咨询跨 AGY 会话按 topicTitle / topicId 自动复用，且不串入不同议题或隔离盲审', async (t) => {
+  const env = makeSandboxEnv(t, { replyText: 'ok-reuse' });
+
+  // 会话 1 创建正式议题 A
+  const r1 = submitConsult({
+    requestId: 'ru-1',
+    workspace: env.ws1,
+    intent: 'design',
+    route: 'auto',
+    topicTitle: '批处理超时恢复',
+    handoff: { goal: '设计恢复机制' },
+    accountHash: 'acct_r',
+    sessionKey: 'SESS_1',
+    spawnFn: (p) => { t.p1 = p; return null; },
+  });
+  assert.equal(r1.data.route, 'new');
+  assert.equal(r1.data.reusedTopic, false);
+  await runWorkerPayload(t.p1);
+  const threadA = getJob(openStore(), r1.data.jobId).bridge_thread_id;
+
+  // 同会话穿插一次盲审：必须新建 isolated 线程，且不污染会话默认正式议题
+  const rBlind = submitConsult({
+    requestId: 'ru-blind',
+    workspace: env.ws1,
+    intent: 'blindReview',
+    topicTitle: '批处理超时恢复',
+    handoff: { goal: '盲审', artifact: '方案正文' },
+    accountHash: 'acct_r',
+    sessionKey: 'SESS_1',
+    spawnFn: (p) => { t.pb = p; return null; },
+  });
+  assert.equal(rBlind.data.route, 'new');
+  assert.equal(rBlind.data.topicKind, 'isolated');
+  await runWorkerPayload(t.pb);
+
+  // 同会话未传 topicTitle 的正式咨询：必须复用正式议题 A（跳过盲审隔离线程）
+  const rSameSess = submitConsult({
+    requestId: 'ru-samesess',
+    workspace: env.ws1,
+    intent: 'diagnose',
+    route: 'auto',
+    handoff: { goal: '继续看这个议题的边界' },
+    accountHash: 'acct_r',
+    sessionKey: 'SESS_1',
+    spawnFn: (p) => { t.ps = p; return null; },
+  });
+  assert.equal(rSameSess.data.route, 'resume');
+  assert.equal(rSameSess.data.reusedTopic, true);
+  assert.equal(rSameSess.data.bridgeThreadId || getJob(openStore(), rSameSess.data.jobId).bridge_thread_id, threadA);
+  await runWorkerPayload(t.ps);
+
+  // 全新 AGY 会话 2 传归一化等价的 topicTitle：必须跨会话自动复用议题 A（zero extra thread/start）
+  const rCross = submitConsult({
+    requestId: 'ru-cross',
+    workspace: env.ws1,
+    intent: 'design',
+    route: 'auto',
+    topicTitle: '批处理  超时！恢复',
+    handoff: { goal: '补充跨会话新约束' },
+    accountHash: 'acct_r',
+    sessionKey: 'SESS_2_NEW',
+    spawnFn: (p) => { t.pc = p; return null; },
+  });
+  assert.equal(rCross.data.route, 'resume');
+  assert.equal(rCross.data.reusedTopic, true);
+  await runWorkerPayload(t.pc);
+  assert.equal(getJob(openStore(), rCross.data.jobId).bridge_thread_id, threadA);
+
+  // 传不同 topicTitle：新建独立正式议题 B，不串线
+  const rB = submitConsult({
+    requestId: 'ru-b',
+    workspace: env.ws1,
+    intent: 'diagnose',
+    route: 'auto',
+    topicId: 'TOPIC_CUSTOM_B',
+    topicTitle: '缓存失效排查',
+    handoff: { goal: '另一个独立问题' },
+    accountHash: 'acct_r',
+    sessionKey: 'SESS_1',
+    spawnFn: (p) => { t.pbb = p; return null; },
+  });
+  assert.equal(rB.data.route, 'new');
+  assert.equal(rB.data.topicId, 'TOPIC_CUSTOM_B');
+  await runWorkerPayload(t.pbb);
+
+  // 二次传相同自定义 topicId：直接复用（修复原先随机 ID 丢失问题）
+  const rB2 = submitConsult({
+    requestId: 'ru-b2',
+    workspace: env.ws1,
+    intent: 'diagnose',
+    route: 'auto',
+    topicId: 'TOPIC_CUSTOM_B',
+    handoff: { goal: '继续查缓存问题' },
+    accountHash: 'acct_r',
+    sessionKey: 'SESS_3_OTHER',
+    spawnFn: (p) => { t.pbb2 = p; return null; },
+  });
+  assert.equal(rB2.data.route, 'resume');
+  assert.equal(rB2.data.reusedTopic, true);
+  await runWorkerPayload(t.pbb2);
+
+  // 总计 thread/start 次数只能是 3（正式 A、盲审、正式 B）
+  assert.equal(env.readLedger().filter((x) => x.method === 'thread/start').length, 3);
+});
+
+test('codex_threads topics 查询与 rename 仅允许修改桥接自有议题', async (t) => {
+  const env = makeSandboxEnv(t, { replyText: 'ok-tools' });
+  const c1 = await executeCodexBridgeTool('codex_consult', {
+    requestId: 'th-r1',
+    workspace: env.ws1,
+    intent: 'design',
+    topicTitle: '初始标题',
+    handoff: { goal: '创建测试议题' },
+  });
+  assert.equal(c1.ok, true);
+  const w1 = await executeCodexBridgeTool('codex_job', { action: 'wait', jobId: c1.data.jobId, waitMs: 10000 });
+  assert.equal(w1.data.state, 'completed');
+
+  const listed = await executeCodexBridgeTool('codex_threads', {
+    action: 'topics',
+    workspace: env.ws1,
+    query: '初始',
+  });
+  assert.equal(listed.ok, true);
+  assert.equal(listed.data.topics.length, 1);
+  assert.equal(listed.data.topics[0].reusable, true);
+  assert.equal(listed.data.topics[0].threadName, '[AGY] worktree1 · 初始标题');
+
+  const realThreadId = openStore().prepare('SELECT bridge_thread_id FROM topics WHERE topic_id = ?').get(w1.data.topicId).bridge_thread_id;
+  setScenario({ threads: [{ id: realThreadId, name: '[AGY] worktree1 · 初始标题', turns: [] }] });
+  const renamed = await executeCodexBridgeTool('codex_threads', {
+    action: 'rename',
+    workspace: env.ws1,
+    topicId: w1.data.topicId,
+    topicTitle: '已改名议题',
+  });
+  assert.equal(renamed.ok, true);
+  assert.equal(renamed.data.threadName, '[AGY] worktree1 · 已改名议题');
+  assert.equal(renamed.data.threadNamed, true);
+
+  // 伪造个人非桥接议题：rename 必须拒绝
+  const db = openStore();
+  createTopic(db, {
+    topicId: 'top_personal_fake',
+    accountHash: db.prepare('SELECT account_hash FROM topics WHERE topic_id = ?').get(w1.data.topicId).account_hash,
+    workspaceKey: canonicalizeWorkspace(env.ws1).workspaceKey,
+    bridgeThreadId: 'TH_PERSONAL_X',
+    owner: 'personal',
+  });
+  const blocked = await executeCodexBridgeTool('codex_threads', {
+    action: 'rename',
+    workspace: env.ws1,
+    topicId: 'top_personal_fake',
+    topicTitle: '不该被改',
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, CODES.POLICY_UNVERIFIED);
+});
+
+test('旧版 bridge.sqlite（缺新列）可无损平滑迁移并保留原有议题', (t) => {
+  const env = makeSandboxEnv(t, {});
+  const dbPath = path.join(env.bridgeHome, 'bridge.sqlite');
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    CREATE TABLE topics (
+      topic_id TEXT PRIMARY KEY,
+      account_hash TEXT NOT NULL,
+      workspace_key TEXT NOT NULL,
+      session_key TEXT,
+      label TEXT,
+      bridge_thread_id TEXT,
+      owner TEXT NOT NULL DEFAULT 'bridge',
+      last_completed_turn_id TEXT,
+      source_thread_id TEXT,
+      source_anchor_turn_id TEXT,
+      head_commit TEXT,
+      turn_count INTEGER NOT NULL DEFAULT 0,
+      discuss_turns INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE jobs (
+      job_id TEXT PRIMARY KEY,
+      account_hash TEXT NOT NULL,
+      workspace_key TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      topic_id TEXT,
+      session_key TEXT,
+      intent TEXT NOT NULL,
+      route TEXT NOT NULL,
+      route_reason TEXT,
+      reply_to_job_id TEXT,
+      source_thread_id TEXT,
+      source_anchor_turn_id TEXT,
+      bridge_thread_id TEXT,
+      turn_id TEXT,
+      client_user_message_id TEXT,
+      state TEXT NOT NULL,
+      phase TEXT,
+      code TEXT,
+      error_message TEXT,
+      requested_model TEXT,
+      requested_effort TEXT,
+      server_model TEXT,
+      server_effort TEXT,
+      server_provider TEXT,
+      evidence_source TEXT,
+      rerouted_to TEXT,
+      model_verified INTEGER NOT NULL DEFAULT 0,
+      result_stored INTEGER NOT NULL DEFAULT 0,
+      result_sha256 TEXT,
+      result_total_chars INTEGER,
+      cancel_requested INTEGER NOT NULL DEFAULT 0,
+      worker_pid INTEGER,
+      worker_lease_until INTEGER,
+      worker_gen INTEGER NOT NULL DEFAULT 0,
+      started_at INTEGER,
+      completed_at INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      UNIQUE (account_hash, workspace_key, request_id)
+    );
+    INSERT INTO topics (topic_id, account_hash, workspace_key, label, bridge_thread_id, owner, created_at, updated_at)
+    VALUES ('top_old_1', 'a1', 'w1', '旧议题', 'TH_OLD', 'bridge', 1, 1);
+  `);
+  legacyDb.close();
+
+  const migrated = openStore();
+  const row = migrated.prepare('SELECT topic_id, label, topic_kind, thread_named, thread_name FROM topics WHERE topic_id = ?').get('top_old_1');
+  assert.equal(row.topic_id, 'top_old_1');
+  assert.equal(row.label, '旧议题');
+  assert.equal(row.topic_kind, 'formal');
+  assert.equal(row.thread_named, 0);
+  assert.equal(row.thread_name, null);
 });

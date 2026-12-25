@@ -2,12 +2,15 @@ import { ACTIVE_JOB_STATES, DEFAULTS, HISTORY_SOURCE_KINDS } from './constants.m
 import { BridgeError, CODES, shortId } from './errors.mjs';
 import { randomToken } from './crypto.mjs';
 import {
+  findFormalTopicBySession,
+  findTopicByKeyOrId,
   getBinding,
   getCandidate,
   getJob,
   getTopic,
   saveCandidates,
 } from './store.mjs';
+import { normalizeTopicKey } from './evidence.mjs';
 import { createConnectedClient, resolveRuntimeCandidate } from './runtime.mjs';
 
 export function sanitizeTitle(title) {
@@ -197,14 +200,56 @@ export function findTopicBySession(db, accountHash, workspaceKey, sessionKey, to
     if (t && t.account_hash === accountHash && t.workspace_key === workspaceKey) return t;
     return null;
   }
-  if (!sessionKey) return null;
-  return db.prepare(
-    'SELECT * FROM topics WHERE account_hash = ? AND workspace_key = ? AND session_key = ? ORDER BY updated_at DESC LIMIT 1'
-  ).get(accountHash, workspaceKey, sessionKey) || null;
+  return findFormalTopicBySession(db, accountHash, workspaceKey, sessionKey);
+}
+
+function buildResumeDecision(topic, intent, headCommit, reason) {
+  const active = findActiveJobForTopic(topic._db, topic.topic_id)
+    || findActiveJobForThread(topic._db, topic.bridge_thread_id);
+  if (active) {
+    throw new BridgeError(
+      CODES.THREAD_BUSY,
+      '该议题上一轮任务仍在执行中，请先等待取回或取消后再追问',
+      { activeJobId: active.job_id }
+    );
+  }
+  if (topic.owner !== 'bridge') {
+    throw new BridgeError(
+      CODES.POLICY_UNVERIFIED,
+      '拒绝直接续写非桥接拥有的个人对话，请先通过 fork 分支'
+    );
+  }
+  if (intent === 'discuss' && topic.discuss_turns >= DEFAULTS.maxDiscussTurns) {
+    throw new BridgeError(
+      CODES.DISCUSS_LIMIT_REACHED,
+      `受限讨论已达上限（${DEFAULTS.maxDiscussTurns} 轮），请基于现有结论与分歧由用户裁决`,
+      { discussTurns: topic.discuss_turns, reportDisagreement: true }
+    );
+  }
+  const rolloverSuggested = Boolean(
+    topic.turn_count >= DEFAULTS.rolloverTurnThreshold ||
+    (topic.head_commit && headCommit && topic.head_commit !== headCommit)
+  );
+  return {
+    route: 'resume',
+    threadMethod: 'thread/resume',
+    reason,
+    topicId: topic.topic_id,
+    topicKey: topic.topic_key || null,
+    topicKind: topic.topic_kind || 'formal',
+    reusedTopic: true,
+    preserveExistingTopic: false,
+    bridgeThreadId: topic.bridge_thread_id,
+    expectedLastTurnId: topic.last_completed_turn_id,
+    sourceThreadId: topic.source_thread_id,
+    anchorTurnId: topic.last_completed_turn_id,
+    threadName: topic.thread_name || null,
+    rolloverSuggested,
+  };
 }
 
 /**
- * 确定性路由决策引擎（DESIGN.md §4.2）
+ * 确定性路由决策引擎（DESIGN.md §4.2 + 正式咨询按议题复用增强）
  */
 export function decideRoute({
   db,
@@ -214,10 +259,14 @@ export function decideRoute({
   intent,
   route = 'auto',
   topicId = null,
+  topicTitle = null,
   replyToJobId = null,
   sourceRef = null,
   headCommit = null,
 }) {
+  const normalizedTopicKey = normalizeTopicKey(topicTitle || '');
+  const attachDb = (t) => (t ? { ...t, _db: db } : null);
+
   // 规则 1：冲突指令检测
   if ((intent === 'independent' || intent === 'blindReview') && (route === 'resume' || route === 'fork' || replyToJobId || sourceRef)) {
     throw new BridgeError(
@@ -228,16 +277,26 @@ export function decideRoute({
 
   // 规则 2：强制新建 / 独立判断 / 盲审 优先，保留原议题绑定
   if (intent === 'independent' || intent === 'blindReview' || route === 'new') {
+    const isIsolated = intent === 'independent' || intent === 'blindReview';
     const reason = intent === 'independent'
       ? '独立判断：新建隔离对话且不继承历史'
       : intent === 'blindReview'
         ? '盲审：新建隔离对话且剔除作者自评与历史'
         : '显式新建议题对话';
+    // 强制新建时：isolated 不占用自定义 topicId；正式 route=new 若传自定义 topicId 且未被占用则保留以便后续复用
+    let requestedTopicId = null;
+    if (!isIsolated && topicId && !getTopic(db, topicId)) {
+      requestedTopicId = topicId;
+    }
     return {
       route: 'new',
       threadMethod: 'thread/start',
       reason,
-      topicId: null, // 新开独立议题，不覆盖已有 T1
+      topicId: null,
+      newTopicId: requestedTopicId,
+      topicKey: isIsolated ? null : (normalizedTopicKey || (requestedTopicId ? normalizeTopicKey(requestedTopicId) : null)),
+      topicKind: isIsolated ? 'isolated' : 'formal',
+      reusedTopic: false,
       preserveExistingTopic: true,
       bridgeThreadId: null,
       sourceThreadId: null,
@@ -273,8 +332,13 @@ export function decideRoute({
       if (topic && topic.workspace_key !== workspaceKey) {
         topic = null;
       }
+      if (!topic && normalizedTopicKey) {
+        topic = findTopicByKeyOrId(db, accountHash, workspaceKey, { topicKey: normalizedTopicKey, formalOnly: false });
+      }
+    } else if (normalizedTopicKey) {
+      topic = findTopicByKeyOrId(db, accountHash, workspaceKey, { topicKey: normalizedTopicKey, formalOnly: true });
     } else if (sessionKey) {
-      topic = findTopicBySession(db, accountHash, workspaceKey, sessionKey, null);
+      topic = findFormalTopicBySession(db, accountHash, workspaceKey, sessionKey);
     } else {
       throw new BridgeError(
         CODES.NEEDS_SELECTION,
@@ -288,21 +352,6 @@ export function decideRoute({
         '未找到可恢复的桥接议题绑定，请指定 replyToJobId 或改为新建'
       );
     }
-    if (topic.owner !== 'bridge') {
-      throw new BridgeError(
-        CODES.POLICY_UNVERIFIED,
-        '拒绝直接续写非桥接拥有的个人对话，请先通过 fork 分支'
-      );
-    }
-    const activeOnTopic = findActiveJobForTopic(db, topic.topic_id)
-      || findActiveJobForThread(db, topic.bridge_thread_id);
-    if (activeOnTopic) {
-      throw new BridgeError(
-        CODES.THREAD_BUSY,
-        '该议题上一轮任务仍在执行中，请先等待取回或取消后再追问',
-        { activeJobId: activeOnTopic.job_id }
-      );
-    }
     if (parentJob && ACTIVE_JOB_STATES.has(parentJob.state)) {
       throw new BridgeError(
         CODES.THREAD_BUSY,
@@ -310,31 +359,8 @@ export function decideRoute({
         { activeJobId: parentJob.job_id }
       );
     }
-    if (intent === 'discuss' && topic.discuss_turns >= DEFAULTS.maxDiscussTurns) {
-      throw new BridgeError(
-        CODES.DISCUSS_LIMIT_REACHED,
-        `受限讨论已达上限（${DEFAULTS.maxDiscussTurns} 轮），请基于现有结论与分歧由用户裁决`,
-        { discussTurns: topic.discuss_turns, reportDisagreement: true }
-      );
-    }
 
-    const rolloverSuggested = Boolean(
-      topic.turn_count >= DEFAULTS.rolloverTurnThreshold ||
-      (topic.head_commit && headCommit && topic.head_commit !== headCommit)
-    );
-
-    return {
-      route: 'resume',
-      threadMethod: 'thread/resume',
-      reason: '精确续聊同一桥接议题',
-      topicId: topic.topic_id,
-      preserveExistingTopic: false,
-      bridgeThreadId: topic.bridge_thread_id,
-      expectedLastTurnId: topic.last_completed_turn_id,
-      sourceThreadId: topic.source_thread_id,
-      anchorTurnId: topic.last_completed_turn_id,
-      rolloverSuggested,
-    };
+    return buildResumeDecision(attachDb(topic), intent, headCommit, '精确续聊同一桥接议题');
   }
 
   // 规则 4：显式 fork 或引用 sourceRef
@@ -349,11 +375,19 @@ export function decideRoute({
     if (!cand.anchor_turn_id) {
       throw new BridgeError(CODES.NO_COMPLETED_ANCHOR, '选定来源对话没有已确认完成的轮次锚点，无法安全分支');
     }
+    let requestedTopicId = null;
+    if (topicId && !getTopic(db, topicId)) {
+      requestedTopicId = topicId;
+    }
     return {
       route: 'fork',
       threadMethod: 'thread/fork',
       reason: '从已确认完成的源对话锚点安全分支（不修改源对话）',
       topicId: null,
+      newTopicId: requestedTopicId,
+      topicKey: normalizedTopicKey || (requestedTopicId ? normalizeTopicKey(requestedTopicId) : null),
+      topicKind: 'formal',
+      reusedTopic: false,
       preserveExistingTopic: true,
       bridgeThreadId: null,
       sourceThreadId: cand.thread_id,
@@ -362,84 +396,105 @@ export function decideRoute({
     };
   }
 
-  // 规则 5：普通 auto
+  // 规则 5：正式咨询（route='auto'）：优先按 topicId / topicTitle 归一键跨会话复用，再按当前会话 formal 议题复用
   if (topicId) {
-    const existing = getTopic(db, topicId);
-    if (existing && existing.account_hash !== accountHash) {
+    const rawTopic = getTopic(db, topicId);
+    if (rawTopic && rawTopic.account_hash !== accountHash) {
       throw new BridgeError(CODES.ACCOUNT_MISMATCH, '当前账号与目标议题不一致，已拒绝旧绑定');
     }
-    if (existing && existing.workspace_key === workspaceKey && existing.bridge_thread_id) {
-      const active = findActiveJobForTopic(db, existing.topic_id)
-        || findActiveJobForThread(db, existing.bridge_thread_id);
-      if (active) {
-        throw new BridgeError(CODES.THREAD_BUSY, '该议题上一轮仍在运行', { activeJobId: active.job_id });
-      }
-      if (intent === 'discuss' && existing.discuss_turns >= DEFAULTS.maxDiscussTurns) {
-        throw new BridgeError(
-          CODES.DISCUSS_LIMIT_REACHED,
-          `受限讨论已达上限（${DEFAULTS.maxDiscussTurns} 轮）`,
-          { discussTurns: existing.discuss_turns, reportDisagreement: true }
-        );
-      }
-      const rolloverSuggested = Boolean(
-        existing.turn_count >= DEFAULTS.rolloverTurnThreshold ||
-        (existing.head_commit && headCommit && existing.head_commit !== headCommit)
-      );
+    const existing = (rawTopic && rawTopic.workspace_key === workspaceKey)
+      ? rawTopic
+      : findTopicByKeyOrId(db, accountHash, workspaceKey, {
+          topicId,
+          topicKey: normalizeTopicKey(topicId) || null,
+          formalOnly: true,
+        });
+    if (existing && existing.bridge_thread_id) {
+      return buildResumeDecision(attachDb(existing), intent, headCommit, '按议题 ID 复用已有桥接对话');
+    }
+    // 未命中：新建并持久化该自定义 topicId，后续再次传同一 topicId 即可直接复用
+    const canKeepId = !getTopic(db, topicId);
+    return {
+      route: 'new',
+      threadMethod: 'thread/start',
+      reason: '按指定新议题创建桥接对话（保留其他议题）',
+      topicId: null,
+      newTopicId: canKeepId ? topicId : null,
+      topicKey: normalizedTopicKey || normalizeTopicKey(topicId) || null,
+      topicKind: 'formal',
+      reusedTopic: false,
+      preserveExistingTopic: true,
+      bridgeThreadId: null,
+      sourceThreadId: null,
+      anchorTurnId: null,
+      rolloverSuggested: false,
+    };
+  }
+
+  if (normalizedTopicKey) {
+    const existingByTitle = findTopicByKeyOrId(db, accountHash, workspaceKey, {
+      topicKey: normalizedTopicKey,
+      formalOnly: true,
+    });
+    if (existingByTitle && existingByTitle.bridge_thread_id) {
+      return buildResumeDecision(attachDb(existingByTitle), intent, headCommit, '按议题标题复用已有桥接对话（跨会话免新建）');
+    }
+    // 显式传了新的 topicTitle：新开命名议题，不串入同会话的旧议题
+    const pinnedForTitle = getBinding(db, accountHash, workspaceKey, normalizedTopicKey);
+    if (pinnedForTitle && pinnedForTitle.source_thread_id && pinnedForTitle.anchor_turn_id) {
       return {
-        route: 'resume',
-        threadMethod: 'thread/resume',
-        reason: '复用同议题健康桥接绑定',
-        topicId: existing.topic_id,
-        preserveExistingTopic: false,
-        bridgeThreadId: existing.bridge_thread_id,
-        expectedLastTurnId: existing.last_completed_turn_id,
-        sourceThreadId: existing.source_thread_id,
-        anchorTurnId: existing.last_completed_turn_id,
-        rolloverSuggested,
+        route: 'fork',
+        threadMethod: 'thread/fork',
+        reason: '首次使用用户固定的项目历史来源分支（不修改源对话）',
+        topicId: null,
+        newTopicId: null,
+        topicKey: normalizedTopicKey,
+        topicKind: 'formal',
+        reusedTopic: false,
+        preserveExistingTopic: true,
+        bridgeThreadId: null,
+        sourceThreadId: pinnedForTitle.source_thread_id,
+        anchorTurnId: pinnedForTitle.anchor_turn_id,
+        rolloverSuggested: false,
       };
     }
-  } else if (sessionKey) {
-    const existingBySession = findTopicBySession(db, accountHash, workspaceKey, sessionKey, null);
+    return {
+      route: 'new',
+      threadMethod: 'thread/start',
+      reason: '为新议题创建并自动命名桥接对话',
+      topicId: null,
+      newTopicId: null,
+      topicKey: normalizedTopicKey,
+      topicKind: 'formal',
+      reusedTopic: false,
+      preserveExistingTopic: true,
+      bridgeThreadId: null,
+      sourceThreadId: null,
+      anchorTurnId: null,
+      rolloverSuggested: false,
+    };
+  }
+
+  // 未传 topicId 与 topicTitle：复用当前会话最近的 formal 议题（绝不误复用 independent/blindReview 隔离线程）
+  if (sessionKey) {
+    const existingBySession = findFormalTopicBySession(db, accountHash, workspaceKey, sessionKey);
     if (existingBySession && existingBySession.bridge_thread_id) {
-      const active = findActiveJobForTopic(db, existingBySession.topic_id)
-        || findActiveJobForThread(db, existingBySession.bridge_thread_id);
-      if (active) {
-        throw new BridgeError(CODES.THREAD_BUSY, '当前会话议题上一轮仍在运行', { activeJobId: active.job_id });
-      }
-      if (intent === 'discuss' && existingBySession.discuss_turns >= DEFAULTS.maxDiscussTurns) {
-        throw new BridgeError(
-          CODES.DISCUSS_LIMIT_REACHED,
-          `受限讨论已达上限（${DEFAULTS.maxDiscussTurns} 轮）`,
-          { discussTurns: existingBySession.discuss_turns, reportDisagreement: true }
-        );
-      }
-      const rolloverSuggested = Boolean(
-        existingBySession.turn_count >= DEFAULTS.rolloverTurnThreshold ||
-        (existingBySession.head_commit && headCommit && existingBySession.head_commit !== headCommit)
-      );
-      return {
-        route: 'resume',
-        threadMethod: 'thread/resume',
-        reason: '复用当前会话同工作区绑定',
-        topicId: existingBySession.topic_id,
-        preserveExistingTopic: false,
-        bridgeThreadId: existingBySession.bridge_thread_id,
-        expectedLastTurnId: existingBySession.last_completed_turn_id,
-        sourceThreadId: existingBySession.source_thread_id,
-        anchorTurnId: existingBySession.last_completed_turn_id,
-        rolloverSuggested,
-      };
+      return buildResumeDecision(attachDb(existingBySession), intent, headCommit, '复用当前会话同工作区正式议题');
     }
   }
 
   // 有用户显式固定的项目来源时首次 fork，否则新建专用线程
-  const pinnedBinding = getBinding(db, accountHash, workspaceKey, topicId || 'default');
+  const pinnedBinding = getBinding(db, accountHash, workspaceKey, 'default');
   if (pinnedBinding && pinnedBinding.source_thread_id && pinnedBinding.anchor_turn_id) {
     return {
       route: 'fork',
       threadMethod: 'thread/fork',
       reason: '首次使用用户固定的项目历史来源分支（不修改源对话）',
       topicId: null,
+      newTopicId: null,
+      topicKey: null,
+      topicKind: 'formal',
+      reusedTopic: false,
       preserveExistingTopic: true,
       bridgeThreadId: null,
       sourceThreadId: pinnedBinding.source_thread_id,
@@ -451,8 +506,12 @@ export function decideRoute({
   return {
     route: 'new',
     threadMethod: 'thread/start',
-    reason: '未绑定议题，新建专用桥接对话',
+    reason: '未绑定议题，新建并自动命名专用桥接对话',
     topicId: null,
+    newTopicId: null,
+    topicKey: null,
+    topicKind: 'formal',
+    reusedTopic: false,
     preserveExistingTopic: true,
     bridgeThreadId: null,
     sourceThreadId: null,

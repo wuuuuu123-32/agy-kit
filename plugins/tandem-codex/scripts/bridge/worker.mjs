@@ -102,6 +102,10 @@ export async function runWorkerPayload(payload) {
     intent,
     route,
     topicId,
+    newTopicId = null,
+    topicKey = null,
+    topicKind = 'formal',
+    threadName: desiredThreadName = null,
     bridgeThreadId: existingBridgeThreadId,
     expectedLastTurnId,
     sourceThreadId,
@@ -259,13 +263,45 @@ export async function runWorkerPayload(payload) {
     });
 
     // 确保议题存在并在发送前持久化 submitting 状态 + 目标 threadId
+    const isFreshBridgeThread = (route === 'new' || (route === 'fork' && activeThreadId !== sourceThreadId));
+    let threadNamed = false;
+    let appliedThreadName = desiredThreadName || null;
+
+    const trySetThreadName = async () => {
+      if (!isFreshBridgeThread || !appliedThreadName || threadNamed) return;
+      try {
+        await client.call('thread/name/set', {
+          threadId: activeThreadId,
+          name: appliedThreadName,
+        });
+        threadNamed = true;
+      } catch (err) {
+        appendAuditLog({
+          event: 'thread_name_retry_needed',
+          jobId,
+          route,
+          errorClass: err?.name || 'Error',
+        });
+      }
+    };
+
+    // 仅对桥接新创建的线程自动命名，绝不重命名个人源对话或覆盖 resume 已有名称
+    if (isFreshBridgeThread && appliedThreadName) {
+      await trySetThreadName();
+    }
+
     let finalTopicId = topicId;
     if (!finalTopicId) {
       const created = createTopic(db, {
+        ...(newTopicId ? { topicId: newTopicId } : {}),
         accountHash: job.account_hash,
         workspaceKey,
         sessionKey,
         label: payload.topicLabel || null,
+        topicKey: topicKey || null,
+        topicKind: topicKind || 'formal',
+        threadName: appliedThreadName,
+        threadNamed: threadNamed ? 1 : 0,
         bridgeThreadId: activeThreadId,
         owner: 'bridge',
         sourceThreadId: route === 'fork' ? sourceThreadId : null,
@@ -273,6 +309,12 @@ export async function runWorkerPayload(payload) {
         headCommit,
       });
       finalTopicId = created.topic_id;
+    } else {
+      const existingTopic = getTopic(db, finalTopicId);
+      if (existingTopic?.thread_name) {
+        appliedThreadName = existingTopic.thread_name;
+        threadNamed = Boolean(existingTopic.thread_named);
+      }
     }
 
     // 检查取消标记
@@ -290,6 +332,7 @@ export async function runWorkerPayload(payload) {
     // 关键契约：在写 turn/start 之前先持久化 submitting，防止断线后丢失状态导致重发
     updateJob(db, jobId, {
       topic_id: finalTopicId,
+      thread_name: appliedThreadName,
       bridge_thread_id: activeThreadId,
       state: 'submitting',
       phase: 'turn_start',
@@ -484,6 +527,11 @@ export async function runWorkerPayload(payload) {
     const totalChars = [...ans.text].length;
     const contentSha = sha256Hex(Buffer.from(ans.text, 'utf8'));
 
+    // 若首次建线程后命名失败（部分版本要求至少完成一轮），完成后兜底再试一次，仍失败不阻断交付
+    if (isFreshBridgeThread && appliedThreadName && !threadNamed) {
+      await trySetThreadName();
+    }
+
     // 先原子持久化结果与议题推进，再发布 completed
     const currentTopic = getTopic(db, finalTopicId);
     if (currentTopic) {
@@ -495,6 +543,10 @@ export async function runWorkerPayload(payload) {
         discuss_turns: intent === 'discuss'
           ? (currentTopic.discuss_turns || 0) + 1
           : (currentTopic.discuss_turns || 0),
+        ...(isFreshBridgeThread && appliedThreadName ? {
+          thread_name: appliedThreadName,
+          thread_named: threadNamed ? 1 : 0,
+        } : {}),
       });
     }
 

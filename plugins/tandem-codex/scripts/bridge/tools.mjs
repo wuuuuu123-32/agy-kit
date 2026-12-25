@@ -10,23 +10,34 @@ import {
   CODES,
   fail,
   ok,
+  shortId,
   toFailureResponse,
 } from './errors.mjs';
 import { randomToken } from './crypto.mjs';
-import { canonicalizeWorkspace } from './evidence.mjs';
+import {
+  buildAutoThreadName,
+  canonicalizeWorkspace,
+  deriveConciseTopicTitle,
+  normalizeTopicKey,
+} from './evidence.mjs';
 import {
   deleteBinding,
   deletePreferenceRow,
   getBinding,
   getCandidate,
   getJob,
+  getTopic,
+  listTopicsForWorkspace,
   openStore,
   resolveEffectivePreferences,
   setBinding,
   setPreferenceRow,
+  updateTopic,
 } from './store.mjs';
 import {
+  createConnectedClient,
   getLocalRuntimeStatus,
+  resolveRuntimeCandidate,
   runProbe,
 } from './runtime.mjs';
 import { listRemoteHistoryCandidates } from './routing.mjs';
@@ -77,15 +88,16 @@ export const CODEX_TOOL_DEFINITIONS = [
   },
   {
     name: 'codex_threads',
-    description: '按当前账号查询、绑定、解绑项目历史对话候选（只读查询与记录来源，不创建分支或修改个人对话）。',
+    description: '按当前账号查询、绑定、解绑项目历史对话候选，查询本地可复用议题（topics）或重命名桥接议题（rename）。绝不修改个人对话。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['action', 'workspace'],
       properties: {
-        action: { type: 'string', enum: ['list', 'bind', 'unbind', 'topics'] },
+        action: { type: 'string', enum: ['list', 'bind', 'unbind', 'topics', 'rename'] },
         workspace: { type: 'string' },
         topicId: { type: 'string' },
+        topicTitle: { type: 'string', description: 'rename 时的新议题标题（仅重命名桥接拥有的议题）' },
         query: { type: 'string' },
         candidateRef: { type: 'string' },
       },
@@ -93,7 +105,7 @@ export const CODEX_TOOL_DEFINITIONS = [
   },
   {
     name: 'codex_consult',
-    description: '向本机官方 Codex（ChatGPT 登录，默认 gpt-6.3-astra / high）发起只读技术咨询，支持新建、同议题追问、独立判断、盲审、受限讨论与历史分支。',
+    description: '向本机官方 Codex（ChatGPT 登录，默认 gpt-6.3-astra / high）发起只读技术咨询，支持自动命名、按议题跨会话复用、同议题追问、独立判断、盲审、受限讨论与历史分支。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -104,6 +116,7 @@ export const CODEX_TOOL_DEFINITIONS = [
         intent: { type: 'string', enum: [...INTENTS] },
         route: { type: 'string', enum: [...ROUTES], default: 'auto' },
         topicId: { type: 'string' },
+        topicTitle: { type: 'string', description: '简洁议题标题，用于自动命名对话及正式咨询跨会话按议题复用' },
         replyToJobId: { type: 'string' },
         sourceRef: { type: 'string' },
         model: { type: 'string' },
@@ -256,25 +269,87 @@ export async function executeCodexBridgeTool(name, args = {}) {
     }
 
     if (name === 'codex_threads') {
-      rejectUnknownKeys(args, new Set(['action', 'workspace', 'topicId', 'query', 'candidateRef']));
+      rejectUnknownKeys(args, new Set(['action', 'workspace', 'topicId', 'topicTitle', 'query', 'candidateRef']));
       const ws = canonicalizeWorkspace(args.workspace);
       const db = openStore();
 
       if (args.action === 'topics') {
-        const rows = db.prepare(
-          'SELECT topic_id, label, owner, turn_count, discuss_turns, last_completed_turn_id, updated_at FROM topics WHERE workspace_key = ? ORDER BY updated_at DESC LIMIT 20'
-        ).all(ws.workspaceKey);
+        const rows = listTopicsForWorkspace(db, ws.workspaceKey, {
+          query: args.query || '',
+          limit: 20,
+        });
         return ok(CODES.OK, {
           workspaceShort: ws.shortName,
           topics: rows.map((r) => ({
             topicId: r.topic_id,
-            label: r.label,
+            topicKey: r.topic_key || null,
+            topicTitle: r.label || null,
+            topicKind: r.topic_kind || 'formal',
+            reusable: Boolean(r.owner === 'bridge' && r.bridge_thread_id && (r.topic_kind || 'formal') === 'formal'),
             owner: r.owner,
+            threadShort: shortId(r.bridge_thread_id, 8),
+            threadName: r.thread_name || null,
+            threadNamed: Boolean(r.thread_named),
             turnCount: r.turn_count,
             discussTurns: r.discuss_turns,
+            rolloverSuggested: Boolean(
+              r.turn_count >= DEFAULTS.rolloverTurnThreshold ||
+              (r.head_commit && ws.headCommit && r.head_commit !== ws.headCommit)
+            ),
             hasAnchor: Boolean(r.last_completed_turn_id),
             updatedAt: new Date(r.updated_at).toISOString(),
           })),
+        });
+      }
+
+      if (args.action === 'rename') {
+        if (!args.topicId || !args.topicTitle || !String(args.topicTitle).trim()) {
+          throw new BridgeError(CODES.INVALID_INPUT, 'rename 操作必须提供 topicId 和 topicTitle');
+        }
+        const { accountHash } = await resolveCurrentAccountHash(ws.realPath);
+        const topic = getTopic(db, args.topicId);
+        if (!topic || topic.workspace_key !== ws.workspaceKey) {
+          throw new BridgeError(CODES.JOB_NOT_FOUND, '未找到当前工作区下的指定议题');
+        }
+        if (topic.account_hash !== accountHash) {
+          throw new BridgeError(CODES.ACCOUNT_MISMATCH, '当前账号与议题所属账号不一致，已拒绝重命名');
+        }
+        if (topic.owner !== 'bridge' || !topic.bridge_thread_id) {
+          throw new BridgeError(CODES.POLICY_UNVERIFIED, '拒绝重命名非桥接拥有的个人对话');
+        }
+        const concise = deriveConciseTopicTitle(args.topicTitle, '');
+        const newKey = normalizeTopicKey(concise);
+        const newThreadName = buildAutoThreadName({
+          workspaceShort: ws.shortName,
+          intent: topic.topic_kind === 'isolated' ? 'independent' : 'design',
+          route: topic.source_thread_id ? 'fork' : 'new',
+          topicTitle: concise,
+        });
+        const rt = resolveRuntimeCandidate({ workspace: ws.realPath });
+        const client = createConnectedClient(rt);
+        let named = false;
+        try {
+          await client.initialize();
+          await client.call('thread/name/set', {
+            threadId: topic.bridge_thread_id,
+            name: newThreadName,
+          });
+          named = true;
+        } finally {
+          await client.close().catch(() => {});
+        }
+        const updated = updateTopic(db, topic.topic_id, {
+          label: concise,
+          topic_key: newKey || topic.topic_key,
+          thread_name: newThreadName,
+          thread_named: named ? 1 : 0,
+        });
+        return ok(CODES.OK, {
+          topicId: updated.topic_id,
+          topicTitle: updated.label,
+          topicKey: updated.topic_key,
+          threadName: updated.thread_name,
+          threadNamed: Boolean(updated.thread_named),
         });
       }
 
@@ -340,7 +415,7 @@ export async function executeCodexBridgeTool(name, args = {}) {
 
     if (name === 'codex_consult') {
       rejectUnknownKeys(args, new Set([
-        'requestId', 'workspace', 'intent', 'route', 'topicId',
+        'requestId', 'workspace', 'intent', 'route', 'topicId', 'topicTitle',
         'replyToJobId', 'sourceRef', 'model', 'effort', 'handoff',
       ]));
       if (!INTENTS.includes(args.intent)) {
@@ -358,6 +433,7 @@ export async function executeCodexBridgeTool(name, args = {}) {
         route: args.route || 'auto',
         handoff: args.handoff,
         topicId: args.topicId || null,
+        topicTitle: args.topicTitle || null,
         replyToJobId: args.replyToJobId || null,
         sourceRef: args.sourceRef || null,
         model: args.model || null,

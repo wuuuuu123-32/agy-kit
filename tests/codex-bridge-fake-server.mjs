@@ -219,6 +219,21 @@ rl.on('line', (line) => {
     return;
   }
 
+  if (method === 'thread/name/set') {
+    if (scenario.failSetName) {
+      sendError(id, -32002, 'set name temporarily unavailable');
+      return;
+    }
+    const th = state.threads.get(params?.threadId);
+    if (!th) {
+      sendError(id, -32001, 'thread not found');
+      return;
+    }
+    th.name = params?.name || '';
+    sendResult(id, {});
+    return;
+  }
+
   if (method === 'thread/start') {
     state.threadSeq += 1;
     const tid = scenario.fixedThreadId || `H${state.threadSeq}`;

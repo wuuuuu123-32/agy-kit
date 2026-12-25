@@ -33,6 +33,10 @@ function initSchema(db) {
       workspace_key TEXT NOT NULL,
       session_key TEXT,
       label TEXT,
+      topic_key TEXT,
+      topic_kind TEXT NOT NULL DEFAULT 'formal',
+      thread_name TEXT,
+      thread_named INTEGER NOT NULL DEFAULT 0,
       bridge_thread_id TEXT,
       owner TEXT NOT NULL DEFAULT 'bridge',
       last_completed_turn_id TEXT,
@@ -67,6 +71,8 @@ function initSchema(db) {
       request_id TEXT NOT NULL,
       payload_hash TEXT NOT NULL,
       topic_id TEXT,
+      topic_title TEXT,
+      thread_name TEXT,
       session_key TEXT,
       intent TEXT NOT NULL,
       route TEXT NOT NULL,
@@ -130,6 +136,25 @@ function initSchema(db) {
       created_at INTEGER NOT NULL
     );
   `);
+
+  // 幂等平滑迁移旧库：按需补齐自动命名与议题复用字段
+  ensureColumn(db, 'topics', 'topic_key', 'TEXT');
+  ensureColumn(db, 'topics', 'topic_kind', "TEXT NOT NULL DEFAULT 'formal'");
+  ensureColumn(db, 'topics', 'thread_name', 'TEXT');
+  ensureColumn(db, 'topics', 'thread_named', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'jobs', 'topic_title', 'TEXT');
+  ensureColumn(db, 'jobs', 'thread_name', 'TEXT');
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_topics_key
+      ON topics (account_hash, workspace_key, topic_key, topic_kind);
+  `);
+}
+
+function ensureColumn(db, tableName, colName, colDef) {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all();
+  if (!cols.some((c) => c && c.name === colName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colDef}`);
+  }
 }
 
 export function openStore() {
@@ -229,6 +254,10 @@ export function createTopic(db, {
   workspaceKey,
   sessionKey = null,
   label = null,
+  topicKey = null,
+  topicKind = 'formal',
+  threadName = null,
+  threadNamed = 0,
   bridgeThreadId = null,
   owner = 'bridge',
   lastCompletedTurnId = null,
@@ -240,12 +269,14 @@ export function createTopic(db, {
   db.prepare(`
     INSERT INTO topics (
       topic_id, account_hash, workspace_key, session_key, label,
+      topic_key, topic_kind, thread_name, thread_named,
       bridge_thread_id, owner, last_completed_turn_id,
       source_thread_id, source_anchor_turn_id, head_commit,
       turn_count, discuss_turns, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
   `).run(
     topicId, accountHash, workspaceKey, sessionKey, label,
+    topicKey, topicKind, threadName, threadNamed ? 1 : 0,
     bridgeThreadId, owner, lastCompletedTurnId,
     sourceThreadId, sourceAnchorTurnId, headCommit,
     now, now
@@ -258,17 +289,66 @@ export function getTopic(db, topicId) {
   return db.prepare('SELECT * FROM topics WHERE topic_id = ?').get(topicId) || null;
 }
 
+export function findTopicByKeyOrId(db, accountHash, workspaceKey, { topicId = null, topicKey = null, formalOnly = false } = {}) {
+  const kindClause = formalOnly ? " AND topic_kind = 'formal'" : '';
+  if (topicId) {
+    const byId = db.prepare(
+      `SELECT * FROM topics WHERE topic_id = ? AND account_hash = ? AND workspace_key = ?${kindClause} LIMIT 1`
+    ).get(topicId, accountHash, workspaceKey);
+    if (byId) return byId;
+  }
+  if (topicKey) {
+    return db.prepare(
+      `SELECT * FROM topics WHERE account_hash = ? AND workspace_key = ? AND topic_key = ? AND bridge_thread_id IS NOT NULL${kindClause} ORDER BY updated_at DESC LIMIT 1`
+    ).get(accountHash, workspaceKey, topicKey) || null;
+  }
+  return null;
+}
+
+export function findFormalTopicBySession(db, accountHash, workspaceKey, sessionKey) {
+  if (!sessionKey) return null;
+  return db.prepare(`
+    SELECT * FROM topics
+    WHERE account_hash = ? AND workspace_key = ? AND session_key = ?
+      AND topic_kind = 'formal' AND bridge_thread_id IS NOT NULL
+    ORDER BY updated_at DESC LIMIT 1
+  `).get(accountHash, workspaceKey, sessionKey) || null;
+}
+
+export function listTopicsForWorkspace(db, workspaceKey, { accountHash = null, query = '', limit = 20 } = {}) {
+  const params = [workspaceKey];
+  let acctClause = '';
+  if (accountHash) {
+    acctClause = ' AND account_hash = ?';
+    params.push(accountHash);
+  }
+  params.push(Math.max(1, Math.min(50, Number(limit) || 20)));
+  const rows = db.prepare(
+    `SELECT * FROM topics WHERE workspace_key = ?${acctClause} ORDER BY updated_at DESC LIMIT ?`
+  ).all(...params);
+  const q = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  if (!q) return rows;
+  return rows.filter((r) => {
+    const hay = [r.topic_id, r.topic_key, r.label, r.thread_name]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(q);
+  });
+}
+
 export function updateTopic(db, topicId, patch) {
   const fields = [];
   const values = [];
   const allowed = [
     'bridge_thread_id', 'last_completed_turn_id', 'source_thread_id',
-    'source_anchor_turn_id', 'head_commit', 'turn_count', 'discuss_turns', 'label',
+    'source_anchor_turn_id', 'head_commit', 'turn_count', 'discuss_turns',
+    'label', 'topic_key', 'topic_kind', 'thread_name', 'thread_named',
   ];
   for (const k of allowed) {
     if (patch[k] !== undefined) {
       fields.push(`${k} = ?`);
-      values.push(patch[k]);
+      values.push(k === 'thread_named' ? (patch[k] ? 1 : 0) : patch[k]);
     }
   }
   if (!fields.length) return getTopic(db, topicId);
@@ -293,7 +373,7 @@ export function updateJob(db, jobId, patch) {
   const fields = [];
   const values = [];
   const allowed = [
-    'topic_id', 'bridge_thread_id', 'turn_id', 'client_user_message_id',
+    'topic_id', 'topic_title', 'thread_name', 'bridge_thread_id', 'turn_id', 'client_user_message_id',
     'source_thread_id', 'source_anchor_turn_id', 'state', 'phase', 'code',
     'error_message', 'server_model', 'server_effort', 'server_provider',
     'evidence_source', 'rerouted_to', 'model_verified', 'result_stored',

@@ -13,7 +13,9 @@ import {
   sha256Hex,
 } from './crypto.mjs';
 import {
+  buildAutoThreadName,
   canonicalizeWorkspace,
+  deriveConciseTopicTitle,
   renderPromptWithBudget,
   sanitizeHandoff,
 } from './evidence.mjs';
@@ -57,12 +59,18 @@ export function formatJobSummary(job, topic = null) {
   return {
     jobId: job.job_id,
     topicId: job.topic_id || null,
+    topicTitle: job.topic_title || topic?.label || null,
+    topicKey: topic?.topic_key || null,
+    topicKind: topic?.topic_kind || null,
+    threadName: job.thread_name || topic?.thread_name || null,
+    threadNamed: Boolean(topic?.thread_named),
     state: job.state,
     phase: job.phase || null,
     code: job.code || null,
     message: job.error_message || null,
     route: job.route,
     routeReason: job.route_reason || null,
+    reusedTopic: job.route === 'resume',
     threadShort: shortId(job.bridge_thread_id, 8),
     turnShort: shortId(job.turn_id, 8),
     durationMs: Math.max(0, Math.round(durationMs)),
@@ -108,6 +116,7 @@ export function submitConsult({
   route = 'auto',
   handoff,
   topicId = null,
+  topicTitle = null,
   replyToJobId = null,
   sourceRef = null,
   model = null,
@@ -133,10 +142,12 @@ export function submitConsult({
 
   // 提前净化与检查敏感路径（未通过时绝不建单或发单）
   const sanitized = sanitizeHandoff(intent, handoff, ws.realPath);
+  const conciseTitle = deriveConciseTopicTitle(topicTitle, sanitized.goal);
   const payloadHash = sha256Hex(JSON.stringify({
     intent,
     route,
     topicId,
+    topicTitle: typeof topicTitle === 'string' ? topicTitle.trim() : null,
     replyToJobId,
     sourceRef,
     model: prefs.model,
@@ -208,10 +219,21 @@ export function submitConsult({
       intent,
       route,
       topicId,
+      topicTitle,
       replyToJobId,
       sourceRef,
       headCommit: ws.headCommit,
     });
+
+    const computedThreadName = routeDecision.route === 'resume'
+      ? (routeDecision.threadName || null)
+      : buildAutoThreadName({
+          workspaceShort: ws.shortName,
+          intent,
+          route: routeDecision.route,
+          topicTitle: conciseTitle,
+          goal: sanitized.goal,
+        });
 
     // 若 routing 选中已有 topicId，再次按该 topic 级别核对偏好（仅当本轮无显式覆盖时）
     const finalPrefs = resolveEffectivePreferences(db, {
@@ -228,14 +250,15 @@ export function submitConsult({
     db.prepare(`
       INSERT INTO jobs (
         job_id, account_hash, workspace_key, request_id, payload_hash,
-        topic_id, session_key, intent, route, route_reason,
+        topic_id, topic_title, thread_name, session_key, intent, route, route_reason,
         reply_to_job_id, source_thread_id, source_anchor_turn_id,
         bridge_thread_id, client_user_message_id, state, phase, code,
         requested_model, requested_effort, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 'ACCEPTED', ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 'ACCEPTED', ?, ?, ?, ?)
     `).run(
       jobId, accountHash, ws.workspaceKey, requestId.trim(), payloadHash,
-      routeDecision.topicId || null, sessionKey || null, intent, routeDecision.route, routeDecision.reason,
+      routeDecision.topicId || null, conciseTitle, computedThreadName,
+      sessionKey || null, intent, routeDecision.route, routeDecision.reason,
       replyToJobId || null, routeDecision.sourceThreadId || null, routeDecision.anchorTurnId || null,
       routeDecision.bridgeThreadId || null, requestId.trim(),
       finalPrefs.model, finalPrefs.effort, now, now
@@ -249,10 +272,14 @@ export function submitConsult({
       workspaceKey: ws.workspaceKey,
       sessionKey,
       headCommit: ws.headCommit,
-      topicLabel: sanitized.goal.slice(0, 32),
+      topicLabel: conciseTitle,
       intent,
       route: routeDecision.route,
       topicId: routeDecision.topicId || null,
+      newTopicId: routeDecision.newTopicId || null,
+      topicKey: routeDecision.topicKey || null,
+      topicKind: routeDecision.topicKind || 'formal',
+      threadName: computedThreadName,
       bridgeThreadId: routeDecision.bridgeThreadId || null,
       expectedLastTurnId: routeDecision.expectedLastTurnId || null,
       sourceThreadId: routeDecision.sourceThreadId || null,
@@ -272,7 +299,12 @@ export function submitConsult({
       code: CODES.ACCEPTED,
       data: {
         jobId,
-        topicId: routeDecision.topicId || null,
+        topicId: routeDecision.topicId || routeDecision.newTopicId || null,
+        topicTitle: conciseTitle,
+        topicKey: routeDecision.topicKey || null,
+        topicKind: routeDecision.topicKind || 'formal',
+        threadName: computedThreadName,
+        reusedTopic: Boolean(routeDecision.reusedTopic),
         state: 'queued',
         route: routeDecision.route,
         reason: routeDecision.reason,
