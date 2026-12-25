@@ -92,7 +92,16 @@ export async function tasks(info,env=process.env){
       }catch{rows.push({...row,state:'需复核'});}
     }
   }
-  return {rows:rows.sort((a,b)=>(b.at||0)-(a.at||0)),files};
+  let batchSummary=null;
+  if(env.AGY_BATCH_LEDGER&&fs.existsSync(env.AGY_BATCH_LEDGER)){
+    try{
+      const {loadBatchLedger,formatBatchStatusSummary}=await import(new URL('batch-ledger.mjs',modules));
+      batchSummary=formatBatchStatusSummary(loadBatchLedger(env.AGY_BATCH_LEDGER),{runnerActive:false});
+    }catch{}
+  }
+  const out={rows:rows.sort((a,b)=>(b.at||0)-(a.at||0)),files};
+  if(batchSummary)out.batch=batchSummary;
+  return out;
 }
 export function locate(files,key){
   const item=files.get(key);

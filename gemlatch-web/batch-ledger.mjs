@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { FORBID_REDISPATCH_STAGES, canRedispatch, computeLogicalTaskId, writeJsonAtomic } from './handoff.mjs';
 
+// 真正的共享环境故障：立即冻结整批新派单。
 export const SHARED_ENV_FAULTS = new Set([
   'auth_required',
   'auth_unknown',
@@ -12,10 +13,32 @@ export const SHARED_ENV_FAULTS = new Set([
   'quiet_browser_conflict',
   'quiet_profile_busy',
   'quiet_proxy_unavailable',
+  'services_not_ready',
+  'rate_limited',
+  'web_rate_limited',
+  'agy_quota_429',
+]);
+
+// 单页提取类故障：默认仅隔离当前单元；10 分钟窗口内 ≥2 个不同单元同类故障才升级为共享暂停。
+export const UNIT_EXTRACT_FAULTS = new Set([
   'copy_button_missing',
   'extract_failed',
-  'services_not_ready',
+  'copy_unverified',
+  'no_progress_timeout',
+  'response_not_found',
+  'still_generating',
 ]);
+
+// 独立内容故障：只隔离对应单元，不阻塞其他健康单元。
+export const UNIT_ISOLATE_FAULTS = new Set([
+  'incomplete_document',
+  'refusal',
+  'task_marker_mismatch',
+  'empty_body',
+]);
+
+const EXTRACT_ESCALATION_WINDOW_MS = 10 * 60 * 1000;
+const IN_FLIGHT_STAGES = new Set(['submitting', 'chat_bound', 'accepted', 'generating', 'send_unknown', 'needs_review']);
 
 export function estimateBatchRouting({
   units = [],
@@ -76,6 +99,10 @@ export function createBatchLedger({
       batch_id: batchId,
       unit_id: unitId,
       out_file: outFile,
+      prompt_file: String(u.prompt_file || ''),
+      prompt: String(u.prompt || ''),
+      context_files: Array.isArray(u.context_files) ? [...u.context_files] : [],
+      min_chars: Number(u.min_chars) || 1,
       input_version: inputVersion,
       logical_task_id: logicalTaskId,
       estimated_chars: Number(u.estimated_chars) || 0,
@@ -86,10 +113,17 @@ export function createBatchLedger({
       status: 'prepared',
       clicked: false,
       chat_url: '',
+      target_id: '',
+      run_id: '',
       attempt_no: 0,
       isolated: false,
       last_reason: '',
+      cleanup_reason: '',
+      ready_observed_at: null,
+      verified_at: null,
+      ready_to_verified_ms: null,
       content_approved: false,
+      events: [],
       updated_at: new Date().toISOString(),
     };
   });
@@ -101,11 +135,16 @@ export function createBatchLedger({
   });
 
   return {
-    schema_version: 1,
+    schema_version: 2,
     batch_group_id: String(batchGroupId),
+    concurrency: Math.min(4, Math.max(1, Number(maxParallel) || 1)),
     max_parallel: Math.max(1, Number(maxParallel) || 1),
     paused: false,
     pause_reason: '',
+    stop_requested: false,
+    deadline_at: null,
+    last_effective_progress_at: new Date().toISOString(),
+    extract_fault_window: [],
     routing,
     agy_measured_usage: {
       orchestration_tokens: null,
@@ -137,20 +176,64 @@ export function recordUnitOutcome(ledger, unitId, patch = {}) {
   if (patch.status) unit.status = patch.status;
   if (patch.clicked !== undefined) unit.clicked = Boolean(patch.clicked);
   if (patch.chat_url !== undefined) unit.chat_url = String(patch.chat_url || '');
+  if (patch.target_id !== undefined) unit.target_id = String(patch.target_id || '');
+  if (patch.run_id !== undefined) unit.run_id = String(patch.run_id || '');
   if (patch.last_reason !== undefined) unit.last_reason = String(patch.last_reason || '');
+  if (patch.cleanup_reason !== undefined) unit.cleanup_reason = String(patch.cleanup_reason || '');
+  if (patch.ready_observed_at !== undefined) unit.ready_observed_at = patch.ready_observed_at || null;
+  if (patch.verified_at !== undefined) unit.verified_at = patch.verified_at || null;
+  if (patch.ready_to_verified_ms !== undefined) unit.ready_to_verified_ms = patch.ready_to_verified_ms;
   if (patch.content_approved !== undefined) unit.content_approved = Boolean(patch.content_approved);
   if (patch.isolated !== undefined) unit.isolated = Boolean(patch.isolated);
   if (patch.attempt_no !== undefined) unit.attempt_no = Number(patch.attempt_no);
-  unit.updated_at = new Date().toISOString();
+  const nowIso = new Date().toISOString();
+  unit.updated_at = nowIso;
+  if (!Array.isArray(unit.events)) unit.events = [];
+  if (patch.stage && patch.stage !== prevStage) {
+    unit.events.push({
+      at: nowIso,
+      stage: patch.stage,
+      reason: String(patch.last_reason || patch.reason || ''),
+      body_len_bucket: patch.body_len_bucket || '0',
+    });
+    if (unit.events.length > 40) unit.events = unit.events.slice(-40);
+    if (['accepted', 'generating', 'extracted', 'verified', 'content_approved'].includes(patch.stage)) {
+      ledger.last_effective_progress_at = nowIso;
+    }
+  }
 
   const reason = String(patch.last_reason || patch.reason || '');
   if (SHARED_ENV_FAULTS.has(reason)) {
     ledger.paused = true;
     ledger.pause_reason = reason;
-  } else if (reason === 'incomplete_document') {
+  } else if (UNIT_EXTRACT_FAULTS.has(reason)) {
+    const nowMs = Date.now();
+    if (!Array.isArray(ledger.extract_fault_window)) ledger.extract_fault_window = [];
+    ledger.extract_fault_window = ledger.extract_fault_window.filter(
+      (ev) => ev && nowMs - (Date.parse(ev.at) || 0) <= EXTRACT_ESCALATION_WINDOW_MS
+    );
+    const keyUnit = String(unit.unit_id || unit.batch_id);
+    if (!ledger.extract_fault_window.some((ev) => ev.unit_id === keyUnit && ev.reason === reason)) {
+      ledger.extract_fault_window.push({
+        unit_id: keyUnit,
+        target_id: String(unit.target_id || ''),
+        reason,
+        at: nowIso,
+      });
+    }
+    const distinctUnits = new Set(
+      ledger.extract_fault_window.filter((ev) => ev.reason === reason).map((ev) => ev.unit_id)
+    );
+    if (distinctUnits.size >= 2) {
+      ledger.paused = true;
+      ledger.pause_reason = `escalated_shared:${reason}`;
+    } else if (patch.isolated !== false) {
+      unit.isolated = true;
+    }
+  } else if (UNIT_ISOLATE_FAULTS.has(reason)) {
     unit.isolated = true;
   }
-  ledger.updated_at = new Date().toISOString();
+  ledger.updated_at = nowIso;
   return { prevStage, unit };
 }
 
@@ -290,6 +373,122 @@ export function verifyBatchDeliverables(ledger, workdir = '.') {
     duplicate_out_files: duplicateOutFiles,
     missing_sections: missingSections,
     broken_refs: brokenRefs,
+  };
+}
+
+export function selectBatchDispatchPlan(ledger, { maxConcurrency = 1 } = {}) {
+  const cap = Math.min(4, Math.max(1, Number(maxConcurrency) || Number(ledger.concurrency) || 1));
+  if (ledger.paused || ledger.stop_requested) {
+    return {
+      paused: true,
+      pause_reason: ledger.stop_requested ? 'stop_requested' : (ledger.pause_reason || 'shared_env_fault'),
+      recover_units: [],
+      dispatchable_units: [],
+      in_flight_count: 0,
+      remaining_slots: 0,
+      forbid_redispatch: true,
+    };
+  }
+
+  // 在途及未决单均计入槽位占用，避免转移到复核区后无限补发新单。
+  const recoverUnits = ledger.units.filter((u) =>
+    !u.isolated &&
+    IN_FLIGHT_STAGES.has(u.stage)
+  );
+  const inFlightCount = recoverUnits.length;
+
+  const pilot = ledger.units.find((u) => u.is_pilot);
+  const pilotPassed = !pilot || ['verified', 'content_approved'].includes(pilot.stage);
+  if (pilot && pilot.isolated && !pilotPassed) {
+    return {
+      paused: true,
+      pause_reason: 'pilot_isolated',
+      recover_units: recoverUnits,
+      dispatchable_units: [],
+      in_flight_count: inFlightCount,
+      remaining_slots: 0,
+      forbid_redispatch: true,
+    };
+  }
+
+  const effectiveCap = pilotPassed ? cap : 1;
+  const remainingSlots = Math.max(0, effectiveCap - inFlightCount);
+  const dispatchableUnits = [];
+
+  if (remainingSlots > 0) {
+    const candidates = pilotPassed
+      ? ledger.units.filter((u) => !u.isolated && !['verified', 'content_approved'].includes(u.stage) && !IN_FLIGHT_STAGES.has(u.stage))
+      : (pilot && !IN_FLIGHT_STAGES.has(pilot.stage) ? [pilot] : []);
+    for (const unit of candidates) {
+      if (dispatchableUnits.length >= remainingSlots) break;
+      const guard = canRedispatch(unit);
+      if (guard.allowed) dispatchableUnits.push(unit);
+    }
+  }
+
+  return {
+    paused: false,
+    pause_reason: '',
+    recover_units: recoverUnits,
+    dispatchable_units: dispatchableUnits,
+    in_flight_count: inFlightCount,
+    remaining_slots: remainingSlots,
+    effective_cap: effectiveCap,
+    forbid_redispatch: false,
+  };
+}
+
+export function formatBatchStatusSummary(ledger, { runnerActive = false, nowMs = Date.now() } = {}) {
+  const total = ledger.units.length;
+  let verified = 0;
+  let generating = 0;
+  let recoverNeeded = 0;
+  let prepared = 0;
+  let isolated = 0;
+  for (const u of ledger.units) {
+    if (u.isolated) {
+      isolated += 1;
+    } else if (u.stage === 'verified' || u.stage === 'content_approved') {
+      verified += 1;
+    } else if (u.stage === 'send_unknown' || u.stage === 'needs_review') {
+      recoverNeeded += 1;
+    } else if (['submitting', 'chat_bound', 'accepted', 'generating', 'extracted'].includes(u.stage)) {
+      generating += 1;
+    } else {
+      prepared += 1;
+    }
+  }
+  const allDone = (verified + isolated) === total && total > 0;
+  const state = allDone
+    ? (isolated > 0 ? 'completed_with_isolated' : 'completed')
+    : (ledger.stop_requested || ledger.paused
+        ? 'paused'
+        : (runnerActive ? 'running' : 'paused'));
+  const lastProgMs = Date.parse(ledger.last_effective_progress_at || ledger.updated_at || '');
+  const secondsSinceLastProgress = Number.isFinite(lastProgMs)
+    ? Math.max(0, Math.floor((nowMs - lastProgMs) / 1000))
+    : null;
+  const summary = `${total} 批中 ${verified} 批已验、${generating} 批生成、${recoverNeeded} 批待只读恢复、${prepared} 批未发` +
+    (isolated > 0 ? `、${isolated} 批已隔离` : '') +
+    (secondsSinceLastProgress !== null ? `。最近有效进展距今 ${secondsSinceLastProgress} 秒` : '');
+  return {
+    batch_group_id: ledger.batch_group_id,
+    state,
+    paused: Boolean(ledger.paused || ledger.stop_requested),
+    pause_reason: ledger.stop_requested ? 'stop_requested' : (ledger.pause_reason || ''),
+    total,
+    verified,
+    generating,
+    recover_needed: recoverNeeded,
+    prepared,
+    isolated,
+    mutex_sum: verified + generating + recoverNeeded + prepared + isolated,
+    seconds_since_last_progress: secondsSinceLastProgress,
+    last_effective_progress_at: ledger.last_effective_progress_at || null,
+    summary,
+    routing: ledger.routing,
+    web_usage: 'unknown',
+    agy_measured_usage: ledger.agy_measured_usage,
   };
 }
 

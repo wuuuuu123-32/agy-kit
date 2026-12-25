@@ -36,7 +36,8 @@ try {
         }
         if ($args[0] -eq 'extract') {
             if ($case -eq 'expired') { throw "unexpected extraction" }
-            if ($case -eq 'grace' -and $args[-1] -ne 10000) { throw "unexpected grace" }
+            $tmIdx = [array]::IndexOf($args, '--timeout-ms')
+            if ($case -eq 'grace' -and ($tmIdx -lt 0 -or $args[$tmIdx + 1] -ne 10000)) { throw "unexpected grace" }
             if ($case -eq 'empty') { $script:LASTEXITCODE = 3; return }
             $text = switch ($case) {
                 'grace'     { 'chapter complete' }

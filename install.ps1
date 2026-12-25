@@ -10,7 +10,11 @@
     [switch]$RollbackRules,
     [string]$BackupFile = "",
     [switch]$RegisterGemlatchMcp,
-    [switch]$ForceOverwriteDrifted
+    [switch]$ForceOverwriteDrifted,
+    [switch]$DryRun,
+    [switch]$StrictBundle,
+    [switch]$RollbackInstall,
+    [string]$RollbackFrom = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -144,6 +148,74 @@ if ($RollbackRules) {
     exit 0
 }
 
+function Restore-ReleaseBackup([string]$TargetRootDir, [string]$ExplicitBackupDir) {
+    $backupsRoot = Join-Path $TargetRootDir ".state\release-backups"
+    $chosenDir = $ExplicitBackupDir
+    if (-not $chosenDir) {
+        if (-not (Test-Path -LiteralPath $backupsRoot -PathType Container)) {
+            throw "No release backups found in $backupsRoot"
+        }
+        $cands = @(Get-ChildItem -LiteralPath $backupsRoot -Directory | Sort-Object Name -Descending)
+        if ($cands.Count -eq 0) {
+            throw "No release backups found in $backupsRoot"
+        }
+        $chosenDir = $cands[0].FullName
+    }
+    $metaFile = Join-Path $chosenDir "rollback-meta.json"
+    if (-not (Test-Path -LiteralPath $metaFile -PathType Leaf)) {
+        throw "Rollback metadata not found: $metaFile"
+    }
+    $meta = Read-Utf8NoBom $metaFile | ConvertFrom-Json
+    $restoredCount = 0
+    $removedCount = 0
+    # 仅还原受管程序文件、规则与安装清单；严禁触碰 config.json、notes、任务账本与产出文件。
+    foreach ($relKey in @($meta.overwritten_files)) {
+        if (-not $relKey) { continue }
+        $relWin = ([string]$relKey) -replace '/', '\'
+        if ($relWin -match '(^|\\)(notes|\.runtime|\.data|plugin_data)(\\|$)' -or $relWin -match 'config\.json$') { continue }
+        $bakSrc = Join-Path (Join-Path $chosenDir "files") $relWin
+        $dstPath = Join-Path $TargetRootDir $relWin
+        if (Test-Path -LiteralPath $bakSrc -PathType Leaf) {
+            $dstParent = Split-Path -Parent $dstPath
+            if ($dstParent) { New-Item -ItemType Directory -Force -Path $dstParent | Out-Null }
+            Copy-Item -LiteralPath $bakSrc -Destination $dstPath -Force
+            $restoredCount += 1
+        }
+    }
+    foreach ($relKey in @($meta.added_files)) {
+        if (-not $relKey) { continue }
+        $relWin = ([string]$relKey) -replace '/', '\'
+        if ($relWin -match '(^|\\)(notes|\.runtime|\.data|plugin_data)(\\|$)' -or $relWin -match 'config\.json$') { continue }
+        $dstPath = Join-Path $TargetRootDir $relWin
+        if (Test-Path -LiteralPath $dstPath -PathType Leaf) {
+            Remove-Item -LiteralPath $dstPath -Force
+            $removedCount += 1
+        }
+    }
+    if ($meta.manifest_backup -and (Test-Path -LiteralPath ([string]$meta.manifest_backup) -PathType Leaf)) {
+        $mDst = Join-Path $TargetRootDir ".state\agy-install-manifest.json"
+        $mParent = Split-Path -Parent $mDst
+        if ($mParent) { New-Item -ItemType Directory -Force -Path $mParent | Out-Null }
+        Copy-Item -LiteralPath ([string]$meta.manifest_backup) -Destination $mDst -Force
+    }
+    if ($meta.rule_backup -and (Test-Path -LiteralPath ([string]$meta.rule_backup) -PathType Leaf)) {
+        Copy-Item -LiteralPath ([string]$meta.rule_backup) -Destination (Join-Path $TargetRootDir "GEMINI.md") -Force
+    }
+    $summary = [ordered]@{
+        ok             = $true
+        action         = "rollback_install"
+        backup_dir     = $chosenDir
+        restored_files = $restoredCount
+        removed_files  = $removedCount
+    }
+    Write-Output ($summary | ConvertTo-Json -Compress)
+}
+
+if ($RollbackInstall) {
+    Restore-ReleaseBackup $TargetRoot $RollbackFrom
+    exit 0
+}
+
 function Get-FileSha256Hex([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -172,15 +244,19 @@ function Load-InstallManifest([string]$ManifestPath) {
     return $map
 }
 
-function Save-InstallManifest([string]$ManifestPath, [hashtable]$FilesMap) {
+function Save-InstallManifest([string]$ManifestPath, [hashtable]$FilesMap, [string]$ReleaseVersion = "v1.9.3", [bool]$InstallReady = $true, [string[]]$DriftedSkippedList = @(), [string]$LastBackupDir = "") {
     $sorted = [ordered]@{}
     foreach ($k in ($FilesMap.Keys | Sort-Object)) {
         $sorted[$k] = [string]$FilesMap[$k]
     }
     $payload = [ordered]@{
-        schema_version = 1
-        updated_at     = (Get-Date).ToString("o")
-        files          = $sorted
+        schema_version  = 2
+        release_version = $ReleaseVersion
+        install_ready   = $InstallReady
+        drifted_skipped = @($DriftedSkippedList)
+        last_backup     = $LastBackupDir
+        updated_at      = (Get-Date).ToString("o")
+        files           = $sorted
     }
     Write-Utf8NoBom $ManifestPath (($payload | ConvertTo-Json -Depth 6) + "`n")
 }
@@ -189,8 +265,27 @@ $manifestPath = Join-Path $TargetRoot ".state\agy-install-manifest.json"
 $manifestFiles = Load-InstallManifest $manifestPath
 $driftStamp = (Get-Date).ToString("yyyyMMdd-HHmmss-fff")
 $driftBackupRoot = Join-Path $TargetRoot ".state\drift-backups\$driftStamp"
+$releaseBackupRoot = Join-Path $TargetRoot ".state\release-backups\$driftStamp"
+$releaseBackupFilesDir = Join-Path $releaseBackupRoot "files"
+$releaseManifestBackup = ""
+$releaseRuleBackup = ""
+$overwrittenRelKeys = New-Object System.Collections.Generic.List[string]
+$addedRelKeys = New-Object System.Collections.Generic.List[string]
 $driftedSkipped = New-Object System.Collections.Generic.List[string]
 $driftedOverwritten = New-Object System.Collections.Generic.List[string]
+$dryPlanNew = New-Object System.Collections.Generic.List[string]
+$dryPlanUpdate = New-Object System.Collections.Generic.List[string]
+$dryPlanDrifted = New-Object System.Collections.Generic.List[string]
+$dryPlanSame = New-Object System.Collections.Generic.List[string]
+
+function Record-ReleaseBackupFile([string]$Dst, [string]$RelKey) {
+    if (-not (Test-Path -LiteralPath $Dst -PathType Leaf)) { return }
+    $relWin = $RelKey -replace '/', '\'
+    $bakFile = Join-Path $releaseBackupFilesDir $relWin
+    $bakParent = Split-Path -Parent $bakFile
+    if ($bakParent) { New-Item -ItemType Directory -Force -Path $bakParent | Out-Null }
+    Copy-Item -LiteralPath $Dst -Destination $bakFile -Force
+}
 
 function Copy-ManagedFile {
     param([string]$Src, [string]$Dst, [string]$RelKey)
@@ -199,12 +294,20 @@ function Copy-ManagedFile {
     if (Test-Path -LiteralPath $Dst -PathType Leaf) {
         $dstHash = Get-FileSha256Hex $Dst
         if ($dstHash -eq $srcHash) {
+            if ($DryRun) {
+                $dryPlanSame.Add($RelKey)
+                return
+            }
             $manifestFiles[$RelKey] = $srcHash
             return
         }
         $lastHash = if ($manifestFiles.ContainsKey($RelKey)) { [string]$manifestFiles[$RelKey] } else { "" }
         # 当目标文件与仓库不同且不同于上次部署哈希（或无历史部署清单）时，视为本地独立热修漂移
         if ($dstHash -ne $lastHash) {
+            if ($DryRun) {
+                if ($ForceOverwriteDrifted) { $dryPlanUpdate.Add($RelKey) } else { $dryPlanDrifted.Add($RelKey) }
+                return
+            }
             $bakFile = Join-Path $driftBackupRoot $RelKey
             $bakParent = Split-Path -Parent $bakFile
             if ($bakParent) { New-Item -ItemType Directory -Force -Path $bakParent | Out-Null }
@@ -216,7 +319,18 @@ function Copy-ManagedFile {
             }
             $driftedOverwritten.Add($RelKey)
             Write-Host "[drift] Backed up and overwritten drifted file: $RelKey" -ForegroundColor Yellow
+        } elseif ($DryRun) {
+            $dryPlanUpdate.Add($RelKey)
+            return
         }
+        Record-ReleaseBackupFile -Dst $Dst -RelKey $RelKey
+        $overwrittenRelKeys.Add($RelKey)
+    } else {
+        if ($DryRun) {
+            $dryPlanNew.Add($RelKey)
+            return
+        }
+        $addedRelKeys.Add($RelKey)
     }
     $dstParent = Split-Path -Parent $Dst
     if ($dstParent) { New-Item -ItemType Directory -Force -Path $dstParent | Out-Null }
@@ -228,7 +342,20 @@ $pluginsDst = Join-Path $TargetRoot "plugins"
 $skillsDst = Join-Path $TargetRoot "skills"
 $scriptsDst = Join-Path $TargetRoot "scripts"
 $benchDst = Join-Path $scriptsDst "bench"
-New-Item -ItemType Directory -Force -Path $pluginsDst, $skillsDst, $scriptsDst, $benchDst | Out-Null
+if (-not $DryRun) {
+    New-Item -ItemType Directory -Force -Path $pluginsDst, $skillsDst, $scriptsDst, $benchDst | Out-Null
+    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        New-Item -ItemType Directory -Force -Path $releaseBackupRoot | Out-Null
+        $releaseManifestBackup = Join-Path $releaseBackupRoot "agy-install-manifest.json"
+        Copy-Item -LiteralPath $manifestPath -Destination $releaseManifestBackup -Force
+    }
+    $curRulePath = Join-Path $TargetRoot "GEMINI.md"
+    if (($SyncGlobalRules -or $InstallGlobalRuleTemplate) -and (Test-Path -LiteralPath $curRulePath -PathType Leaf)) {
+        New-Item -ItemType Directory -Force -Path $releaseBackupRoot | Out-Null
+        $releaseRuleBackup = Join-Path $releaseBackupRoot "GEMINI.md"
+        Copy-Item -LiteralPath $curRulePath -Destination $releaseRuleBackup -Force
+    }
+}
 
 foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
     $srcScript = Join-Path $repoRoot ("scripts\" + $sf)
@@ -246,19 +373,21 @@ foreach ($bf in @("agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-ho
 if (-not $SkipGemlatch) {
     $glSkillDst = Join-Path $skillsDst "gemlatch-web"
     $glScriptsDst = Join-Path $glSkillDst "scripts"
-    New-Item -ItemType Directory -Force -Path $glScriptsDst | Out-Null
+    if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $glScriptsDst | Out-Null }
 
     Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\skill\SKILL.md") -Dst (Join-Path $glSkillDst "SKILL.md") -RelKey "skills/gemlatch-web/SKILL.md"
-    foreach ($f in @("run-gemlatch.ps1", "run-swarm.ps1", "plan-swarm.mjs", "model-policy.mjs", "isolated.ps1", "quiet-browser.ps1", "web-auth.mjs", "recover-chat.mjs", "batch-ledger.mjs", "background-text.mjs", "desktop.mjs", "verify-office.ps1", "dispatch-desktop.ps1", "handoff.mjs", "gemlatch-cli.mjs", "mcp-server.mjs", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")) {
+    foreach ($f in @("run-gemlatch.ps1", "run-background-batch.ps1", "run-swarm.ps1", "plan-swarm.mjs", "model-policy.mjs", "isolated.ps1", "quiet-browser.ps1", "web-auth.mjs", "recover-chat.mjs", "batch-ledger.mjs", "batch-runner.mjs", "extract-core.mjs", "background-text.mjs", "desktop.mjs", "verify-office.ps1", "dispatch-desktop.ps1", "handoff.mjs", "gemlatch-cli.mjs", "mcp-server.mjs", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")) {
         Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\$f") -Dst (Join-Path $glScriptsDst $f) -RelKey ("skills/gemlatch-web/scripts/" + $f)
     }
 
     $cfgReal = Join-Path $glScriptsDst "config.json"
-    if (-not (Test-Path $cfgReal)) {
+    if (-not $DryRun -and -not (Test-Path $cfgReal)) {
         Copy-Item (Join-Path $glScriptsDst "config.example.json") $cfgReal
         Write-Host "[gemlatch-web] Created initial config: $cfgReal (please edit local paths & ngrokUrl)" -ForegroundColor Yellow
     }
-    Write-Host "[gemlatch-web] Installed skill & scripts -> $glSkillDst" -ForegroundColor Green
+    if (-not $DryRun) {
+        Write-Host "[gemlatch-web] Installed skill & scripts -> $glSkillDst" -ForegroundColor Green
+    }
 }
 
 $installedPlugins = @()
@@ -278,26 +407,46 @@ if (-not $SkipPlugins) {
             Copy-ManagedFile -Src (Join-Path $pluginsSrc "mcp-frames.mjs") -Dst (Join-Path $pluginsDst "mcp-frames.mjs") -RelKey "plugins/mcp-frames.mjs"
         }
         $dst = Join-Path $pluginsDst $name
-        New-Item -ItemType Directory -Force -Path $dst | Out-Null
+        if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $dst | Out-Null }
         Get-ChildItem $src -Recurse -File | ForEach-Object {
             $rel = $_.FullName.Substring($src.Length + 1)
             if ($rel -match '(^|[\\/])(notes|\.state|\.data|\.runtime)([\\/]|$)' -or
                 $_.Name -in @('config.json','skills-map.json') -or $_.Name -like '*.bak*') { return }
             $outFile = Join-Path $dst $rel
-            New-Item -ItemType Directory -Force -Path (Split-Path $outFile) | Out-Null
+            if (-not $DryRun) { New-Item -ItemType Directory -Force -Path (Split-Path $outFile) | Out-Null }
             if ($_.Name -eq "mcp_config.json" -and (Test-Path -LiteralPath $outFile)) { return }
             if ($_.Name -eq "mcp_config.json") {
-                Copy-Item -LiteralPath $_.FullName -Destination $outFile -Force
-                $txt = (Get-Content -Raw -Encoding UTF8 $outFile).Replace("__PLUGIN_ROOT__", ($dst -replace '\\', '/'))
-                [IO.File]::WriteAllText($outFile, $txt, [System.Text.UTF8Encoding]::new($false))
+                if ($DryRun) {
+                    $dryPlanNew.Add("plugins/" + $name + "/mcp_config.json")
+                } else {
+                    Copy-Item -LiteralPath $_.FullName -Destination $outFile -Force
+                    $txt = (Get-Content -Raw -Encoding UTF8 $outFile).Replace("__PLUGIN_ROOT__", ($dst -replace '\\', '/'))
+                    [IO.File]::WriteAllText($outFile, $txt, [System.Text.UTF8Encoding]::new($false))
+                }
             } else {
                 $relKey = ("plugins/" + $name + "/" + ($rel -replace '\\', '/'))
                 Copy-ManagedFile -Src $_.FullName -Dst $outFile -RelKey $relKey
             }
         }
         $installedPlugins += $name
-        Write-Host "[plugin] Installed $name -> $dst" -ForegroundColor Green
+        if (-not $DryRun) { Write-Host "[plugin] Installed $name -> $dst" -ForegroundColor Green }
     }
+}
+
+if ($DryRun) {
+    $dryResult = [ordered]@{
+        ok             = $true
+        dry_run        = $true
+        target_root    = $TargetRoot
+        release        = "v1.9.3"
+        would_be_ready = ($dryPlanDrifted.Count -eq 0)
+        new_files      = @($dryPlanNew)
+        update_files   = @($dryPlanUpdate)
+        drifted_skip   = @($dryPlanDrifted)
+        same_count     = $dryPlanSame.Count
+    }
+    Write-Output ($dryResult | ConvertTo-Json -Depth 5 -Compress)
+    exit 0
 }
 
 if ($SyncGlobalRules) {
@@ -351,7 +500,7 @@ foreach ($bf in @("agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-ho
     $requiredChecks.Add((Join-Path $benchDst $bf))
 }
 if (-not $SkipGemlatch) {
-    foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\run-swarm.ps1", "scripts\plan-swarm.mjs", "scripts\model-policy.mjs", "scripts\isolated.ps1", "scripts\quiet-browser.ps1", "scripts\web-auth.mjs", "scripts\recover-chat.mjs", "scripts\batch-ledger.mjs", "scripts\background-text.mjs", "scripts\desktop.mjs", "scripts\verify-office.ps1", "scripts\dispatch-desktop.ps1", "scripts\handoff.mjs", "scripts\gemlatch-cli.mjs", "scripts\mcp-server.mjs", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
+    foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\run-background-batch.ps1", "scripts\run-swarm.ps1", "scripts\plan-swarm.mjs", "scripts\model-policy.mjs", "scripts\isolated.ps1", "scripts\quiet-browser.ps1", "scripts\web-auth.mjs", "scripts\recover-chat.mjs", "scripts\batch-ledger.mjs", "scripts\batch-runner.mjs", "scripts\extract-core.mjs", "scripts\background-text.mjs", "scripts\desktop.mjs", "scripts\verify-office.ps1", "scripts\dispatch-desktop.ps1", "scripts\handoff.mjs", "scripts\gemlatch-cli.mjs", "scripts\mcp-server.mjs", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
         $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\" + $f)))
     }
 }
@@ -373,12 +522,34 @@ if ($SyncGlobalRules) {
     }
 }
 
-Save-InstallManifest $manifestPath $manifestFiles
+$installReady = ($driftedSkipped.Count -eq 0)
+$savedBackupDir = ""
+if ($overwrittenRelKeys.Count -gt 0 -or $addedRelKeys.Count -gt 0 -or $releaseManifestBackup -or $releaseRuleBackup) {
+    New-Item -ItemType Directory -Force -Path $releaseBackupRoot | Out-Null
+    $rbMeta = [ordered]@{
+        schema_version    = 1
+        release_version   = "v1.9.3"
+        created_at        = (Get-Date).ToString("o")
+        overwritten_files = @($overwrittenRelKeys)
+        added_files       = @($addedRelKeys)
+        manifest_backup   = $releaseManifestBackup
+        rule_backup       = $releaseRuleBackup
+    }
+    Write-Utf8NoBom (Join-Path $releaseBackupRoot "rollback-meta.json") (($rbMeta | ConvertTo-Json -Depth 6) + "`n")
+    $savedBackupDir = $releaseBackupRoot
+}
+
+Save-InstallManifest -ManifestPath $manifestPath -FilesMap $manifestFiles -ReleaseVersion "v1.9.3" -InstallReady $installReady -DriftedSkippedList @($driftedSkipped) -LastBackupDir $savedBackupDir
 if ($driftedSkipped.Count -gt 0) {
     Write-Host ("[drift] SUMMARY: skipped " + $driftedSkipped.Count + " drifted file(s): " + ($driftedSkipped -join ', ') + " | backup: " + $driftBackupRoot) -ForegroundColor Yellow
+    Write-Host ("[install] NOT READY (mixed version): " + $driftedSkipped.Count + " drifted file(s) skipped") -ForegroundColor Yellow
 }
 if ($driftedOverwritten.Count -gt 0) {
     Write-Host ("[drift] SUMMARY: overwritten " + $driftedOverwritten.Count + " drifted file(s): " + ($driftedOverwritten -join ', ') + " | backup: " + $driftBackupRoot) -ForegroundColor Yellow
+}
+if ($StrictBundle -and -not $installReady) {
+    Write-Host "[install] StrictBundle aborted with exit 2 (mixed version detected)." -ForegroundColor Red
+    exit 2
 }
 
 Write-Host ""

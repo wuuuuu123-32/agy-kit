@@ -1,79 +1,87 @@
 // Deletes ONLY a specific Gemini Web chat by its exact hex chat_id (from gemlatch delegate chat_url).
 // Usage: node cleanup-chat.mjs <chat_id_or_url> [cdp_port] [--target-id <id>] [--dry-run]
-const rawCliArgs = process.argv.slice(2);
-let expectedTargetId = '';
-let dryRun = false;
-const posArgs = [];
-for (let i = 0; i < rawCliArgs.length; i++) {
-  const a = rawCliArgs[i];
-  if (a === '--dry-run') {
-    dryRun = true;
-    continue;
-  }
-  if (a === '--target-id' && rawCliArgs[i + 1]) {
-    expectedTargetId = String(rawCliArgs[i + 1]).trim();
-    i++;
-    continue;
-  }
-  if (a.startsWith('--target-id=')) {
-    expectedTargetId = a.slice('--target-id='.length).trim();
-    continue;
-  }
-  posArgs.push(a);
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+export const SIDEBAR_OPEN_SELECTOR = 'button[aria-label="Open sidebar"], button[aria-label="Main menu"], button[aria-label*="侧边栏"], button[aria-label*="主菜单"], button[aria-label*="展开菜单"], button[data-test-id="side-nav-menu-button"]';
+export const MORE_OPTIONS_SELECTOR = 'button[aria-label^="More options" i], button[aria-label*="更多选项"], button[aria-label*="更多操作"], button[data-test-id*="more-options" i], button[mattooltip*="More" i], button[mattooltip*="更多"]';
+
+export function isDeleteMenuLabel(text) {
+  return /^(Delete|删除)$/i.test(String(text || '').trim());
 }
-const rawArg = (posArgs[0] || '').trim();
-const cdpPort = posArgs[1] || '9222';
 
-const m = rawArg.match(/^(?:https:\/\/gemini\.google\.com\/app\/)?([0-9a-f]{12,32})(?:[?#].*)?$/i);
-if (!m) {
-  console.log(JSON.stringify({ ok: false, reason: 'invalid_chat_id', input: rawArg }));
-  process.exit(1);
+export function isCancelButtonLabel(text) {
+  return /^(Cancel|取消)$/i.test(String(text || '').trim());
 }
-const chatId = m[1];
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const watchdog = setTimeout(() => {
-  console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: 'watchdog_timeout' }));
-  process.exit(5);
-}, 15000);
-watchdog.unref();
+export function isConfirmDeleteDialogText(text) {
+  return /delete|删除/i.test(String(text || ''));
+}
 
-async function main() {
-  const res = await fetch(`http://127.0.0.1:${cdpPort}/json`, { signal: AbortSignal.timeout(4000) });
+export function parseCleanupArgs(rawCliArgs = []) {
+  let expectedTargetId = '';
+  let dryRun = false;
+  const posArgs = [];
+  for (let i = 0; i < rawCliArgs.length; i++) {
+    const a = rawCliArgs[i];
+    if (a === '--dry-run') {
+      dryRun = true;
+      continue;
+    }
+    if (a === '--target-id' && rawCliArgs[i + 1]) {
+      expectedTargetId = String(rawCliArgs[i + 1]).trim();
+      i++;
+      continue;
+    }
+    if (a.startsWith('--target-id=')) {
+      expectedTargetId = a.slice('--target-id='.length).trim();
+      continue;
+    }
+    posArgs.push(a);
+  }
+  return {
+    rawArg: (posArgs[0] || '').trim(),
+    cdpPort: posArgs[1] || '9222',
+    expectedTargetId,
+    dryRun,
+  };
+}
+
+export async function cleanupChatById({ chatId, cdpPort = '9222', expectedTargetId = '', dryRun = false, timeoutMs = 15000 } = {}) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const res = await fetch(`http://127.0.0.1:${cdpPort}/json`, { signal: AbortSignal.timeout(Math.min(4000, timeoutMs)) });
   const tabs = await res.json();
   const pageTabs = tabs.filter((t) => t.type === 'page');
   const hits = pageTabs.filter((t) => (t.url || '').split(/[?#]/)[0] === 'https://gemini.google.com/app/' + chatId);
   const tab = hits.length === 1 ? hits[0] : null;
   if (!tab) {
-    console.log(JSON.stringify({ ok: false, reason: hits.length > 1 ? 'duplicate_gemini_tab' : 'no_gemini_tab', count: hits.length }));
-    process.exit(1);
+    return { exitCode: 1, result: { ok: false, reason: hits.length > 1 ? 'duplicate_gemini_tab' : 'no_gemini_tab', count: hits.length } };
   }
   if (expectedTargetId && String(tab.id || '') !== expectedTargetId) {
-    console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: 'target_id_mismatch' }));
-    process.exit(2);
+    return { exitCode: 2, result: { ok: false, chat_id: chatId, reason: 'target_id_mismatch' } };
   }
 
   const ws = new WebSocket(tab.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
+  await new Promise((resolveOpen, reject) => {
     const t = setTimeout(() => reject(new Error('ws_open_timeout')), 4000);
-    ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, { once: true });
+    ws.addEventListener('open', () => { clearTimeout(t); resolveOpen(); }, { once: true });
     ws.addEventListener('error', (e) => { clearTimeout(t); reject(e); }, { once: true });
   });
 
   let id = 1;
-  const send = (method, params = {}, timeoutMs = 4000) =>
-    new Promise((resolve, reject) => {
+  const send = (method, params = {}, stepTimeoutMs = 4000) =>
+    new Promise((resolveSend, reject) => {
       const cid = id++;
       const timer = setTimeout(() => {
         ws.removeEventListener('message', handler);
         reject(new Error(`cdp_timeout:${method}`));
-      }, timeoutMs);
+      }, stepTimeoutMs);
       const handler = (e) => {
         const msg = JSON.parse(e.data);
         if (msg.id === cid) {
           clearTimeout(timer);
           ws.removeEventListener('message', handler);
-          resolve(msg.result);
+          resolveSend(msg.result);
         }
       };
       ws.addEventListener('message', handler);
@@ -88,24 +96,23 @@ async function main() {
   try {
     // 活跃生成保护（防止误删仍在生成或用户正在交互的会话）
     const activeGen = await evalJs(`(() => {
-      const stopBtns = [...document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止" i]')].filter((el) => {
+      const stopBtns = [...document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"]')].filter((el) => {
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0 && !el.disabled;
       });
       return stopBtns.length > 0;
     })()`);
     if (activeGen === true) {
-      console.log(JSON.stringify({ ok: false, dry_run: dryRun, eligible: false, chat_id: chatId, reason: 'CHAT_ACTIVE_GENERATING' }));
-      process.exit(2);
+      return { exitCode: 2, result: { ok: false, dry_run: dryRun, eligible: false, chat_id: chatId, reason: 'CHAT_ACTIVE_GENERATING' } };
     }
 
     await evalJs(`(() => {
-      const openBtn = document.querySelector('button[aria-label="Open sidebar"], button[aria-label="Main menu"]');
+      const openBtn = document.querySelector(${JSON.stringify(SIDEBAR_OPEN_SELECTOR)});
       if (openBtn && openBtn.offsetParent !== null) openBtn.click();
     })()`);
     await sleep(350);
 
-    // Locate exact link by chatId and find a strictly single-chat row container
+    // Locate exact link by chatId and find a strictly single-chat row container (bilingual EN/ZH selectors)
     const opened = await evalJs(`(() => {
       if (location.pathname !== '/app/${chatId}') return 'PATH_MISMATCH';
       const busyMenus = [...document.querySelectorAll('.cdk-overlay-container [role="menu"], .cdk-overlay-container .mat-mdc-menu-panel')].filter((el) => {
@@ -126,11 +133,12 @@ async function main() {
       const a = links[0];
       if (!${dryRun ? 'true' : 'false'}) a.scrollIntoView({ block: 'center' });
 
+      const moreSel = ${JSON.stringify(MORE_OPTIONS_SELECTOR)};
       let row = null;
       let cur = a.parentElement;
-      for (let depth = 0; depth < 5 && cur; depth++) {
+      for (let depth = 0; depth < 6 && cur; depth++) {
         const appLinks = cur.querySelectorAll('a[href^="/app/"]');
-        const moreBtns = cur.querySelectorAll('button[aria-label^="More options"]');
+        const moreBtns = cur.querySelectorAll(moreSel);
         if (appLinks.length === 1 && moreBtns.length === 1) {
           row = cur;
           break;
@@ -139,7 +147,7 @@ async function main() {
         cur = cur.parentElement;
       }
       if (!row) return 'AMBIGUOUS_ROW';
-      const btn = row.querySelector('button[aria-label^="More options"]');
+      const btn = row.querySelector(moreSel);
       if (!btn) return 'NO_MORE_BTN';
       if (${dryRun ? 'true' : 'false'}) return 'ELIGIBLE_DRY_RUN';
       btn.click();
@@ -148,25 +156,26 @@ async function main() {
 
     if (dryRun) {
       const ok = opened === 'ELIGIBLE_DRY_RUN';
-      console.log(JSON.stringify({
-        ok,
-        dry_run: true,
-        eligible: ok,
-        chat_id: chatId,
-        target_id: String(tab.id || ''),
-        reason: ok ? 'dry_run_eligible' : opened,
-      }));
-      process.exit(ok ? 0 : 2);
+      return {
+        exitCode: ok ? 0 : 2,
+        result: {
+          ok,
+          dry_run: true,
+          eligible: ok,
+          chat_id: chatId,
+          target_id: String(tab.id || ''),
+          reason: ok ? 'dry_run_eligible' : opened,
+        },
+      };
     }
 
     if (opened !== 'OPENED') {
-      console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: opened }));
-      process.exit(2);
+      return { exitCode: 2, result: { ok: false, chat_id: chatId, reason: opened } };
     }
 
     await sleep(400);
 
-    // Click Delete ONLY inside a unique visible overlay menu panel (also re-verify no pre-existing dialog)
+    // Click Delete/删除 ONLY inside a unique visible overlay menu panel (also re-verify no pre-existing dialog)
     const clickedDel = await evalJs(`(() => {
       if (location.pathname !== '/app/${chatId}') return 'MISMATCH';
       const preDialogs = [...document.querySelectorAll('.cdk-overlay-container [role="dialog"], mat-dialog-container, .mdc-dialog--open')].filter((d) => {
@@ -183,7 +192,7 @@ async function main() {
       const items = [...uniqueMenus[0].querySelectorAll('[role=menuitem],[role=option],.mat-mdc-menu-item')];
       const del = items.find((el) => {
         const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 && /^Delete$/i.test((el.innerText || '').trim());
+        return r.width > 0 && r.height > 0 && /^(Delete|删除)$/i.test((el.innerText || '').trim());
       });
       if (!del) return 'NO_DELETE_ITEM:' + JSON.stringify(items.map((e) => (e.innerText || '').trim()));
       del.click();
@@ -191,11 +200,10 @@ async function main() {
     })()`);
 
     if (clickedDel !== 'CLICKED_DELETE') {
-      console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: clickedDel }));
-      process.exit(3);
+      return { exitCode: 3, result: { ok: false, chat_id: chatId, reason: clickedDel } };
     }
 
-    // Wait up to 2.4s for a unique Delete confirmation dialog bound with Cancel + Delete + delete text
+    // Wait up to 2.4s for a unique Delete confirmation dialog bound with Cancel/取消 + Delete/删除 + delete text
     let confirmed = 'NO_DIALOG';
     for (let i = 0; i < 6; i++) {
       await sleep(400);
@@ -209,15 +217,15 @@ async function main() {
         if (!uniqueDialogs.length) return 'NO_DIALOG';
         if (uniqueDialogs.length !== 1) return 'AMBIGUOUS_DIALOG:' + uniqueDialogs.length;
         const dialog = uniqueDialogs[0];
-        if (!/delete/i.test(dialog.innerText || '')) return 'DIALOG_MISMATCH';
+        if (!/delete|删除/i.test(dialog.innerText || '')) return 'DIALOG_MISMATCH';
         const btns = [...dialog.querySelectorAll('button')];
         const hasCancel = btns.some((b) => {
           const r = b.getBoundingClientRect();
-          return r.width > 0 && r.height > 0 && /^Cancel$/i.test((b.innerText || '').trim());
+          return r.width > 0 && r.height > 0 && /^(Cancel|取消)$/i.test((b.innerText || '').trim());
         });
         const confirmBtn = btns.find((b) => {
           const r = b.getBoundingClientRect();
-          return r.width > 0 && r.height > 0 && /^Delete$/i.test((b.innerText || '').trim());
+          return r.width > 0 && r.height > 0 && /^(Delete|删除)$/i.test((b.innerText || '').trim());
         });
         if (!hasCancel || !confirmBtn) return 'DIALOG_MISMATCH:' + JSON.stringify(btns.map((b) => (b.innerText || '').trim()));
         confirmBtn.click();
@@ -227,8 +235,7 @@ async function main() {
     }
 
     if (confirmed !== 'CONFIRMED_DELETE') {
-      console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: confirmed }));
-      process.exit(3);
+      return { exitCode: 3, result: { ok: false, chat_id: chatId, reason: confirmed } };
     }
 
     let stillThere = true;
@@ -238,14 +245,46 @@ async function main() {
       if (typeof stillThere !== 'boolean') throw new Error('unknown_state');
       if (!stillThere) break;
     }
-    console.log(JSON.stringify({ ok: !stillThere, chat_id: chatId, step: confirmed, still_in_sidebar: stillThere }));
-    process.exit(stillThere ? 4 : 0);
+    return {
+      exitCode: stillThere ? 4 : 0,
+      result: {
+        ok: !stillThere,
+        chat_id: chatId,
+        step: confirmed,
+        still_in_sidebar: stillThere,
+        reason: stillThere ? 'still_in_sidebar' : 'ok',
+      },
+    };
   } finally {
     try { ws.close(); } catch {}
   }
 }
 
-main().catch((err) => {
-  console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: String(err) }));
-  process.exit(1);
-});
+async function main() {
+  const { rawArg, cdpPort, expectedTargetId, dryRun } = parseCleanupArgs(process.argv.slice(2));
+  const m = rawArg.match(/^(?:https:\/\/gemini\.google\.com\/app\/)?([0-9a-f]{12,32})(?:[?#].*)?$/i);
+  if (!m) {
+    console.log(JSON.stringify({ ok: false, reason: 'invalid_chat_id', input: rawArg }));
+    process.exit(1);
+  }
+  const chatId = m[1];
+
+  const watchdog = setTimeout(() => {
+    console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: 'watchdog_timeout' }));
+    process.exit(5);
+  }, 15000);
+  watchdog.unref();
+
+  try {
+    const out = await cleanupChatById({ chatId, cdpPort, expectedTargetId, dryRun });
+    console.log(JSON.stringify(out.result));
+    process.exit(out.exitCode);
+  } catch (err) {
+    console.log(JSON.stringify({ ok: false, chat_id: chatId, reason: String(err) }));
+    process.exit(1);
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main();
+}

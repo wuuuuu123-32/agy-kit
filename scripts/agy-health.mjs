@@ -727,9 +727,29 @@ function scanInstallDrift(configDir, resolvedRepo) {
   const manifestPath = join(configDir, '.state', 'agy-install-manifest.json');
   const manifest = readJsonSafe(manifestPath);
   const drifted = [];
+  const requiredModules = [
+    'skills/gemlatch-web/scripts/extract-core.mjs',
+    'skills/gemlatch-web/scripts/batch-runner.mjs',
+    'skills/gemlatch-web/scripts/run-background-batch.ps1',
+    'skills/gemlatch-web/scripts/web-auth.mjs',
+    'skills/gemlatch-web/scripts/recover-chat.mjs',
+    'skills/gemlatch-web/scripts/batch-ledger.mjs',
+  ];
+  const missingRequired = requiredModules.filter((rel) => !existsSync(join(configDir, rel)));
   if (!manifest || !manifest.files || typeof manifest.files !== 'object') {
-    return { manifest_exists: false, checked: 0, drifted };
+    return {
+      manifest_exists: false,
+      release_version: null,
+      install_ready: false,
+      bundle_ready: false,
+      status_bucket: missingRequired.length > 0 ? 'mixed_not_ready' : 'unknown',
+      drifted_skipped: [],
+      missing_required: missingRequired,
+      checked: 0,
+      drifted,
+    };
   }
+  const driftedSkipped = Array.isArray(manifest.drifted_skipped) ? manifest.drifted_skipped : [];
   let checked = 0;
   for (const [relKey, deployedHash] of Object.entries(manifest.files)) {
     const absDst = join(configDir, relKey);
@@ -752,7 +772,22 @@ function scanInstallDrift(configDir, resolvedRepo) {
       }
     } catch {}
   }
-  return { manifest_exists: true, checked, drifted };
+  const installReady = manifest.install_ready !== false && driftedSkipped.length === 0;
+  const bundleReady = installReady && missingRequired.length === 0 && drifted.length === 0;
+  const statusBucket = !bundleReady && (driftedSkipped.length > 0 || missingRequired.length > 0 || manifest.install_ready === false)
+    ? 'mixed_not_ready'
+    : (bundleReady ? 'ready' : 'drifted');
+  return {
+    manifest_exists: true,
+    release_version: manifest.release_version || null,
+    install_ready: installReady,
+    bundle_ready: bundleReady,
+    status_bucket: statusBucket,
+    drifted_skipped: driftedSkipped,
+    missing_required: missingRequired,
+    checked,
+    drifted,
+  };
 }
 
 function checkDesktopComplianceReadOnly(env = process.env) {
@@ -1222,6 +1257,14 @@ export function checkEffective({
   for (const df of installDrift.drifted) {
     gaps.push({ id: 'install_drift', name: '安装热修漂移', state: 'needs_attention', gap: `${df.file} (${df.reason})` });
   }
+  if (installDrift.manifest_exists && !installDrift.bundle_ready) {
+    gaps.push({
+      id: 'bundle_readiness',
+      name: '安装套件一致性',
+      state: 'needs_attention',
+      gap: `bundle_ready=false (${installDrift.status_bucket}) skipped=${installDrift.drifted_skipped.length} missing=${installDrift.missing_required.length}`,
+    });
+  }
   const summary = {
     total: modules.length,
     installed_count: modules.filter((m) => m.levels.l1_installed).length,
@@ -1235,6 +1278,8 @@ export function checkEffective({
     not_installed_count: modules.filter((m) => m.usage_state === 'not_installed').length,
     synthetic_jobs_excluded: jobScan.syntheticExcluded,
     drift_count: installDrift.drifted.length,
+    bundle_ready: installDrift.bundle_ready,
+    release_version: installDrift.release_version,
     gaps,
   };
 
@@ -1389,7 +1434,7 @@ export function formatPrettyReport(rep) {
     lines.push('');
     lines.push(`6. 功能实际生效核验 L1~L5（近 ${ef.window_days} 天，扫描 ${ef.active_sessions_scanned}/${ef.active_sessions_total} 活跃会话）`);
     lines.push(
-      `   - 汇总: 总计=${s.total}, 已安装=${s.installed_count}, 已配置=${s.configured_count}, 已加载=${s.loaded_count}, 已验证=${s.verified_count}, 已使用=${s.used_count}, 缺规则=${s.missing_rule_count}, 待修复=${s.needs_attention_count}, 未安装=${s.not_installed_count}, 漂移=${s.drift_count || 0}, 排除模拟单=${s.synthetic_jobs_excluded || 0}`
+      `   - 汇总: 总计=${s.total}, 已安装=${s.installed_count}, 已配置=${s.configured_count}, 已加载=${s.loaded_count}, 已验证=${s.verified_count}, 已使用=${s.used_count}, 缺规则=${s.missing_rule_count}, 待修复=${s.needs_attention_count}, 未安装=${s.not_installed_count}, 漂移=${s.drift_count || 0}, 套件就绪=${s.bundle_ready === true ? '是' : s.bundle_ready === false ? '否' : '未知'}(${s.release_version || '未知'}), 排除模拟单=${s.synthetic_jobs_excluded || 0}`
     );
     if (ef.desktop_compliance) {
       const dc = ef.desktop_compliance;

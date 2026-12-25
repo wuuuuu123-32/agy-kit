@@ -1,10 +1,11 @@
 // 统一 CLI 封装：衔接 zero-pollution handoff 台账、doctor 体检与 run-gemlatch / run-swarm 派单。
+import { createBatchLedger, formatBatchStatusSummary, loadBatchLedger, saveBatchLedger } from './batch-ledger.mjs';
 import { packText } from './background-text.mjs';
 import { modelPlan,calibration } from './model-policy.mjs';
 import { relayControl, isolatedControl, inspectDesktop, waitDesktop, route, prepareDesktop, sendDesktop } from './desktop.mjs';
 import { loadJobMeta, makeJobId, validateSafeRelativeFiles } from './handoff.mjs';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, lstatSync } from 'node:fs';
+import { existsSync, readFileSync, lstatSync, writeFileSync, unlinkSync } from 'node:fs';
 import net from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -452,6 +453,24 @@ export function parseCliArgs(argv) {
       case 'focus-mode':
         opts.focusMode = true;
         break;
+      case 'spec':
+        opts.specFile = nextVal();
+        break;
+      case 'ledger':
+        opts.ledgerFile = nextVal();
+        break;
+      case 'concurrency':
+        opts.concurrency = Number(nextVal());
+        break;
+      case 'timeout-sec':
+        opts.timeoutSec = Number(nextVal());
+        break;
+      case 'no-progress-ms':
+        opts.noProgressMs = Number(nextVal());
+        break;
+      case 'reason':
+        opts.reason = nextVal();
+        break;
       default:
         throw new Error(`未知参数: --${key}`);
     }
@@ -564,6 +583,140 @@ async function recover(id,dir,ms,maxChars,opts={}){
   }catch{return review;}
 }
 
+function runBatchWrapper(opts) {
+  const ledgerPath = resolve(opts.ledgerFile);
+  const workdir = resolve(opts.workdir || process.cwd());
+  const scriptPath = join(__dirname, 'run-background-batch.ps1');
+  const params = [`-LedgerFile ${psSingleQuote(ledgerPath)}`, `-Root ${psSingleQuote(workdir)}`];
+  if (opts.configPath) params.push(`-ConfigPath ${psSingleQuote(resolveConfigPath(opts.configPath))}`);
+  if (opts.concurrency) params.push(`-Concurrency ${Math.min(4, Math.max(1, Number(opts.concurrency) || 1))}`);
+  if (opts.timeoutSec) params.push(`-TimeoutSec ${Math.max(10, Number(opts.timeoutSec) || 1800)}`);
+  if (opts.noProgressMs) params.push(`-NoProgressMs ${Math.max(3000, Number(opts.noProgressMs) || 90000)}`);
+  if (opts.webModel) params.push(`-WebModel ${psSingleQuote(opts.webModel)}`);
+  if (opts.keepChat) params.push('-KeepChat');
+  if (opts.dryRun) params.push('-DryRun');
+
+  const command = `& ${psSingleQuote(scriptPath)} ${params.join(' ')}`;
+  const psScript = `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; ${command}`;
+  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  const timeoutMs = (Math.max(60, Number(opts.timeoutSec) || 1800) + 60) * 1000;
+  const proc = spawnSync(resolveShellExe(), ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], {
+    encoding: 'utf8',
+    windowsHide: true,
+    cwd: workdir,
+    timeout: timeoutMs,
+  });
+  const parsed = parseLastJsonLine(proc.stdout);
+  if (parsed) return parsed;
+  return {
+    ok: false,
+    exit_code: proc.status ?? 99,
+    status: 'batch_wrapper_error',
+    reason: sanitizeDetail(proc.stderr || proc.stdout || 'empty_output').detail || 'batch_wrapper_error',
+  };
+}
+
+function handleBatchCommand(action, opts) {
+  if (!action) throw new Error('用法: gemlatch-cli.mjs batch <plan|run|status|pause|resume> [选项]');
+  switch (action) {
+    case 'plan': {
+      if (!opts.specFile || !opts.ledgerFile) throw new Error('用法: batch plan --spec <json> --ledger <path> [--workdir <dir>] [--concurrency 1..4]');
+      const spec = JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
+      const units = Array.isArray(spec.units) ? spec.units : [];
+      if (units.length === 0) throw new Error('spec.units 不能为空');
+      const seenOut = new Set();
+      for (const u of units) {
+        if (u.out_file) {
+          const norm = resolve(opts.workdir || process.cwd(), u.out_file).toLowerCase();
+          if (seenOut.has(norm)) throw new Error(`存在重复 out_file: ${u.out_file}`);
+          seenOut.add(norm);
+        }
+      }
+      const concurrency = Math.min(4, Math.max(1, Number(opts.concurrency || spec.concurrency || 1)));
+      const ledger = createBatchLedger({
+        batchGroupId: String(spec.batch_group_id || `batch_${Date.now()}`),
+        units,
+        explicitChannel: String(spec.explicit_channel || ''),
+        totalEstimatedChars: Number(spec.total_estimated_chars) || 0,
+        maxParallel: concurrency,
+      });
+      const ledgerPath = resolve(opts.ledgerFile);
+      saveBatchLedger(ledgerPath, ledger);
+      return {
+        ok: true,
+        action: 'plan',
+        ledger_path: ledgerPath,
+        dispatched: false,
+        summary: formatBatchStatusSummary(ledger, { runnerActive: false }),
+      };
+    }
+    case 'status': {
+      if (!opts.ledgerFile) throw new Error('用法: batch status --ledger <path>');
+      const ledgerPath = resolve(opts.ledgerFile);
+      const ledger = loadBatchLedger(ledgerPath);
+      const stopActive = existsSync(`${ledgerPath}.STOP`);
+      const summary = formatBatchStatusSummary(ledger, { runnerActive: false });
+      return {
+        ok: true,
+        action: 'status',
+        ledger_path: ledgerPath,
+        stop_file_exists: stopActive,
+        ...summary,
+        units: ledger.units.map((u) => ({
+          unit_id: u.unit_id,
+          day_id: u.day_id,
+          batch_id: u.batch_id,
+          stage: u.stage,
+          status: u.status,
+          isolated: Boolean(u.isolated),
+          last_reason: u.last_reason || '',
+          cleanup_reason: u.cleanup_reason || '',
+          ready_to_verified_ms: u.ready_to_verified_ms ?? null,
+          attempt_no: Number(u.attempt_no) || 0,
+        })),
+      };
+    }
+    case 'pause': {
+      if (!opts.ledgerFile) throw new Error('用法: batch pause --ledger <path> [--reason <str>]');
+      const ledgerPath = resolve(opts.ledgerFile);
+      const ledger = loadBatchLedger(ledgerPath);
+      const reason = String(opts.reason || 'user_pause');
+      ledger.stop_requested = true;
+      ledger.paused = true;
+      ledger.pause_reason = reason;
+      saveBatchLedger(ledgerPath, ledger);
+      writeFileSync(`${ledgerPath}.STOP`, JSON.stringify({ at: new Date().toISOString(), reason }) + '\n', 'utf8');
+      return {
+        ok: true,
+        action: 'pause',
+        ledger_path: ledgerPath,
+        stop_file: `${ledgerPath}.STOP`,
+        summary: formatBatchStatusSummary(ledger, { runnerActive: false }),
+      };
+    }
+    case 'resume': {
+      if (!opts.ledgerFile) throw new Error('用法: batch resume --ledger <path> [选项]');
+      const ledgerPath = resolve(opts.ledgerFile);
+      const ledger = loadBatchLedger(ledgerPath);
+      const stopFile = `${ledgerPath}.STOP`;
+      if (existsSync(stopFile)) {
+        try { unlinkSync(stopFile); } catch {}
+      }
+      ledger.stop_requested = false;
+      ledger.paused = false;
+      ledger.pause_reason = '';
+      saveBatchLedger(ledgerPath, ledger);
+      return runBatchWrapper(opts);
+    }
+    case 'run': {
+      if (!opts.ledgerFile) throw new Error('用法: batch run --ledger <path> [选项]');
+      return runBatchWrapper(opts);
+    }
+    default:
+      throw new Error(`未知 batch 动作: ${action}`);
+  }
+}
+
 export async function runCli(argv) {
   const { command, positional, opts } = parseCliArgs(argv);
   const jobsDir = opts.jobsDir
@@ -571,6 +724,7 @@ export async function runCli(argv) {
     : resolveDefaultJobsDir(opts.configPath || '', opts.workdir || '.');
 
   switch (command) {
+    case 'batch': return handleBatchCommand(positional[0], opts);
     case 'relay': return relayControl(positional[0]);
     case 'isolated': return isolatedControl(positional[0]);
     case 'calibrate': {
@@ -602,7 +756,7 @@ export async function runCli(argv) {
       return readJobResult(jobId, jobsDir, { maxChars: opts.maxChars || 16000 });
     }
     default:
-      throw new Error('用法: gemlatch-cli.mjs <relay|doctor|auth-open|calibrate|prepare|delegate|jobs|status|wait|recover|read> [选项]');
+      throw new Error('用法: gemlatch-cli.mjs <relay|doctor|auth-open|calibrate|prepare|delegate|batch|jobs|status|wait|recover|read> [选项]');
   }
 }
 

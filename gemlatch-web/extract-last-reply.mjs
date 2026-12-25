@@ -3,6 +3,15 @@
 // Usage: node extract-last-reply.mjs <out_file> <chat_id_or_url> <cdp_port> <run_marker> [--wait-done] [--timeout-ms <ms>] [--no-progress-ms <ms>] [--target-id <id>] [--candidate-file <path>]
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  BUILD_CLIPBOARD_EXTRACT_JS,
+  BUILD_POLL_STATE_JS,
+  classifyFailureReason,
+  lengthBucket,
+  stripTrailingSentinels,
+} from './extract-core.mjs';
+
+export { lengthBucket, stripTrailingSentinels };
 
 const rawArgs = process.argv.slice(2);
 const waitDone = rawArgs.includes('--wait-done');
@@ -51,6 +60,8 @@ const startTime = Date.now();
 const deadline = startTime + totalTimeoutMs;
 let lastProgressMs = 0;
 let lastBodyLen = -1;
+let readyObservedAt = null;
+let readyObservedMonotonicMs = null;
 let lastSignals = {
   stop_visible: false,
   response_count: 0,
@@ -59,28 +70,20 @@ let lastSignals = {
 };
 let emitted = false;
 
-export function lengthBucket(len) {
-  const n = Number(len) || 0;
-  if (n <= 0) return '0';
-  if (n <= 256) return '1-256';
-  if (n <= 1024) return '257-1k';
-  if (n <= 4096) return '1k-4k';
-  if (n <= 16384) return '4k-16k';
-  if (n <= 65536) return '16k-64k';
-  return '64k+';
-}
-
 function emitAndExit(payload, code) {
   if (emitted) return;
   emitted = true;
+  const elapsedMs = Math.max(0, Date.now() - startTime);
   const out = {
     ok: Boolean(payload.ok),
     stage: payload.stage || (payload.ok ? 'extracted' : 'needs_review'),
     reason: payload.reason || (payload.ok ? 'ok' : 'extract_failed'),
     method: payload.method || 'none',
-    elapsed_ms: Math.max(0, Date.now() - startTime),
+    elapsed_ms: elapsedMs,
     last_progress_ms: lastProgressMs,
     no_progress_ms: noProgressMs,
+    ready_observed_at: readyObservedAt,
+    ready_to_extract_ms: readyObservedMonotonicMs !== null ? Math.max(0, elapsedMs - readyObservedMonotonicMs) : null,
     can_recover: payload.can_recover !== undefined ? Boolean(payload.can_recover) : !payload.ok,
     next_action: payload.next_action || (payload.ok ? 'verify_document' : 'read_only_recover'),
     signals: payload.signals || lastSignals,
@@ -115,44 +118,6 @@ const watchdog = setTimeout(() => {
   }, 5);
 }, totalTimeoutMs);
 watchdog.unref();
-
-export function stripTrailingSentinels(rawText) {
-  let text = String(rawText || '').trimEnd();
-  let agyMarker = '';
-  let hasGemDone = false;
-
-  for (let round = 0; round < 2; round++) {
-    const mDone = text.match(/(?:\r?\n)\s*GEMLATCH_DONE:\s*[\w-]+\s*$/i);
-    if (mDone) {
-      hasGemDone = true;
-      text = text.slice(0, mDone.index).trimEnd();
-      continue;
-    }
-    const mAgy = text.match(/(?:\r?\n)\s*AGY_END:\s*([a-f0-9]+)\s*$/i);
-    if (mAgy && !agyMarker) {
-      agyMarker = mAgy[1];
-      text = text.slice(0, mAgy.index).trimEnd();
-      continue;
-    }
-    break;
-  }
-
-  return { text, agyMarker, hasGemDone };
-}
-
-function classifyFailureReason(rawMessage) {
-  const m = String(rawMessage || '').toLowerCase();
-  if (/ws_open_timeout|econnrefused|fetch failed|websocket|closed/.test(m)) return 'browser_disconnected';
-  if (/chat_url_mismatch|unverified_page/.test(m)) return 'chat_url_mismatch';
-  if (/still_generating/.test(m)) return 'still_generating';
-  if (/no_progress_timeout/.test(m)) return 'no_progress_timeout';
-  if (/response_not_found/.test(m)) return 'response_not_found';
-  if (/copy_button_missing/.test(m)) return 'copy_button_missing';
-  if (/unverified_copy|copy_unverified/.test(m)) return 'copy_unverified';
-  if (/task_marker_mismatch/.test(m)) return 'task_marker_mismatch';
-  if (/empty_body/.test(m)) return 'empty_body';
-  return 'extract_failed';
-}
 
 async function main() {
   let tabs;
@@ -227,33 +192,16 @@ async function main() {
         if (Date.now() > deadline - pollReserveMs && w > 0) break;
         const pollVal = await send('Runtime.evaluate', {
           returnByValue: true,
-          expression: `(() => {
-            const stopBtn = [...document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"]')].find((b) => {
-              const r = b.getBoundingClientRect();
-              return r.width > 0 && r.height > 0;
-            });
-            const responses = [...document.querySelectorAll('model-response, response-container, .response-container')];
-            const lastResp = responses[responses.length - 1];
-            const copyBtns = lastResp ? [...lastResp.querySelectorAll('button[aria-label*="Copy" i], button[aria-label*="复制"], button[data-test-id*="copy" i], copy-button button, button[mattooltip*="Copy" i], button[mattooltip*="复制"]')].filter((b) => {
-              const r = b.getBoundingClientRect();
-              return r.width > 0 && r.height > 0 && !b.closest('pre, code-block, .code-block');
-            }) : [];
-            const bodyLen = lastResp ? (lastResp.textContent || '').length : 0;
-            const pageUrl = location.origin + location.pathname;
-            return {
-              ready: Boolean(!stopBtn && copyBtns.length > 0),
-              stopVisible: Boolean(stopBtn),
-              responseCount: responses.length,
-              copyBtnCount: copyBtns.length,
-              bodyLen,
-              pageUrl,
-            };
-          })()`,
+          expression: BUILD_POLL_STATE_JS,
         }, 5000).then((r) => r?.result?.value).catch(() => null);
 
         // 兼容旧离线测试 mock 直接返回布尔值
         if (typeof pollVal === 'boolean') {
           if (pollVal) {
+            if (readyObservedMonotonicMs === null) {
+              readyObservedMonotonicMs = Math.max(0, Date.now() - startTime);
+              readyObservedAt = new Date().toISOString();
+            }
             finished = true;
             break;
           }
@@ -281,6 +229,10 @@ async function main() {
             }, 4);
           }
           if (pollVal.ready) {
+            if (readyObservedMonotonicMs === null) {
+              readyObservedMonotonicMs = elapsedNow;
+              readyObservedAt = new Date().toISOString();
+            }
             finished = true;
             break;
           }
@@ -322,104 +274,7 @@ async function main() {
     const evalRes = await send('Runtime.evaluate', {
       awaitPromise: true,
       returnByValue: true,
-      expression: `(async () => {
-        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-        const responses = [...document.querySelectorAll('model-response, response-container, .response-container')];
-        const lastResp = responses[responses.length - 1];
-        if (!lastResp) return { ok: false, reason: 'response_not_found', copyBtnCount: 0, responseCount: 0 };
-
-        let captured = '';
-        let method = 'none';
-        let foundBtn = false;
-        const origClip = navigator.clipboard;
-        const origWriteTextDesc = origClip ? Object.getOwnPropertyDescriptor(origClip, 'writeText') : undefined;
-        const origWriteDesc = origClip ? Object.getOwnPropertyDescriptor(origClip, 'write') : undefined;
-        const copyListener = (e) => {
-          try {
-            const dt = e.clipboardData;
-            if (dt && typeof dt.getData === 'function') {
-              const txt = dt.getData('text/plain');
-              if (txt) captured = txt;
-            }
-          } catch {}
-        };
-
-        try {
-          if (origClip) {
-            try {
-              Object.defineProperty(origClip, 'writeText', {
-                configurable: true,
-                value: async (text) => { captured = String(text ?? ''); }
-              });
-            } catch {
-              origClip.writeText = async (text) => { captured = String(text ?? ''); };
-            }
-            try {
-              Object.defineProperty(origClip, 'write', {
-                configurable: true,
-                value: async (items) => {
-                  if (Array.isArray(items)) {
-                    for (const it of items) {
-                      if (it?.types?.includes('text/plain')) {
-                        const blob = await it.getType('text/plain');
-                        captured = await blob.text();
-                        break;
-                      }
-                    }
-                  }
-                }
-              });
-            } catch {}
-          }
-          document.addEventListener('copy', copyListener, true);
-
-          const rawBtns = [...lastResp.querySelectorAll(
-            'button[aria-label*="Copy" i], button[aria-label*="复制"], button[data-test-id*="copy" i], copy-button button, button[mattooltip*="Copy" i], button[mattooltip*="复制"]'
-          )];
-          const outerBtns = rawBtns.filter((b) => {
-            const rect = b.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0 && !b.closest('pre, code-block, .code-block');
-          });
-          const btn = outerBtns.find((b) => /response|回答|回复/i.test(b.getAttribute('aria-label') || ''))
-            || outerBtns[outerBtns.length - 1]
-            || null;
-
-          if (btn) {
-            foundBtn = true;
-            btn.scrollIntoView({ block: 'center' });
-            await sleep(150);
-            btn.click();
-            for (let i = 0; i < 25; i++) {
-              if (captured && captured.trim()) {
-                method = 'clipboard_hook';
-                break;
-              }
-              await sleep(100);
-            }
-          }
-        } finally {
-          document.removeEventListener('copy', copyListener, true);
-          if (origClip) {
-            try {
-              if (origWriteTextDesc) Object.defineProperty(origClip, 'writeText', origWriteTextDesc);
-              else delete origClip.writeText;
-            } catch {}
-            try {
-              if (origWriteDesc) Object.defineProperty(origClip, 'write', origWriteDesc);
-              else delete origClip.write;
-            } catch {}
-          }
-        }
-
-        return {
-          page: location.origin + location.pathname,
-          ok: Boolean(captured && captured.trim()),
-          method,
-          foundBtn,
-          responseCount: responses.length,
-          text: captured || '',
-        };
-      })()`,
+      expression: BUILD_CLIPBOARD_EXTRACT_JS,
     }, 10000);
 
     const val = evalRes?.result?.value;

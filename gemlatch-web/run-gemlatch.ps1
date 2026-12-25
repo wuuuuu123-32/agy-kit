@@ -598,6 +598,10 @@ try {
     $chatCleaned = $false
     $cleanupMs = 0
     $cleanupSkippedReason = ''
+    $cleanupReason = ''
+    $readyObservedAt = $null
+    $readyToExtractMs = $null
+    $verifiedAt = $null
     $method = 'none'
     $exitCode = $delExit
     $isNewChat = $false
@@ -639,9 +643,14 @@ try {
                     $extErrFile = [IO.Path]::GetTempFileName()
                     $extRaw = ''
                     $extExit = 0
+                    $extNoProgressMs = [Math]::Min(90000, [Math]::Max(15000, [int]($extBudgetMs * 0.6)))
+                    $extArgs = @($extractScript, $partial, $chatUrl, $CdpPort, $tsTag, '--wait-done', '--timeout-ms', $extBudgetMs, '--no-progress-ms', $extNoProgressMs)
+                    if ($cleanupTargetId) {
+                        $extArgs += @('--target-id', $cleanupTargetId)
+                    }
                     try {
                         $ErrorActionPreference = "Continue"
-                        $extRaw = (& node $extractScript $partial $chatUrl $CdpPort $tsTag --wait-done --timeout-ms $extBudgetMs 2>$extErrFile) -join "`n"
+                        $extRaw = (& node @extArgs 2>$extErrFile) -join "`n"
                         $extExit = $LASTEXITCODE
                     } finally {
                         $ErrorActionPreference = "Stop"
@@ -667,6 +676,8 @@ try {
                             if ($extObj.PSObject.Properties['stage'] -and $extObj.stage) { $stage = [string]$extObj.stage }
                             if ($extObj.PSObject.Properties['elapsed_ms'] -and $null -ne $extObj.elapsed_ms) { $extractElapsedMs = [int]$extObj.elapsed_ms }
                             if ($extObj.PSObject.Properties['last_progress_ms'] -and $null -ne $extObj.last_progress_ms) { $lastProgressMs = [int]$extObj.last_progress_ms }
+                            if ($extObj.PSObject.Properties['ready_observed_at'] -and $extObj.ready_observed_at) { $readyObservedAt = [string]$extObj.ready_observed_at }
+                            if ($extObj.PSObject.Properties['ready_to_extract_ms'] -and $null -ne $extObj.ready_to_extract_ms) { $readyToExtractMs = [int]$extObj.ready_to_extract_ms }
                             if ($extObj.PSObject.Properties['can_recover']) { $canRecover = [bool]$extObj.can_recover }
                             if ($extObj.PSObject.Properties['next_action'] -and $extObj.next_action) { $nextAction = [string]$extObj.next_action }
                             if ($extObj.PSObject.Properties['signals'] -and $extObj.signals) { $extSignals = $extObj.signals }
@@ -713,10 +724,12 @@ try {
         $exitCode = 0
         $reason = 'completed'
         $stage = 'verified'
+        $verifiedAt = (Get-Date).ToUniversalTime().ToString('o')
         if ($isRecoverMode) {
             # 恢复流程始终保留原会话。
             $chatCleaned = $false
             $cleanupSkippedReason = 'recover_preserve_chat'
+            $cleanupReason = 'recover_preserve_chat'
         } elseif ($OutFile -and (-not $KeepChat)) {
             if ($isNewChat -and $beforeChatIdsVerified) {
                 $skipCleanup = $false
@@ -724,6 +737,7 @@ try {
                     $remForClean = Get-RemainingSec -Sw $totalSw -BudgetSec $TimeoutSec
                     if ($remForClean -lt ($CleanupDelaySec + 5)) {
                         $cleanupSkippedReason = 'cleanup_delay_budget_exhausted'
+                        $cleanupReason = 'cleanup_delay_budget_exhausted'
                         $skipCleanup = $true
                     } else {
                         Start-Sleep -Seconds $CleanupDelaySec
@@ -739,21 +753,32 @@ try {
                     if ($CleanupDryRun) {
                         $cleanArgs += '--dry-run'
                     }
-                    $null = & node @cleanArgs 2>&1
+                    $cleanRaw = (& node @cleanArgs 2>&1) -join "`n"
                     $cleanRc = $LASTEXITCODE
                     $ErrorActionPreference = "Stop"
                     $cleanupMs = [int]$sw.ElapsedMilliseconds
+                    $cleanParsed = $null
+                    if ($cleanRaw -and $cleanRaw.Trim()) {
+                        $cleanLast = ($cleanRaw.Trim() -split "`r?`n" | Select-Object -Last 1).Trim()
+                        if ($cleanLast.StartsWith('{') -and $cleanLast.EndsWith('}')) {
+                            try { $cleanParsed = $cleanLast | ConvertFrom-Json } catch { $cleanParsed = $null }
+                        }
+                    }
                     if ($CleanupDryRun) {
                         $chatCleaned = $false
                         $cleanupSkippedReason = 'dry_run'
+                        $cleanupReason = if ($cleanParsed -and $cleanParsed.reason) { [string]$cleanParsed.reason } else { 'dry_run' }
                     } else {
                         $chatCleaned = ($cleanRc -eq 0)
+                        $cleanupReason = if ($chatCleaned) { 'ok' } elseif ($cleanParsed -and $cleanParsed.reason) { [string]$cleanParsed.reason } else { "cleanup_exit_$cleanRc" }
                     }
                 }
             } elseif (-not $beforeChatIdsVerified) {
                 $cleanupSkippedReason = 'unverified_chat_ownership'
+                $cleanupReason = 'unverified_chat_ownership'
             } elseif (-not $cleanupSkippedReason) {
                 $cleanupSkippedReason = 'existing_chat_preserved'
+                $cleanupReason = 'existing_chat_preserved'
             }
         }
     }
@@ -769,6 +794,9 @@ try {
         extract_reason           = $extractReason
         elapsed_ms               = if ($extractElapsedMs -gt 0) { $extractElapsedMs } else { [int]$totalSw.ElapsedMilliseconds }
         last_progress_ms         = $lastProgressMs
+        ready_observed_at        = $readyObservedAt
+        ready_to_extract_ms      = $readyToExtractMs
+        verified_at              = $verifiedAt
         can_recover              = $canRecover
         next_action              = $nextAction
         signals                  = $extSignals
@@ -779,6 +807,7 @@ try {
         before_chat_ids_verified = [bool]$beforeChatIdsVerified
         chat_cleaned             = $chatCleaned
         cleanup_skipped_reason   = $cleanupSkippedReason
+        cleanup_reason           = $cleanupReason
         cleanup_ms               = $cleanupMs
         meta_path     = $metaPath
         report_path   = $reportPath

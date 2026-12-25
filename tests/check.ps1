@@ -7,7 +7,7 @@ function Assert-True($v, $why) { if (-not $v) { throw $why } }
 # 1) Install core & full (including scripts/ and integrity verification)
 foreach ($p in 'core', 'full') {
     & ./install.ps1 -TargetRoot "$d/$p" -Profile $p -InstallGlobalRuleTemplate 6>$null
-    foreach ($f in 'run-gemlatch.ps1', 'run-swarm.ps1', 'plan-swarm.mjs', 'web-auth.mjs', 'recover-chat.mjs', 'batch-ledger.mjs', 'handoff.mjs', 'gemlatch-cli.mjs', 'mcp-server.mjs', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
+    foreach ($f in 'run-gemlatch.ps1', 'run-background-batch.ps1', 'run-swarm.ps1', 'plan-swarm.mjs', 'web-auth.mjs', 'recover-chat.mjs', 'batch-ledger.mjs', 'batch-runner.mjs', 'extract-core.mjs', 'handoff.mjs', 'gemlatch-cli.mjs', 'mcp-server.mjs', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
         Assert-True (Test-Path "$d/$p/skills/gemlatch-web/scripts/$f") "missing gemlatch $f in $p"
     }
     foreach ($sf in 'diagnose.ps1', 'agy-energy.ps1', 'agy-resume.mjs', 'agy-brief.mjs', 'agy-run.ps1', 'agy-map.mjs', 'agy-read.mjs', 'agy-health.mjs', 'page-qa.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
@@ -64,6 +64,8 @@ node --test tests/v191-community-and-core.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v191 community and core tests failed'
 node --test tests/v192-reliability-and-recovery.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v192 reliability and recovery tests failed'
+node --test tests/v193-batch-and-cleanup.mjs
+Assert-True ($LASTEXITCODE -eq 0) 'v193 batch and cleanup tests failed'
 'PASS install core/full + scripts + selected'
 
 # 2) token-guard v2: 68KB tail, dedup, phase reset (280->55 and 220->135), 1M cache, overwrite head-hash, 4MB+ cold start, RTK strict flags
@@ -263,7 +265,7 @@ if ($LASTEXITCODE) { throw 'conv-titles tests failed' }
 node --test tests/handoff-health.mjs
 if ($LASTEXITCODE) { throw 'handoff-health tests failed' }
 
-foreach ($script in 'dispatch-desktop.ps1','verify-office.ps1','isolated.ps1') {
+foreach ($script in 'dispatch-desktop.ps1','verify-office.ps1','isolated.ps1','run-background-batch.ps1') {
     $text = [IO.File]::ReadAllText((Join-Path $PWD "gemlatch-web/$script"))
     $null = [scriptblock]::Create($text)
 }

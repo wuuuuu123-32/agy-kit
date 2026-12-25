@@ -178,9 +178,17 @@ async function main() {
 
   try {
     let verdict = null;
+    const probeStart = Date.now();
+    let redirectHits = 0;
     while (Date.now() < deadline) {
       const rawAuth = await evalJs(BUILD_AUTH_PROBE_JS);
       const snap = JSON.parse(rawAuth || '{}');
+      const curUrlStr = String(snap.url || '').trim();
+      const isTransientBlank = !curUrlStr || curUrlStr === 'about:blank';
+      if (reopened && isTransientBlank && Date.now() - probeStart < 8000) {
+        await sleep(800);
+        continue;
+      }
       const authState = evaluateAuthState(snap);
       if (authState.blocked && authState.auth_state === 'auth_required') {
         verdict = evaluateRecoveryProbe({ expectedUrl: picked.canonicalUrl, currentUrl: snap.url, authState, markerFound: false, hasUserTurns: false });
@@ -195,7 +203,16 @@ async function main() {
         hasUserTurns: Boolean(turnProbe.hasUserTurns),
       });
       if (verdict.ok) break;
-      if (verdict.reason === 'chat_inaccessible_or_redirected') break;
+      if (verdict.reason === 'chat_inaccessible_or_redirected') {
+        // 冷启动重开时给予初始 4s 导航缓冲，并要求非空白页连续观测 2 次才判定跳转。
+        if (!isTransientBlank && Date.now() - probeStart >= 4000) {
+          redirectHits += 1;
+          if (redirectHits >= 2) break;
+        }
+        await sleep(900);
+        continue;
+      }
+      redirectHits = 0;
       if (verdict.reason === 'run_marker_not_found_in_chat') break;
       await sleep(900);
     }

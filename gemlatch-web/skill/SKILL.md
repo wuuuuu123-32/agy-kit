@@ -38,6 +38,7 @@ $S = if ($env:AGY_GEMLATCH_SCRIPTS) { $env:AGY_GEMLATCH_SCRIPTS } else { Join-Pa
 - 正文须在网页最终回复中，脚本自动附加本次 `AGY_END` 标识；若未传 `-OutFile`，则按报告模式执行且不清理会话。
 - `-ContextFile` 优先传工作区相对路径（脚本会自动将工作区内绝对路径转为相对路径并拦截越界路径）；单份材料很大（如 `> 60 KB`）或提示词提到「附件」时，优先用 `-Attach` 原生上传或拆批，纯长文输出配合 `-Template review -AllowTextSentinel`（避免套用写码模板或未调 `report_task_done` 失败）。
 - 提取失败（退出 22）或 `send_unknown` 时会保留网页会话与 `partial` 文件，**严禁重派或改走原生代理/桌面**；先用 `gemlatch-cli.mjs recover <job_id>` 或 `-RecoverFromReport "<run_或_meta_json>" -KeepChat` 仅做只读原单恢复，恢复流程始终保留原会话。
-- 多日/多批长任务须按整批规模估算路由（记录计划通道、实际通道与偏离原因），先跑 1 个代表性单元验收通过再默认单路串行续作；遇到共同登录/浏览器/提取故障整批暂停集中报告一次，仅独立内容问题隔离对应单元。进展与消耗只按证据汇报，网页用量未知标未知（不补零、不承诺零额度或精确节省比例）。
+- 多日/多批长任务须按整批规模估算路由（记录计划通道、实际通道与偏离原因），优先使用生产入口 `gemlatch-cli.mjs batch plan|run|status|pause|resume`（单一 `runner.lock` 内复用专用无头 Chrome、发单串行、生成 1..4 路默认 1、每页独立观测、就绪优先短互斥读回）：先跑 1 个代表性 pilot 单元验收通过再放开并发；单页提取故障仅隔离当前单元，10 分钟窗口内 ≥2 个不同单元同类故障或共享环境故障才升级整批暂停。进展与消耗只按证据汇报，网页用量未知标未知（不补零、不承诺零额度或精确节省比例）。
 - 首次验证请加 `-KeepChat`，勿打印密钥、原始正文或 DOM。
-- 如需 `.gemini-handoff/<job_id>/` + `.git/info/exclude` 零污染交接与脱敏台账，可用 `node "$S\gemlatch-cli.mjs" doctor|prepare|delegate|jobs|status|read|recover`（演练加 `--dry-run`）。
+- 自动清理（`cleanup-chat.mjs`）已支持中英文双语按钮/菜单/弹窗，仅作用于本轮新建且归属已验证的新会话（失败时在 `cleanup_reason` 透传原因），绝不自动清扫历史旧对话。
+- 如需 `.gemini-handoff/<job_id>/` + `.git/info/exclude` 零污染交接与脱敏台账，可用 `node "$S\gemlatch-cli.mjs" doctor|prepare|delegate|batch|jobs|status|read|recover`（演练加 `--dry-run`）。
