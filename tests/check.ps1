@@ -10,8 +10,11 @@ foreach ($p in 'core', 'full') {
     foreach ($f in 'run-gemlatch.ps1', 'run-background-batch.ps1', 'run-swarm.ps1', 'plan-swarm.mjs', 'web-auth.mjs', 'recover-chat.mjs', 'batch-ledger.mjs', 'batch-runner.mjs', 'extract-core.mjs', 'progress-state.mjs', 'handoff.mjs', 'gemlatch-cli.mjs', 'mcp-server.mjs', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
         Assert-True (Test-Path "$d/$p/skills/gemlatch-web/scripts/$f") "missing gemlatch $f in $p"
     }
-    foreach ($sf in 'diagnose.ps1', 'agy-energy.ps1', 'agy-resume.mjs', 'agy-brief.mjs', 'agy-run.ps1', 'agy-map.mjs', 'agy-read.mjs', 'agy-health.mjs', 'page-qa.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
+    foreach ($sf in 'diagnose.ps1', 'agy-energy.ps1', 'agy-resume.mjs', 'agy-work.mjs', 'agy-brief.mjs', 'agy-run.ps1', 'agy-map.mjs', 'agy-read.mjs', 'agy-health.mjs', 'page-qa.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
         Assert-True (Test-Path "$d/$p/scripts/$sf") "missing script $sf in $p"
+    }
+    foreach ($wf in 'redact.mjs', 'db.mjs', 'tasks.mjs', 'prefs.mjs', 'trace.mjs', 'review.mjs', 'build-id.mjs', 'verify.mjs', 'study.mjs', 'case.mjs') {
+        Assert-True (Test-Path "$d/$p/scripts/work/$wf") "missing work script $wf in $p"
     }
     foreach ($bf in 'agy-dashboard.cjs', 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
         Assert-True (Test-Path "$d/$p/scripts/bench/$bf") "missing bench script $bf in $p"
@@ -279,3 +282,6 @@ if ($LASTEXITCODE) { throw 'model policy tests failed' }
 
 node --test tests/codex-bridge.mjs
 if ($LASTEXITCODE) { throw 'codex-bridge tests failed' }
+
+node --test tests/seven-upgrades.mjs
+if ($LASTEXITCODE) { throw 'seven-upgrades tests failed' }

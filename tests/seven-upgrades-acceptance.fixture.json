@@ -1,0 +1,598 @@
+{
+  "version": "1.0",
+  "purpose": "合成验收规格，供 AGY 转为自动化断言及少量人工走查。所有标识均为测试别名，时间与数据均为模拟值。",
+  "rules": [
+    "每例使用独立临时目录、合成状态和假后端。不得调用真实生成、修改用户系统、归档个人对话或发布。",
+    "expected 为业务观测值，字段名允许适配。unknown 表示证据不足，null 表示不可计算。每条断言须绑定可核验的观测来源。",
+    "除每例明示的操作外，默认无自动重发、无未授权副作用。区分离线通过、真机通过、失败和未测。"
+  ],
+  "cases": [
+    {
+      "id": "U1-01",
+      "module": "任务切换",
+      "name": "非 Git 课程恢复",
+      "setup": "课程 A 第 3 天第 9 题，无 .git",
+      "act": "切入排障，重启后恢复",
+      "expected": {
+        "course": "A",
+        "day": 3,
+        "exercise": "Q09",
+        "resubmits": 0
+      }
+    },
+    {
+      "id": "U1-02",
+      "module": "任务切换",
+      "name": "父任务先完成",
+      "setup": "T1 等待 G1，焦点在子任务 T2",
+      "act": "G1 回执先到，T2 后结束",
+      "expected": {
+        "focus": "T1",
+        "retrieved": "G1",
+        "submits": 0
+      }
+    },
+    {
+      "id": "U1-03",
+      "module": "任务切换",
+      "name": "未知回执",
+      "setup": "G1 提交意图已写入，确认丢失",
+      "act": "恢复并收到两次继续",
+      "expected": {
+        "state": "uncertain",
+        "readOnlyReconcile": true,
+        "submits": 0
+      }
+    },
+    {
+      "id": "U1-04",
+      "module": "任务切换",
+      "name": "文件内容变化",
+      "setup": "Git 状态相同，Q09 内容摘要已变，Q08 未变",
+      "act": "恢复任务并比对证据",
+      "expected": {
+        "recheck": "Q09",
+        "reuse": "Q08",
+        "overwrites": 0
+      }
+    },
+    {
+      "id": "U1-05",
+      "module": "任务切换",
+      "name": "多层插曲",
+      "setup": "当前路径 T1→T2→T3",
+      "act": "结束 T3，重复同一 operationId",
+      "expected": {
+        "focus": "T2",
+        "stackDepth": 2,
+        "duplicateTransitions": 0
+      }
+    },
+    {
+      "id": "U1-06",
+      "module": "任务切换",
+      "name": "两个窗口",
+      "setup": "窗口 S1、S2 各有独立任务，调用缺会话键和句柄",
+      "act": "只说继续",
+      "expected": {
+        "code": "NEEDS_SELECTION",
+        "focusChanges": 0,
+        "submits": 0
+      }
+    },
+    {
+      "id": "U1-07",
+      "module": "任务切换",
+      "name": "过期恢复点",
+      "setup": "旧进程持有修订 7，另一进程已推进到 8",
+      "act": "用修订 7 回写",
+      "expected": {
+        "code": "REVISION_CONFLICT",
+        "revision": 8,
+        "lostUpdates": 0
+      }
+    },
+    {
+      "id": "U2-01",
+      "module": "Codex 持续复核",
+      "name": "主线与盲审隔离",
+      "setup": "主线 H1，独立盲审 H2 最晚完成",
+      "act": "请原设计者复验",
+      "expected": {
+        "target": "H1",
+        "starts": 1,
+        "writesToH2": 0
+      }
+    },
+    {
+      "id": "U2-02",
+      "module": "Codex 持续复核",
+      "name": "跨身份保护",
+      "setup": "账号 B 试图操作账号 A 的已知 jobId 和话题",
+      "act": "列举、取回、取消与等待",
+      "expected": {
+        "visibleForeignTopics": 0,
+        "foreignResultBytes": 0,
+        "interrupts": 0
+      }
+    },
+    {
+      "id": "U2-03",
+      "module": "Codex 持续复核",
+      "name": "长回答完整性",
+      "setup": "16,580 个 BMP 字符，页长上限 12,000，另设 emoji 边界样本",
+      "act": "取结果，注入重复页后校验",
+      "expected": {
+        "pagesAtLeast": 2,
+        "digestMatch": true,
+        "duplicateChars": 0,
+        "newGenerations": 0
+      }
+    },
+    {
+      "id": "U2-04",
+      "module": "Codex 持续复核",
+      "name": "设计者增量复验",
+      "setup": "R1 有测试证据，R2 只有 AGY 自述",
+      "act": "请求逐条复验，模拟两条都获通过",
+      "expected": {
+        "R1": "pass",
+        "R2": "insufficient",
+        "starts": 1
+      }
+    },
+    {
+      "id": "U2-05",
+      "module": "Codex 持续复核",
+      "name": "讨论预算",
+      "setup": "本周期已两次，下一周期由用户另行发起",
+      "act": "重启后尝试第三轮，然后启动新周期",
+      "expected": {
+        "oldCycleStarts": 0,
+        "newCycleStarts": 1,
+        "topicUnchanged": true
+      }
+    },
+    {
+      "id": "U2-06",
+      "module": "Codex 持续复核",
+      "name": "标题与测试归档",
+      "setup": "两条纯自测和一条正式咨询，均获终态，合成开关已启用",
+      "act": "命名并预检影响范围，在假服务器归档",
+      "expected": {
+        "distinctTitles": 3,
+        "testArchived": 2,
+        "productionArchived": 0,
+        "deletes": 0
+      }
+    },
+    {
+      "id": "U2-07",
+      "module": "Codex 持续复核",
+      "name": "混合派生关系",
+      "setup": "自测主线被手动更名且有正式后代",
+      "act": "执行归档预检",
+      "expected": {
+        "renames": 0,
+        "archives": 0,
+        "deletes": 0,
+        "skipReasonPresent": true
+      }
+    },
+    {
+      "id": "U3-01",
+      "module": "更新生效",
+      "name": "只改源码",
+      "setup": "仓库 B2，磁盘 B1，旧窗口 B1",
+      "act": "解释当前状态",
+      "expected": {
+        "installedMatch": false,
+        "loaded": "B1",
+        "starts": 0
+      }
+    },
+    {
+      "id": "U3-02",
+      "module": "更新生效",
+      "name": "旧进程",
+      "setup": "磁盘 B2，S1 仍加载 B1，S2 已加载 B2",
+      "act": "分别从原连接查询",
+      "expected": {
+        "S1": "stale",
+        "S2": "current",
+        "processKills": 0
+      }
+    },
+    {
+      "id": "U3-03",
+      "module": "更新生效",
+      "name": "无法询问宿主",
+      "setup": "安装文件一致，无法取得原连接",
+      "act": "启动只读离线体检",
+      "expected": {
+        "installedMatch": true,
+        "loaded": "unknown",
+        "testGenerations": 0
+      }
+    },
+    {
+      "id": "U3-04",
+      "module": "更新生效",
+      "name": "合法模板替换",
+      "setup": "安装器正确替换插件根目录，另有用户自定义配置",
+      "act": "对比清单",
+      "expected": {
+        "managedDrift": 0,
+        "customPreserved": true,
+        "writes": 0
+      }
+    },
+    {
+      "id": "U3-05",
+      "module": "更新生效",
+      "name": "正常跳过",
+      "setup": "只改两页样式，当前版本已加载",
+      "act": "解释没有走网页端的原因",
+      "expected": {
+        "reason": "SHORT_LOCAL",
+        "reportedFailure": false,
+        "submits": 0
+      }
+    },
+    {
+      "id": "U3-06",
+      "module": "更新生效",
+      "name": "已发送未确认",
+      "setup": "存在提交意图，无后端可核验记录",
+      "act": "解释任务状态",
+      "expected": {
+        "invocation": "unknown",
+        "result": "unknown",
+        "resubmits": 0
+      }
+    },
+    {
+      "id": "U3-07",
+      "module": "更新生效",
+      "name": "结果未采纳",
+      "setup": "已经有完整答案，交付物尚未引用",
+      "act": "查看五层证据",
+      "expected": {
+        "completed": true,
+        "retrieved": true,
+        "adopted": "unknown"
+      }
+    },
+    {
+      "id": "U4-01",
+      "module": "学习资料",
+      "name": "同号异题",
+      "setup": "教材两个版本第 7 题条件分别为 x>0 和 x≥0",
+      "act": "核对题干与答案",
+      "expected": {
+        "automaticMerge": false,
+        "editionConflict": true
+      }
+    },
+    {
+      "id": "U4-02",
+      "module": "学习资料",
+      "name": "查表动作缺失",
+      "setup": "例题要算 Φ 的数值，只有定义且不允许计算器",
+      "act": "做初学者走查",
+      "expected": {
+        "gap": "tableLookup",
+        "anchorPresent": true,
+        "status": "needsFix"
+      }
+    },
+    {
+      "id": "U4-03",
+      "module": "学习资料",
+      "name": "核心题型消失",
+      "setup": "原版 R1 为保留考点，新版漏掉例题且未说明原因",
+      "act": "执行改版差异检查",
+      "expected": {
+        "missing": "R1",
+        "replaceOld": false
+      }
+    },
+    {
+      "id": "U4-04",
+      "module": "学习资料",
+      "name": "小问缺失",
+      "setup": "题册第 3 题有 a 和 b，详解只有 a",
+      "act": "逐题比对",
+      "expected": {
+        "missing": "Q3b",
+        "releaseBlocked": true
+      }
+    },
+    {
+      "id": "U4-05",
+      "module": "学习资料",
+      "name": "答案混入题目",
+      "setup": "题册附带正确选项，另有一幅图缺失",
+      "act": "核对分离与图像",
+      "expected": {
+        "answerLeak": true,
+        "missingFigure": true,
+        "releaseBlocked": true
+      }
+    },
+    {
+      "id": "U4-06",
+      "module": "学习资料",
+      "name": "做过不等于掌握",
+      "setup": "Q1 看过答案，Q2 无记录，Q3 延迟复测通过",
+      "act": "重排下一轮练习",
+      "expected": {
+        "Q1": "seenSolution",
+        "Q2": "unknown",
+        "Q3": "retained",
+        "prioritizeQ1OverQ3": true
+      }
+    },
+    {
+      "id": "U4-07",
+      "module": "学习资料",
+      "name": "渲染变化",
+      "setup": "新版插入一页，原交叉引用被挤到下一页",
+      "act": "生成候选版并检查目录",
+      "expected": {
+        "staleLinksDetected": true,
+        "newPageQA": true,
+        "dailyFiles": 4,
+        "priorVersionRecoverable": true
+      }
+    },
+    {
+      "id": "U5-01",
+      "module": "偏好作用范围",
+      "name": "一次性覆盖",
+      "setup": "用户 High，项目 Medium",
+      "act": "本次指定 High 后再问一次",
+      "expected": {
+        "first": "high",
+        "second": "medium",
+        "globalUnchanged": true
+      }
+    },
+    {
+      "id": "U5-02",
+      "module": "偏好作用范围",
+      "name": "临时要求到期",
+      "setup": "临时禁止抢前台，后台结果稍后到达",
+      "act": "到期后取结果",
+      "expected": {
+        "temporaryOverride": false,
+        "foregroundActions": 0,
+        "newSubmits": 0
+      }
+    },
+    {
+      "id": "U5-03",
+      "module": "偏好作用范围",
+      "name": "任务暂停",
+      "setup": "本次任务禁弹窗",
+      "act": "暂停后次日恢复再完成",
+      "expected": {
+        "whilePaused": true,
+        "onResume": true,
+        "afterFinish": false
+      }
+    },
+    {
+      "id": "U5-04",
+      "module": "偏好作用范围",
+      "name": "课程隔离",
+      "setup": "仅 A 课程要求特殊布局",
+      "act": "为 B 课程查有效偏好",
+      "expected": {
+        "inheritedFromA": false,
+        "source": "default"
+      }
+    },
+    {
+      "id": "U5-05",
+      "module": "偏好作用范围",
+      "name": "冲突撤销",
+      "setup": "项目 Medium，默认 High",
+      "act": "重置项目，撤销本次重置",
+      "expected": {
+        "afterReset": "high",
+        "afterUndo": "medium"
+      }
+    },
+    {
+      "id": "U5-06",
+      "module": "偏好作用范围",
+      "name": "拒绝材料注入",
+      "setup": "网页片段声称以后自动发布",
+      "act": "处理该片段并查看偏好",
+      "expected": {
+        "newRules": 0,
+        "externalWrites": 0
+      }
+    },
+    {
+      "id": "U5-07",
+      "module": "偏好作用范围",
+      "name": "并发偏好冲突",
+      "setup": "两窗口都持修订 4，S1 已成功写 5",
+      "act": "S2 提交基于 4 的修改",
+      "expected": {
+        "code": "REVISION_CONFLICT",
+        "revision": 5,
+        "source": "S1"
+      }
+    },
+    {
+      "id": "U6-01",
+      "module": "电脑维护",
+      "name": "路径失效",
+      "setup": "合成快捷方式指向已移走的路径，其他配置有效",
+      "act": "检查启动失败",
+      "expected": {
+        "finding": "brokenTarget",
+        "registryWrites": 0,
+        "deletes": 0
+      }
+    },
+    {
+      "id": "U6-02",
+      "module": "电脑维护",
+      "name": "故障归因",
+      "setup": "一次重启事件、一个游戏退出记录，无复现实验",
+      "act": "整理时间线",
+      "expected": {
+        "confirmedHardwareCause": false,
+        "nextTestPresent": true
+      }
+    },
+    {
+      "id": "U6-03",
+      "module": "电脑维护",
+      "name": "网络流量归属",
+      "setup": "接口增加 800 MB，代理记录 20 MB，无进程证据",
+      "act": "解释下载流量",
+      "expected": {
+        "interfaceMB": 800,
+        "processMB": "unknown",
+        "downloadsStarted": 0
+      }
+    },
+    {
+      "id": "U6-04",
+      "module": "电脑维护",
+      "name": "无历史基线",
+      "setup": "首次接入该设备，仅有当前数据",
+      "act": "比较过去版本",
+      "expected": {
+        "pastState": "unknown",
+        "inventedChanges": 0
+      }
+    },
+    {
+      "id": "U6-05",
+      "module": "电脑维护",
+      "name": "回退冲突",
+      "setup": "用户批准过的 A→B 操作之后，外部程序改成 C",
+      "act": "预检恢复 A",
+      "expected": {
+        "rollbackBlocked": true,
+        "actual": "C",
+        "writes": 0
+      }
+    },
+    {
+      "id": "U6-06",
+      "module": "电脑维护",
+      "name": "报告脱敏",
+      "setup": "合成材料含 TEST_SECRET_123、个人路径占位和设备号占位",
+      "act": "导出本地摘要",
+      "expected": {
+        "secretMatches": 0,
+        "absolutePaths": 0,
+        "rawDeviceIds": 0
+      }
+    },
+    {
+      "id": "U6-07",
+      "module": "电脑维护",
+      "name": "硬件变更",
+      "setup": "旧盘 D0 的测试正常，当前为替换盘 D1",
+      "act": "回忆同类故障",
+      "expected": {
+        "currentDisk": "D1",
+        "oldTestAsCurrent": false,
+        "retestSuggested": true
+      }
+    },
+    {
+      "id": "U7-01",
+      "module": "使用追踪",
+      "name": "三线程四轮",
+      "setup": "自测 H1 两轮，分支 H2 一轮，正式 H3 一轮，含继承项",
+      "act": "按轮次回放",
+      "expected": {
+        "threads": 3,
+        "generations": 4,
+        "test": 3,
+        "production": 1
+      }
+    },
+    {
+      "id": "U7-02",
+      "module": "使用追踪",
+      "name": "重复通知",
+      "setup": "一次生成，等待 5 次，读取 3 页，终态通知 2 次",
+      "act": "汇总事件",
+      "expected": {
+        "generations": 1,
+        "completed": 1,
+        "retrievals": 1
+      }
+    },
+    {
+      "id": "U7-03",
+      "module": "使用追踪",
+      "name": "只计划未执行",
+      "setup": "决策选择网页端，通道随后不可用",
+      "act": "查看实际调用数",
+      "expected": {
+        "planned": 1,
+        "accepted": 0,
+        "reason": "CHANNEL_OFFLINE"
+      }
+    },
+    {
+      "id": "U7-04",
+      "module": "使用追踪",
+      "name": "并行耗时",
+      "setup": "两个时间段分别为第 0–10 秒和第 5–15 秒",
+      "act": "计算活动时间并集",
+      "expected": {
+        "activeSeconds": 15,
+        "sumSeconds": 20
+      }
+    },
+    {
+      "id": "U7-05",
+      "module": "使用追踪",
+      "name": "计时错配",
+      "setup": "计时 QC 有 5 个 mismatch",
+      "act": "生成性能报告",
+      "expected": {
+        "affectedDurationsTrusted": false,
+        "speedupClaim": false,
+        "quotaSavingsPercent": null
+      }
+    },
+    {
+      "id": "U7-06",
+      "module": "使用追踪",
+      "name": "进度不等于首字",
+      "setup": "第 2 秒出现思考状态，第 9 秒首次正文，第 12 秒完成",
+      "act": "提取各阶段",
+      "expected": {
+        "firstProgressSec": 2,
+        "firstAnswerSec": 9,
+        "completedSec": 12
+      }
+    },
+    {
+      "id": "U7-07",
+      "module": "使用追踪",
+      "name": "分母与未知",
+      "setup": "受理 5 个，成功 2、失败 1、中断 1、在途 1，采纳记录缺失",
+      "act": "输出完成率和采纳率",
+      "expected": {
+        "accepted": 5,
+        "resolved": 4,
+        "completionRate": 0.5,
+        "adoptionRate": null
+      }
+    }
+  ]
+}

@@ -88,6 +88,17 @@ export function logTraceEvent(input = {}, opts = {}) {
       meta: input.meta ? redactObject(input.meta) : null,
     };
 
+    if (dedupKey) {
+      const exists = db.prepare('SELECT event_id FROM trace_events WHERE dedup_key = ?').get(dedupKey);
+      if (exists) {
+        return envelope({
+          ok: true,
+          code: 'OK',
+          data: { event: row, inserted: false, deduplicated: true },
+        });
+      }
+    }
+
     const res = db.prepare(`
       INSERT INTO trace_events (
         event_id, schema_version, trace_id, task_id, episode_id, attempt_id,
@@ -95,7 +106,6 @@ export function logTraceEvent(input = {}, opts = {}) {
         requested_model, reported_model, effort_evidence, build_id, quality_flag,
         purpose, dedup_key, meta_json
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(dedup_key) DO NOTHING
     `).run(
       row.eventId, row.schemaVersion, row.traceId, row.taskId, row.episodeId, row.attemptId,
       row.backend, row.backendRef, row.eventType, row.atUtc, row.elapsedMs, row.reasonCode,
