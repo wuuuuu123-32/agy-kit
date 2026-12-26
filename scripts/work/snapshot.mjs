@@ -1,0 +1,82 @@
+// H1：读取本地任务快照。只暴露展示所需字段，不启动外部通道，不跑恢复或推广流程。
+import { parseJsonSafe, withReadOnlyWorkDb } from './db.mjs';
+import { scopedKey } from './evidence.mjs';
+import { reconcileTask } from './reconcile.mjs';
+import { envelope, redactText } from './redact.mjs';
+
+const labels = { active: '进行中', waiting: '等待中', paused: '已暂停', blocked: '受阻',
+  done: '已结束', cancelled: '已取消' };
+const short = text => redactText(String(text || '')).replace(/[\r\n\t]+/g, ' ').slice(0, 120);
+
+function describeTask(db, row, workspaceRoot) {
+  const id = row.task_id;
+  const evidence = db.prepare('SELECT ref,digest FROM task_evidence WHERE task_id=?').all(id);
+  const jobRefs = db.prepare(`SELECT backend,job_id AS jobId,state,payload_json,updated_at AS updatedAt
+    FROM task_job_refs WHERE task_id=? ORDER BY updated_at DESC`).all(id)
+    .map(j => ({ ...j, payload: parseJsonSafe(j.payload_json, null) }));
+  const status = reconcileTask({ workspaceKey: row.workspace_key, evidence, jobRefs }, { workspaceRoot });
+  const attention = [];
+  if (status.completed.length) attention.push(status.completed.length + ' 单完成待取回');
+  if (status.uncertain.length) attention.push(status.uncertain.length + ' 单状态待核');
+  if (status.failed.length) attention.push(status.failed.length + ' 单异常或已停止');
+  if (status.recheck.length) attention.push(status.recheck.length + ' 份文件有变化');
+  if (status.missing.length) attention.push(status.missing.length + ' 份文件缺失');
+  if (status.unknown.length) attention.push(status.unknown.length + ' 项版本无法核实');
+  const title = short(row.title || id);
+  const next = short(row.next_action);
+  const backends = [...new Set(status.jobs.map(j => short(j.backend)))];
+  const message = [title, labels[row.state] || '状态未知'];
+  if (backends.length) message.push(backends.join('、'));
+  message.push(...attention);
+  if (status.active.length) message.push('上次记录有 ' + status.active.length + ' 单在途');
+  if (status.retrieved.length) message.push('已取回 ' + status.retrieved.length + ' 单');
+  if (row.state === 'blocked' && !attention.length) attention.push('等待核实');
+  if (next && !attention.length && !['done','cancelled'].includes(row.state)) message.push('下一步 ' + next);
+  return {
+    taskId: short(id), title, state: row.state, next, revision: row.revision, updatedAt: row.updated_at,
+    attention, summary: message.join(' · '),
+    jobs: status.jobs.map((j, i) => ({
+      backend: short(j.backend), state: j.state, observedAt: jobRefs[i].updatedAt,
+    })),
+    checks: Object.fromEntries(['reuse','recheck','missing','unknown'].map(k => [k, status[k].length])),
+  };
+}
+
+export function showSnapshot(input = {}, opts = {}) {
+  const scope = scopedKey(input);
+  if (!scope) return envelope({ ok: false, code: 'WORKSPACE_MISMATCH' });
+  const asOf = Date.now();
+  const data = { asOf, scope: short(scope), tasks: [], sources: [], unknowns: [],
+    summary: '当前工作区暂无任务记录。' };
+  try {
+    return withReadOnlyWorkDb(opts.dbPath, db => {
+      if (!db) return envelope({ data: { ...data, sources: [{ name: 'work', status: 'absent' }] } });
+      const rows = input.taskId
+        ? db.prepare('SELECT * FROM tasks WHERE workspace_key=? AND task_id=?').all(scope, String(input.taskId))
+        : db.prepare(`SELECT * FROM tasks WHERE workspace_key=? ORDER BY
+            CASE WHEN state='blocked' THEN 0 WHEN state IN ('done','cancelled') THEN 2 ELSE 1 END,
+            updated_at DESC LIMIT 51`).all(scope);
+      data.sources.push({ name: 'work', status: 'local', observedAt: asOf });
+      data.truncated = rows.length > 50;
+      for (const row of rows.slice(0, 50)) {
+        try {
+          data.tasks.push(describeTask(db, row, input.workspace || (!input.workspaceKey && process.cwd())));
+        } catch { data.unknowns.push('有一条任务记录无法核实'); }
+      }
+      data.tasks.sort((a,b) => Number(!!b.attention.length) - Number(!!a.attention.length));
+      const lines = data.tasks.slice(0,5).map(t => t.summary);
+      if (data.tasks.length) {
+        const last = Math.max(...data.tasks.map(t => t.updatedAt));
+        lines.push('本地记录更新至 ' + new Date(last).toLocaleString('zh-CN') + '，未查询外部服务。');
+      }
+      if (data.truncated || data.tasks.length > 5) lines.push('仅展示前五项，可按任务编号查看。');
+      if (data.unknowns.length) lines.push('有 ' + data.unknowns.length + ' 条任务详情无法读取。');
+      if (lines.length) data.summary = lines.join('\n');
+      return envelope({ data });
+    });
+  } catch (err) {
+    return envelope({ ok: false, code: err.code === 'SCHEMA_UNSUPPORTED' ? err.code : 'SNAPSHOT_UNAVAILABLE',
+      data: { ...data, tasks: [], sources: [{ name: 'work', status: 'unknown' }],
+        summary: '当前工作库无法核实，未修改记录。' } });
+  }
+}

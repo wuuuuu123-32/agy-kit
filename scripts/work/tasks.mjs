@@ -1,4 +1,7 @@
 // ① 主任务、插曲与可靠恢复（非 Git 课程 + Git 工作树通用，零外部依赖）
+import { reconcileTask, isRegression } from './reconcile.mjs';
+import { scopedKey, workspaceKeyFor } from './evidence.mjs';
+import { withReadOnlyWorkDb } from './db.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -64,7 +67,7 @@ function detectWorkspaceMeta(rawPath = '', explicitKey = '') {
   }
   const wsKey = explicitKey
     ? String(explicitKey)
-    : sha256Hex(`ws:${realPath.toLowerCase()}`).slice(0, 16);
+    : workspaceKeyFor(realPath);
   return {
     workspaceKey: wsKey,
     workspaceRef: path.basename(realPath) || wsKey,
@@ -152,19 +155,28 @@ function wouldCreateCycle(db, taskId, candidateParentId) {
   return false;
 }
 
-function readExistingOperation(db, operationId) {
-  if (!operationId) return null;
-  const row = db.prepare('SELECT result_json FROM task_operations WHERE operation_id = ?').get(String(operationId));
-  return row ? parseJsonSafe(row.result_json, null) : null;
+function operationDigest(input) {
+  return sha256Hex(JSON.stringify(input, (_, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value));
 }
 
-function saveOperation(db, operationId, taskId, action, result) {
-  if (!operationId) return;
-  db.prepare(`
-    INSERT INTO task_operations (operation_id, task_id, action, result_json, created_at)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(operation_id) DO NOTHING
-  `).run(String(operationId), taskId || null, action, JSON.stringify(result), nowMs());
+function readExistingOperation(db, input, action) {
+  if (!input.operationId) return null;
+  const row = db.prepare('SELECT action, result_json FROM task_operations WHERE operation_id = ?').get(String(input.operationId));
+  if (!row) return null;
+  const cached = parseJsonSafe(row.result_json, null);
+  if (row.action !== action || cached?.operationDigest !== operationDigest(input)) {
+    return envelope({ ok: false, code: 'OPERATION_CONFLICT', data: { duplicateTransitions: 0 } });
+  }
+  return { ...cached.result, data: { ...cached.result.data, deduplicated: true, duplicateTransitions: 0 } };
+}
+
+function saveOperation(db, input, taskId, action, result) {
+  if (!input.operationId) return;
+  const stored = { operationDigest: operationDigest(input), result };
+  db.prepare('INSERT INTO task_operations (operation_id, task_id, action, result_json, created_at) VALUES (?, ?, ?, ?, ?)')
+    .run(String(input.operationId), taskId, action, JSON.stringify(stored), nowMs());
 }
 
 function upsertEvidence(db, taskId, items = []) {
@@ -198,6 +210,9 @@ function upsertJobRefs(db, taskId, items = []) {
   for (const item of items) {
     if (!item || !item.backend || !item.jobId) continue;
     const state = String(item.state || item.lastSeen || 'submitted');
+    const prior = db.prepare('SELECT state FROM task_job_refs WHERE task_id=? AND backend=? AND job_id=?')
+      .get(taskId, String(item.backend), String(item.jobId));
+    if (prior && isRegression(prior.state, state)) continue;
     stmt.run(
       taskId,
       String(item.backend),
@@ -220,87 +235,6 @@ function setFocus(db, sessionKey, taskId) {
   `).run(String(sessionKey), String(taskId), nowMs());
 }
 
-function reconcileTaskInternal(db, task, { currentDigests = null, receipts = null, workspaceRoot = null } = {}) {
-  const recheck = [];
-  const reuse = [];
-  const missing = [];
-  for (const ev of task.evidence) {
-    let cur = null;
-    if (currentDigests && Object.prototype.hasOwnProperty.call(currentDigests, ev.ref)) {
-      cur = currentDigests[ev.ref];
-    } else if (workspaceRoot && !path.isAbsolute(ev.ref)) {
-      const candidate = path.resolve(workspaceRoot, ev.ref);
-      try {
-        const rel = path.relative(workspaceRoot, candidate);
-        if (!rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          cur = sha256Hex(fs.readFileSync(candidate));
-        }
-      } catch {}
-    } else {
-      cur = ev.digest;
-    }
-    if (cur === null || cur === undefined) {
-      missing.push(ev.ref);
-    } else if (String(cur) !== String(ev.digest)) {
-      recheck.push(ev.ref);
-    } else {
-      reuse.push(ev.ref);
-    }
-  }
-
-  const retrieved = [];
-  const uncertain = [];
-  const active = [];
-  const ts = nowMs();
-
-  for (const jr of task.jobRefs) {
-    const key = `${jr.backend}:${jr.jobId}`;
-    const ext = receipts
-      ? (receipts[jr.jobId] ?? receipts[key] ?? null)
-      : null;
-
-    let observedState = jr.state;
-    if (ext && typeof ext === 'object') {
-      observedState = String(ext.state || ext.status || jr.state);
-    } else if (typeof ext === 'string') {
-      observedState = ext;
-    }
-
-    if (observedState === 'completed') {
-      if (jr.state !== 'retrieved') {
-        db.prepare(`
-          UPDATE task_job_refs SET state = 'retrieved', last_seen = 'completed', updated_at = ?
-          WHERE task_id = ? AND backend = ? AND job_id = ?
-        `).run(ts, task.taskId, jr.backend, jr.jobId);
-      }
-      retrieved.push(jr.jobId);
-    } else if (observedState === 'retrieved') {
-      retrieved.push(jr.jobId);
-    } else if (observedState === 'submit_intent' || observedState === 'uncertain' || observedState === 'unknown') {
-      db.prepare(`
-        UPDATE task_job_refs SET state = 'uncertain', last_seen = 'uncertain', updated_at = ?
-        WHERE task_id = ? AND backend = ? AND job_id = ?
-      `).run(ts, task.taskId, jr.backend, jr.jobId);
-      uncertain.push(jr.jobId);
-    } else if (observedState === 'submitted' || observedState === 'running' || observedState === 'queued') {
-      active.push(jr.jobId);
-    }
-  }
-
-  return {
-    recheck,
-    reuse,
-    missing,
-    retrieved,
-    uncertain,
-    active,
-    readOnlyReconcile: true,
-    overwrites: 0,
-    submits: 0,
-    resubmits: 0,
-  };
-}
-
 export function startTask(input = {}, opts = {}) {
   if (!isModuleEnabled('tasks', opts.env, opts.configPath)) {
     return envelope({ ok: false, code: 'MODULE_DISABLED', data: { module: 'tasks' } });
@@ -309,9 +243,8 @@ export function startTask(input = {}, opts = {}) {
     const w = ensureWritableDb(db);
     if (!w.ok) return envelope({ ok: false, code: w.code });
 
-    const prev = readExistingOperation(db, input.operationId);
-    if (prev) return { ...prev, data: { ...prev.data, deduplicated: true, duplicateTransitions: 0 } };
-
+    const prev = readExistingOperation(db, input, 'start');
+    if (prev) return prev;
     const ws = detectWorkspaceMeta(input.workspace || '', input.workspaceKey || '');
     const taskId = input.taskId ? String(input.taskId) : makeTaskId('T');
     const parentTaskId = input.parentTaskId ? String(input.parentTaskId) : null;
@@ -363,7 +296,7 @@ export function startTask(input = {}, opts = {}) {
         code: 'OK',
         data: { task, focus: taskId, stackDepth: getStackDepth(db, taskId), submits: 0 },
       });
-      saveOperation(db, input.operationId, taskId, 'start', res);
+      saveOperation(db, input, taskId, 'start', res);
       db.exec('COMMIT;');
       return res;
     } catch (err) {
@@ -381,9 +314,8 @@ export function branchTask(input = {}, opts = {}) {
     const w = ensureWritableDb(db);
     if (!w.ok) return envelope({ ok: false, code: w.code });
 
-    const prev = readExistingOperation(db, input.operationId);
-    if (prev) return { ...prev, data: { ...prev.data, deduplicated: true, duplicateTransitions: 0 } };
-
+    const prev = readExistingOperation(db, input, 'branch');
+    if (prev) return prev;
     const parentTaskId = input.parentTaskId ? String(input.parentTaskId) : null;
     if (!parentTaskId) {
       return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: 'parentTaskId is required' } });
@@ -465,7 +397,7 @@ export function branchTask(input = {}, opts = {}) {
           submits: 0,
         },
       });
-      saveOperation(db, input.operationId, childId, 'branch', res);
+      saveOperation(db, input, childId, 'branch', res);
       db.exec('COMMIT;');
       return res;
     } catch (err) {
@@ -483,9 +415,8 @@ export function updateTask(input = {}, opts = {}) {
     const w = ensureWritableDb(db);
     if (!w.ok) return envelope({ ok: false, code: w.code });
 
-    const prev = readExistingOperation(db, input.operationId);
-    if (prev) return { ...prev, data: { ...prev.data, deduplicated: true, duplicateTransitions: 0 } };
-
+    const prev = readExistingOperation(db, input, 'update');
+    if (prev) return prev;
     const taskId = input.taskId ? String(input.taskId) : '';
     if (!taskId) return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: 'taskId required' } });
 
@@ -514,6 +445,10 @@ export function updateTask(input = {}, opts = {}) {
           params.push(nowMs());
         }
       }
+      if (Array.isArray(input.constraints)) {
+        sets.push('constraints_json = ?');
+        params.push(JSON.stringify(input.constraints.map(redactText)));
+      }
       if (input.cursor !== undefined) { sets.push('cursor_json = ?'); params.push(JSON.stringify(input.cursor)); }
       if (input.next !== undefined) { sets.push('next_action = ?'); params.push(redactText(input.next)); }
       if (input.goal !== undefined) { sets.push('goal = ?'); params.push(redactText(input.goal)); }
@@ -533,7 +468,7 @@ export function updateTask(input = {}, opts = {}) {
 
       const updated = hydrateTask(db, db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId));
       const res = envelope({ ok: true, code: 'OK', data: { task: updated, revision: updated.revision } });
-      saveOperation(db, input.operationId, taskId, 'update', res);
+      saveOperation(db, input, taskId, 'update', res);
       db.exec('COMMIT;');
       return res;
     } catch (err) {
@@ -555,13 +490,8 @@ export function finishTask(input = {}, opts = {}) {
     const w = ensureWritableDb(db);
     if (!w.ok) return envelope({ ok: false, code: w.code });
 
-    const prev = readExistingOperation(db, input.operationId);
-    if (prev) {
-      return {
-        ...prev,
-        data: { ...prev.data, deduplicated: true, duplicateTransitions: 0 },
-      };
-    }
+    const prev = readExistingOperation(db, input, 'finish');
+    if (prev) return prev;
 
     const taskId = input.taskId ? String(input.taskId) : '';
     if (!taskId) return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: 'taskId required' } });
@@ -606,25 +536,24 @@ export function finishTask(input = {}, opts = {}) {
       let nextFocus = null;
       let parentTask = null;
       let reconcile = {
-        recheck: [], reuse: [], missing: [], retrieved: [], uncertain: [], active: [],
+        recheck: [], reuse: [], missing: [], unknown: [], completed: [], retrieved: [], uncertain: [], active: [],
         readOnlyReconcile: true, overwrites: 0, submits: 0, resubmits: 0,
       };
       if (row.parent_task_id) {
         const parentRow = db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(row.parent_task_id);
         if (parentRow) {
           nextFocus = parentRow.task_id;
-          const parentState = TERMINAL_STATES.has(parentRow.state) ? parentRow.state : 'active';
+          parentTask = hydrateTask(db, parentRow);
+          reconcile = reconcileTask(parentTask, {
+            currentDigests: input.currentDigests, receipts: input.receipts, workspaceRoot: input.workspace,
+          });
+          const parentState = TERMINAL_STATES.has(parentRow.state) ? parentRow.state
+            : reconcile.needsReview ? 'blocked' : reconcile.active.length ? 'waiting' : 'active';
           if (parentState !== parentRow.state) {
             db.prepare('UPDATE tasks SET state = ?, revision = revision + 1, updated_at = ? WHERE task_id = ?')
               .run(parentState, ts, parentRow.task_id);
           }
           if (input.sessionKey) setFocus(db, input.sessionKey, nextFocus);
-          parentTask = hydrateTask(db, db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(nextFocus));
-          reconcile = reconcileTaskInternal(db, parentTask, {
-            currentDigests: input.currentDigests || null,
-            receipts: input.receipts || null,
-            workspaceRoot: input.workspace || null,
-          });
           parentTask = hydrateTask(db, db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(nextFocus));
         }
       }
@@ -646,7 +575,7 @@ export function finishTask(input = {}, opts = {}) {
           resubmits: 0,
         },
       });
-      saveOperation(db, input.operationId, taskId, 'finish', res);
+      saveOperation(db, input, taskId, 'finish', res);
       db.exec('COMMIT;');
       return res;
     } catch (err) {
@@ -657,25 +586,33 @@ export function finishTask(input = {}, opts = {}) {
 }
 
 export function resumeTask(input = {}, opts = {}) {
-  return withWorkDb({ create: false, dbPath: opts.dbPath }, (db) => {
+  const preview = input.activate === false;
+  const read = preview ? fn => withReadOnlyWorkDb(opts.dbPath, fn)
+    : fn => withWorkDb({ create: false, dbPath: opts.dbPath }, fn);
+  return read((db) => {
     if (!db) {
       return envelope({ ok: false, code: 'NO_STATE', data: { focusChanges: 0, submits: 0 } });
     }
     const sessionKey = input.sessionKey ? String(input.sessionKey).trim() : '';
     const explicitTaskId = input.taskId ? String(input.taskId).trim() : '';
 
+    const key = scopedKey(input);
+    const scoped = Boolean(input.workspace || input.workspaceKey);
+    if (!key) return envelope({ ok: false, code: 'WORKSPACE_MISMATCH' });
     let targetId = explicitTaskId;
     if (!targetId && sessionKey) {
       const f = db.prepare('SELECT task_id FROM session_focus WHERE session_key = ?').get(sessionKey);
-      if (f) targetId = f.task_id;
+      if (f && (!scoped || db.prepare('SELECT 1 FROM tasks WHERE task_id=? AND workspace_key=?').get(f.task_id, key))) {
+        targetId = f.task_id;
+      }
     }
     if (!targetId) {
       // 缺少会话键和句柄时，检查是否存在唯一未完成任务；多个任务必须要求用户选择，禁止猜焦点
       const activeRows = db.prepare(`
         SELECT task_id, title, state, cursor_json, updated_at
-        FROM tasks WHERE state IN ('active', 'paused', 'waiting', 'blocked')
+        FROM tasks WHERE workspace_key = ? AND state IN ('active', 'paused', 'waiting', 'blocked')
         ORDER BY updated_at DESC
-      `).all();
+      `).all(key);
       if (activeRows.length !== 1) {
         return envelope({
           ok: false,
@@ -697,7 +634,7 @@ export function resumeTask(input = {}, opts = {}) {
     }
 
     const row = db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(targetId);
-    if (!row) {
+    if (!row || (scoped && row.workspace_key !== key)) {
       return envelope({ ok: false, code: 'TASK_NOT_FOUND', data: { taskId: targetId, focusChanges: 0, submits: 0 } });
     }
     if (input.expectedRevision !== undefined && row.revision !== Number(input.expectedRevision)) {
@@ -710,22 +647,23 @@ export function resumeTask(input = {}, opts = {}) {
 
     let task = hydrateTask(db, row);
     const reconcile = !db.readOnlyNewerSchema
-      ? reconcileTaskInternal(db, task, {
+      ? reconcileTask(task, {
           currentDigests: input.currentDigests || null,
           receipts: input.receipts || null,
           workspaceRoot: input.workspace || null,
         })
       : {
-          recheck: [], reuse: [], missing: [], retrieved: [], uncertain: [], active: [],
+          recheck: [], reuse: [], missing: [], retrieved: [], uncertain: [], active: [], unknown: [], needsReview: true,
           readOnlyReconcile: true, overwrites: 0, submits: 0, resubmits: 0,
         };
 
-    if (!db.readOnlyNewerSchema && !TERMINAL_STATES.has(row.state)) {
-      if (row.state === 'paused' && input.activate !== false) {
+    const canActivate = !preview && !reconcile.needsReview && !db.readOnlyNewerSchema && !TERMINAL_STATES.has(row.state);
+    if (canActivate) {
+      if (['paused', 'waiting'].includes(row.state) && !reconcile.active.length) {
         db.prepare("UPDATE tasks SET state = 'active', revision = revision + 1, updated_at = ? WHERE task_id = ?")
           .run(nowMs(), targetId);
       }
-      if (sessionKey && input.activate !== false) {
+      if (sessionKey) {
         setFocus(db, sessionKey, targetId);
       }
     }
@@ -733,13 +671,14 @@ export function resumeTask(input = {}, opts = {}) {
 
     const overallJobState = reconcile.uncertain.length > 0
       ? 'uncertain'
-      : (reconcile.active.length > 0 ? 'waiting' : task.state);
+      : reconcile.needsReview ? 'blocked' : (reconcile.active.length > 0 ? 'waiting' : task.state);
 
     return envelope({
       ok: true,
       code: 'OK',
       data: {
-        focus: task.taskId,
+        focus: canActivate ? task.taskId : null,
+        preview, candidateTaskId: task.taskId,
         task,
         state: overallJobState,
         cursor: task.cursor,
@@ -783,17 +722,21 @@ export function buildShortHandoff(input = {}, opts = {}) {
   const res = inspectTask(input, opts);
   if (!res.ok) return res;
   const t = res.data.task;
-  const oneLine = `${t.title || t.taskId} [${t.state}] · 位置=${JSON.stringify(t.cursor || {})} · 下一步=${t.next || '待定'}`;
+  const oneLine = `${t.title || t.taskId} [${t.state}] · 位置=${JSON.stringify(redactObject(t.cursor || {}))} · 下一步=${t.next || '待定'}`;
   return envelope({
     ok: true,
     code: 'OK',
     data: {
       taskId: t.taskId,
       oneLine: redactText(oneLine),
-      cursor: t.cursor,
+      cursor: redactObject(t.cursor),
       next: t.next,
       unresolved: t.unresolved,
-      pendingJobs: t.jobRefs.filter((j) => !['retrieved', 'completed', 'failed'].includes(j.state)),
+      revision: t.revision,
+      updatedAt: t.updatedAt,
+      constraints: t.constraints,
+      evidence: t.evidence.map(({ ref, digest }) => ({ ref: redactText(ref), digest })),
+      pendingJobs: reconcileTask(t).jobs.filter(j => !['retrieved', 'validated', 'adopted', 'discarded', 'failed', 'cancelled'].includes(j.state)),
       note: '短交接用于新会话恢复；未声称已自动清空既有对话历史',
     },
   });
@@ -824,7 +767,7 @@ export function purgeExpiredTasks({
       for (const c of candidates) {
         const pendingJob = db.prepare(`
           SELECT 1 FROM task_job_refs
-          WHERE task_id = ? AND state IN ('submit_intent', 'submitted', 'running', 'queued', 'uncertain')
+          WHERE task_id = ? AND state IN ('submit_intent', 'submitted', 'running', 'queued', 'uncertain', 'unknown', 'completed')
           LIMIT 1
         `).get(c.task_id);
         if (pendingJob) continue;
@@ -881,6 +824,9 @@ export function handleTaskCommand(action, payload = {}, opts = {}) {
     case 'pause': return pauseTask(payload, opts);
     case 'finish': return finishTask(payload, opts);
     case 'resume': return resumeTask(payload, opts);
+    case 'preview': return resumeTask({
+      ...payload, activate: false, workspace: payload.workspace || (payload.workspaceKey ? undefined : process.cwd()),
+    }, opts);
     case 'reconcile': return resumeTask({ ...payload, activate: false }, opts);
     case 'inspect': return inspectTask(payload, opts);
     case 'list': return listTasks(payload, opts);

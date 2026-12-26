@@ -1,6 +1,6 @@
 ---
 name: agy-workflow
-description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复（①）、Codex 原设计者复验本地证据回映（②）、五层更新生效检查（③）、有范围与有效期的偏好管理（⑤）、模型与工具实际调用追踪（⑦）。当用户说「先暂停这个去看另一个」「继续原来的任务」「更新生效了吗」「为什么没用上」「这次别弹窗」「以后这个项目默认…」「刚才到底用了哪个模型/问了几次」时启用。
+description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复（①）、Codex 原设计者复验本地证据回映（②）、五层更新生效检查（③）、有范围与有效期的偏好管理（⑤）、模型与工具实际调用追踪（⑦）。当用户说「现在有哪些事等我」「查看本项目进度」「先暂停这个去看另一个」「继续原来的任务」「更新生效了吗」「为什么没用上」「这次别弹窗」「以后这个项目默认…」「刚才到底用了哪个模型/问了几次」时启用。
 ---
 
 # agy-workflow（公共工作流入口）
@@ -13,6 +13,8 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 
 | 用户说 | 执行命令 |
 |---|---|
+| “现在有哪些事等我 / 查看本项目进度” | `node ~/.gemini/config/scripts/agy-work.mjs snapshot show --workspace "<授权工作目录>"`；只展示 data.summary，注明上次记录时间。无记录不代表外部没运行。 |
+| “先看能不能继续，不要切换” | `task preview --stdin` 传 workspace、taskId。reconcile.unknown/missing/recheck 有值先补查，不自动覆盖。 |
 | “记录进度 / 开始追踪这个任务” | `$json \| node ~/.gemini/config/scripts/agy-work.mjs task start --stdin` |
 | “先暂停这个，帮我看另一个问题” | 先 `task update` 记当前位置，再 `task branch --stdin` 建子任务并保留原任务（后台已提交作业可能仍在跑） |
 | “处理完了，继续原来的任务” | `task finish --stdin`（仅回传简短结论，不灌回调试日志）→ 再按文件摘要与在途作业对账恢复 |
@@ -22,6 +24,11 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 | “为什么这次这么做 / 撤销刚才的偏好” | `prefs explain --stdin` / `prefs reset --stdin` / `prefs undo --stdin` |
 | “把 Codex 复验结果和本地证据对一下” | `review plan --stdin` / `review collect --stdin` / `review verify --stdin`（缺真实证据的 `pass` 强降 `insufficient`） |
 | “刚才到底问了几次？哪步最慢？” | `trace show --stdin` / `trace summary --stdin`（`qc.mismatch > 0` 时禁用提速/省额宣称） |
+
+## 状态和复验
+- 只问用法时仅解释。切换前保存关键相对路径和本次 SHA-256 到 evidence，位置放 cursor，约束放 constraints。新对话先限定 workspace，再比对实际文件。blocked 或 uncertain 不得直接继续写。
+- 外部 completed 仍待取回。真正读到后用 task update 保存 jobRefs 的 backend、jobId、state=retrieved、payload.resultDigest（结果 SHA-256），不要传正文。预览或对账不会替你存回执。
+- review plan 每项用 targetRef 绑定工作区内相对文件；verify 必须核对 data.overall 和 unresolved。没有匹配版本的本地回执只报证据不足，不能把 ok 当通过。原始回执由测试程序生成，不能让模型自行填通过。
 
 ## 偏好读取与调用追踪约定
 1. **按需读取偏好（零冷启动开销）**：在开始多步任务、切换任务或执行可能涉及前台窗口/弹出提示的操作前，按需调用 `prefs explain` 核对 `ui.noFocus` / `ui.noPopup` / `project.layout` / `report.detail`；普通短问答不强行启库。

@@ -13,7 +13,7 @@ foreach ($p in 'core', 'full') {
     foreach ($sf in 'diagnose.ps1', 'agy-energy.ps1', 'agy-resume.mjs', 'agy-work.mjs', 'agy-brief.mjs', 'agy-run.ps1', 'agy-map.mjs', 'agy-read.mjs', 'agy-health.mjs', 'page-qa.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
         Assert-True (Test-Path "$d/$p/scripts/$sf") "missing script $sf in $p"
     }
-    foreach ($wf in 'redact.mjs', 'db.mjs', 'tasks.mjs', 'prefs.mjs', 'trace.mjs', 'review.mjs', 'build-id.mjs', 'verify.mjs') {
+    foreach ($wf in 'redact.mjs', 'db.mjs', 'tasks.mjs', 'prefs.mjs', 'trace.mjs', 'review.mjs', 'build-id.mjs', 'verify.mjs', 'evidence.mjs', 'reconcile.mjs', 'snapshot.mjs') {
         Assert-True (Test-Path "$d/$p/scripts/work/$wf") "missing work script $wf in $p"
     }
     Assert-True (Test-Path "$d/$p/skills/agy-workflow/SKILL.md") "missing agy-workflow skill in $p"
@@ -288,5 +288,5 @@ if ($LASTEXITCODE) { throw 'model policy tests failed' }
 node --test tests/codex-bridge.mjs
 if ($LASTEXITCODE) { throw 'codex-bridge tests failed' }
 
-node --test tests/seven-upgrades.mjs
+node --test tests/seven-upgrades.mjs tests/work-foundation.mjs
 if ($LASTEXITCODE) { throw 'seven-upgrades tests failed' }

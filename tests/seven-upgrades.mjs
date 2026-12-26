@@ -158,7 +158,8 @@ specTest('U1-02', (t) => {
     receipts: { G1: { state: 'completed' } },
   }, { dbPath });
   assert.equal(fin.data.focus, 'T1');
-  assert.equal(fin.data.retrieved, 'G1');
+  assert.deepEqual(fin.data.reconcile.completed, ['G1']);
+  assert.deepEqual(fin.data.retrieved, []);
   assert.equal(fin.data.submits, 0);
 });
 
@@ -361,7 +362,7 @@ specTest('U2-04', (t) => {
     ],
     starts: 1,
   }, { dbPath });
-  assert.equal(verified.data.verdicts.R1, 'pass');
+  assert.equal(verified.data.verdicts.R1, 'insufficient');
   assert.equal(verified.data.verdicts.R2, 'insufficient');
   assert.equal(verified.data.starts, 1);
 });
@@ -760,7 +761,7 @@ test('链路甲：课程任务 -> 派单未知 -> 排障插曲 -> 原设计者�
     localEvidence: [{ id: 'E1', kind: 'ledger', verified: true }],
     checks: [{ id: 'R1', verdict: 'pass', evidence: ['E1'] }],
   }, { dbPath });
-  assert.equal(v.data.verdicts.R1, 'pass');
+  assert.equal(v.data.verdicts.R1, 'insufficient');
   const fin = finishTask({ taskId: 'T-dbg', sessionKey: 'S1', conclusion: '已核对无重发' }, { dbPath });
   assert.equal(fin.data.focus, 'T-course');
   assert.equal(fin.data.reconcile.uncertain.includes('G-unknown'), true);

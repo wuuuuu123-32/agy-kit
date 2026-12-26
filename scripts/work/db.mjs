@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 export const CURRENT_SCHEMA_VERSION = 1;
@@ -259,4 +260,39 @@ export function ensureWritableDb(db) {
   if (!db) return { ok: false, code: 'DB_UNAVAILABLE' };
   if (db.readOnlyNewerSchema) return { ok: false, code: 'SCHEMA_NEWER_READONLY' };
   return { ok: true };
+}
+
+// 快照与复核查询专用。不要在这里初始化、升级、改变日志模式或清理数据。
+export function withReadOnlyWorkDb(dbPath, fn) {
+  const file = resolveWorkDbPath(dbPath);
+  try { fs.statSync(file); } catch (err) {
+    if (err.code === 'ENOENT') return fn(null);
+    throw err;
+  }
+  // 普通只读连接也会给已关闭的 WAL 库创建 -wal/-shm。仅在确认静止时使用不可变读，
+  // 查询后再次检查文件身份及写入活动。活跃库须用正常读事务，不能忽略尚未合并的 WAL。
+  const wal = file + '-wal', shm = file + '-shm', journal = file + '-journal';
+  const stat = () => {
+    const info = fs.statSync(file, { bigint: true });
+    return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+  };
+  const before = stat();
+  const idle = !fs.existsSync(wal) && !fs.existsSync(shm);
+  if (fs.existsSync(journal) || (!idle && !(fs.existsSync(wal) && fs.existsSync(shm)))) {
+    throw new Error('工作库处于切换状态');
+  }
+  const source = idle ? pathToFileURL(file).href + '?immutable=1' : file;
+  const db = new DatabaseSync(source, { readOnly: true });
+  try {
+    db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;');
+    const version = db.prepare("SELECT value FROM meta WHERE key = 'schemaVersion'").get();
+    if (Number(version?.value) !== CURRENT_SCHEMA_VERSION) {
+      throw Object.assign(new Error('不兼容的工作库版本'), { code: 'SCHEMA_UNSUPPORTED' });
+    }
+    const result = fn(db);
+    if (idle && (before !== stat() || [wal, shm, journal].some(name => fs.existsSync(name)))) {
+      throw new Error('读取期间工作库已变化');
+    }
+    return result;
+  } finally { db.close(); }
 }
