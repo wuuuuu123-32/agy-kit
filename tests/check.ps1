@@ -76,7 +76,7 @@ node --test tests/v1932-thinking-and-timeline.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v1932 thinking and timeline tests failed'
 node --test tests/v194-desktop-relay.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v194 desktop relay tests failed'
-node --test tests/relay-watch.mjs tests/relay-host.mjs tests/relay-m1.mjs tests/relay-m2.mjs tests/relay-m3.mjs tests/relay-m4.mjs tests/relay-r2.mjs
+node --test tests/relay-watch.mjs tests/relay-host.mjs tests/relay-continue.mjs tests/relay-m1.mjs tests/relay-m2.mjs tests/relay-m3.mjs tests/relay-m4.mjs tests/relay-r2.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'relay watch failed'
 'PASS install core/full + scripts + selected'
 

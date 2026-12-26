@@ -875,7 +875,7 @@ function guardHostedPlan(opts, spec = null) {
 
 function buildDaemonCommand(jobsAbs, rootAbs, workAbs) {
   const hostScript = join(__dirname, 'relay-host.mjs');
-  return `node "${hostScript}" serve "${jobsAbs}" "${rootAbs}" "${workAbs}"`;
+  return `node "${hostScript}" serve "${jobsAbs}" "${rootAbs}" "${workAbs}" --auto-continue`;
 }
 
 function clampHostReceipt(res) {
@@ -1094,10 +1094,11 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
       case 'check-continue': {
         if (!id) throw new Error('missing_job_id');
         if (opts.liveProbe) {
-          const prefs = readTrustedPreferences({ workDbPath: process.env.AGY_WORK_DB || '' });
+          const prefs = readTrustedPreferences({ workDbPath: process.env.AGY_WORK_DB || '', overrides: { autoAllowed: true } });
           const res = await hostCheckContinue(sc, id, {
-            probe: ({ job, round, binding }) => probeLiveGeminiWindow({
-              job, round, binding, accountHash: sc.account, prefs,
+            allowAuto: true,
+            probe: ({ job, round, binding, sessionMeta }) => probeLiveGeminiWindow({
+              job, round, binding, sessionMeta, prefs, observerHealthy: true, remainingConfirmed: false,
             }).evidence,
           });
           return clampHostReceipt({ ...res, probeMode: 'live_readonly_shadow' });

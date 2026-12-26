@@ -174,6 +174,7 @@ export function journal(file,job,{readOnly=false,clock=Date.now,namespace='local
           endAt: null,
           continuedAt: null,
           resumedFromSleepAt: null,
+          sessionMeta: null,
           progress: null,
           intent: null,
           ticket: null,
@@ -201,6 +202,27 @@ export function journal(file,job,{readOnly=false,clock=Date.now,namespace='local
         else if(kind==='sent'&&!s.sentAt){
           s.sentAt=t;
           if(typeof opts.binding === 'string' && opts.binding) s.binding = opts.binding;
+          if(opts.sessionMeta && typeof opts.sessionMeta === 'object'){
+            const sm = opts.sessionMeta;
+            const clean = {};
+            if(typeof sm.windowId === 'string' && /^\d+$/.test(sm.windowId)) clean.windowId = sm.windowId;
+            if(Number.isSafeInteger(sm.pid) && sm.pid > 0) clean.pid = sm.pid;
+            if(typeof sm.appInstance === 'string' && /^[\d:]{1,40}$/.test(sm.appInstance)) clean.appInstance = sm.appInstance;
+            if(typeof sm.conversationHash === 'string' && /^[a-f0-9]{64}$/i.test(sm.conversationHash)) clean.conversationHash = sm.conversationHash.toLowerCase();
+            if(typeof sm.accountUiHash === 'string' && /^[a-f0-9]{64}$/i.test(sm.accountUiHash)) clean.accountUiHash = sm.accountUiHash.toLowerCase();
+            if(typeof sm.rootChip === 'string' && /^agy-desktop-[a-z0-9_-]{4,}$/i.test(sm.rootChip)) clean.rootChip = sm.rootChip;
+            if(Object.keys(clean).length > 0) s.sessionMeta = clean;
+          }
+        }
+        else if(kind==='session_meta'&&s.sentAt&&!s.sessionMeta?.conversationHash){
+          if(opts.sessionMeta && typeof opts.sessionMeta.conversationHash === 'string' && /^[a-f0-9]{64}$/i.test(opts.sessionMeta.conversationHash)){
+            const cur = s.sessionMeta && typeof s.sessionMeta === 'object' ? {...s.sessionMeta} : {};
+            cur.conversationHash = opts.sessionMeta.conversationHash.toLowerCase();
+            if(typeof opts.sessionMeta.accountUiHash === 'string' && /^[a-f0-9]{64}$/i.test(opts.sessionMeta.accountUiHash)) {
+              cur.accountUiHash = opts.sessionMeta.accountUiHash.toLowerCase();
+            }
+            s.sessionMeta = cur;
+          } else return null;
         }
         else if(kind==='ended'&&s.sentAt&&!s.endAt){
           // 若请求显式标记未绑定全局信号，或会话已绑定且信号绑定不匹配，一律拒收

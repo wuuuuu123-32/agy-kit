@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { continueOnce, eligible } from './relay-policy.mjs';
 
 const ALLOWED_LITERAL = '继续';
-const EXPLICIT_DISCONNECT_RE = /(?:连接已中断|网络已断开|生成已中断|请求超时|连接失败|Something went wrong|Connection lost|Network error|Request timed out|Interrupted)/i;
+const EXPLICIT_DISCONNECT_RE = /(?:连接已中断|连接中断|网络已断开|网络连接已断开|生成已中断|回答已中断|出现错误|出了点问题|请求超时|连接失败|无法连接|已停止生成|retry_button_visible|Something went wrong|Connection lost|Network error|Request timed out|Interrupted|stopped generating|Unable to connect)/i;
 
 /**
  * 纯只读会话观测解析器：严格把「权限开关」与「真实窗口/会话观测」解耦。

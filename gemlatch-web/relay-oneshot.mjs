@@ -147,7 +147,11 @@ export async function submitAndWait({
     if (reply?.confirmedJob !== job || reply?.binding !== binding || reply?.newTurn !== true) {
       return hold(job, 'send_unknown');
     }
-    host.control(sc, job, 'sent', binding);
+    if (reply.sessionMeta && typeof reply.sessionMeta === 'object') {
+      host.control(sc, job, 'sent', binding, reply.sessionMeta);
+    } else {
+      host.control(sc, job, 'sent', binding);
+    }
   } catch {
     return hold(job, 'send_unknown');
   }

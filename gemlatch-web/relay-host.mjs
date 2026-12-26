@@ -10,8 +10,9 @@ import {locations,load,scanAsync} from './relay-scan.mjs';
 import {journal,summary} from './relay-journal.mjs';
 import {compile} from './relay-brief.mjs';
 import {prepareDesktopRelayJob,collectDesktopRelayJob} from './desktop-relay.mjs';
-import {readTrustedPreferences,evaluateShadowContinue} from './relay-ui.mjs';
+import {readTrustedPreferences,evaluateShadowContinue,executeRestrictedContinue} from './relay-ui.mjs';
 import {resolveTrustedAccountHash} from './relay-account.mjs';
+import {probeLiveGeminiWindow,createLocalContinueTransport} from './relay-win-ui.mjs';
 
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const norm=p=>path.resolve(p).replaceAll('\\','/').toLowerCase();
@@ -50,11 +51,17 @@ function registry(sc,mode='read'){
   dbFile(sc.file);
   check(mode==='init'||fs.existsSync(sc.file),'host_not_started');
   const db=new DatabaseSync(sc.file,{readOnly:mode==='read',timeout:2500});
-  if(mode==='init') db.exec(
-    'CREATE TABLE IF NOT EXISTS host(id INTEGER PRIMARY KEY,owner TEXT,pid INTEGER,born INTEGER,beat INTEGER);'+
-    'CREATE TABLE IF NOT EXISTS jobs(job TEXT PRIMARY KEY,round TEXT,until_ms INTEGER,phase TEXT,owner TEXT,last_ok INTEGER,error TEXT);'+
-    'CREATE TABLE IF NOT EXISTS host_events(id INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER,kind TEXT,owner TEXT,pid INTEGER,ppid INTEGER,proc_born INTEGER,reason TEXT,last_scan_at INTEGER);'+
-    'CREATE TABLE IF NOT EXISTS jobs_history(id INTEGER PRIMARY KEY AUTOINCREMENT,job TEXT,round TEXT,phase TEXT,archived_at INTEGER,reason TEXT);');
+  if(mode==='init') {
+    db.exec(
+      'CREATE TABLE IF NOT EXISTS host(id INTEGER PRIMARY KEY,owner TEXT,pid INTEGER,born INTEGER,beat INTEGER);'+
+      'CREATE TABLE IF NOT EXISTS jobs(job TEXT PRIMARY KEY,round TEXT,until_ms INTEGER,phase TEXT,owner TEXT,last_ok INTEGER,error TEXT,auto_continue_status TEXT,auto_continue_at INTEGER);'+
+      'CREATE TABLE IF NOT EXISTS host_events(id INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER,kind TEXT,owner TEXT,pid INTEGER,ppid INTEGER,proc_born INTEGER,reason TEXT,last_scan_at INTEGER);'+
+      'CREATE TABLE IF NOT EXISTS jobs_history(id INTEGER PRIMARY KEY AUTOINCREMENT,job TEXT,round TEXT,phase TEXT,archived_at INTEGER,reason TEXT);');
+    // 兼容迁移旧版 jobs 表
+    const cols=new Set(db.prepare('PRAGMA table_info(jobs)').all().map(c=>c.name));
+    if(!cols.has('auto_continue_status'))db.exec('ALTER TABLE jobs ADD COLUMN auto_continue_status TEXT');
+    if(!cols.has('auto_continue_at'))db.exec('ALTER TABLE jobs ADD COLUMN auto_continue_at INTEGER');
+  }
   return db;
 }
 function recordHostEvent(db,kind,owner,procBorn,reason=null,lastScanAt=null){
@@ -77,7 +84,7 @@ function instrument(db,owner,id,phase,error=null){
 }
 
 // Async IO is outside transactions. Host fencing complements the per-job lease.
-async function tick(sc,db,h,row){
+async function tick(sc,db,h,row,autoOpts={}){
   const {job:id,round}=row;
   const {loc,m}=scopedJob(sc,id,round);
   if(m.status==='verified'||m.relay_cleaned){instrument(db,h,id,'collected');return;}
@@ -108,23 +115,104 @@ async function tick(sc,db,h,row){
     const next=j.sample(h,s.rev,sample);
     if(!next)return; // concurrent control event: re-read next tick
     instrument(db,h,id,next.owner?'observing':next.state);
+
+    // 可选受限断联自动续跑（默认关闭，仅在显式 --auto-continue 时启用；同一串行 tick 内执行，零 rev 冲突）
+    if(autoOpts.autoContinue&&next.owner&&next.sentAt&&next.binding&&next.sessionMeta){
+      const readPrefs=autoOpts.prefsReader||(()=>readTrustedPreferences({workDbPath:process.env.AGY_WORK_DB||'',overrides:{autoAllowed:true}}));
+      const prefs=readPrefs();
+      // 延迟补绑 conversationHash：Gemini Desktop 有时在发单 >4 秒后才更新 /app/<chat_id> URL
+      if(!next.sessionMeta.conversationHash&&!autoOpts.probeFactory&&!prefs.quietOn&&!prefs.noFocus&&!prefs.noPopup&&prefs.autoAllowed===true){
+        const lastBindMap=autoOpts.lastProbeAt;
+        const lastTry=lastBindMap?.get('bind:'+id)||0;
+        if(Date.now()-lastTry>=4000){
+          lastBindMap?.set('bind:'+id,Date.now());
+          try{
+            const bp=probeLiveGeminiWindow({job:id,round:next.round,binding:next.binding,sessionMeta:next.sessionMeta,prefs});
+            const sameWin=bp?.raw?.ok&&String(bp.raw.windowId)===String(next.sessionMeta.windowId)&&bp.raw.hasJobIdInDom===true;
+            const sameAcct=!next.sessionMeta.accountUiHash||bp.raw.accountUiHash===next.sessionMeta.accountUiHash;
+            if(sameWin&&sameAcct&&bp.raw.conversationHash){
+              const updated=j.signal('session_meta',round,{sessionMeta:{conversationHash:bp.raw.conversationHash,accountUiHash:bp.raw.accountUiHash}});
+              if(updated)next.sessionMeta=updated.sessionMeta;
+            }
+          }catch{}
+        }
+      }
+      if(next.sessionMeta.conversationHash&&next.ok>=1&&next.ok===next.total-1&&next.onlyLast&&!next.intent&&!next.writing){
+        if(prefs.quietOn||prefs.noFocus||prefs.noPopup||prefs.autoAllowed!==true){
+          if(next.state==='check_stall'){
+            db.prepare("UPDATE jobs SET auto_continue_status='held',auto_continue_at=? WHERE job=?").run(Date.now(),id);
+          }
+          return;
+        }
+        // 快速断联感知：距上次进展/发送 >=20s 且尚未收到 ended，每 15s 只读探测一次
+        const lastRef=Math.max(next.sentAt||0,next.progress||0,next.resumedFromSleepAt||0);
+        const lastProbeMap=autoOpts.lastProbeAt;
+        const lastProbe=lastProbeMap?.get(id)||0;
+        const probeFn=autoOpts.probeFactory
+          ?autoOpts.probeFactory(next,prefs)
+          :(()=>{
+              let prevDigest='';
+              return async()=>{
+                const r=probeLiveGeminiWindow({
+                  job:id,round:next.round,binding:next.binding,sessionMeta:next.sessionMeta,
+                  prefs,observerHealthy:true,remainingConfirmed:true,prevDomDigest:prevDigest,
+                });
+                prevDigest=r.domTextDigest||'';
+                return r.evidence;
+              };
+            })();
+        if(!next.endAt&&Date.now()-lastRef>=20000&&Date.now()-lastProbe>=15000){
+          lastProbeMap?.set(id,Date.now());
+          try{
+            const ev=await probeFn();
+            if(ev&&ev.sameAccount&&ev.sameWindow&&ev.sameConversation&&ev.notGenerating&&ev.explicitDisconnect&&ev.unlocked){
+              j.signal('ended',round,{binding:next.binding,scoped:true});
+              recordHostEvent(db,'disconnect_detected',h,autoOpts.procBorn,null,Date.now());
+            }
+          }catch{}
+        }
+        // 真正执行一次性受限续跑：必须已进入 check_stall 且尚未尝试过
+        if(next.state==='check_stall'&&row.auto_continue_status!=='held'&&row.auto_continue_status!=='accepted'&&row.auto_continue_status!=='unknown'){
+          db.prepare("UPDATE jobs SET auto_continue_status='probing',auto_continue_at=? WHERE job=?").run(Date.now(),id);
+          const transport=autoOpts.transportFactory
+            ?autoOpts.transportFactory(next)
+            :createLocalContinueTransport({sessionMeta:next.sessionMeta,job:id});
+          const runRes=await executeRestrictedContinue({
+            journal:j,owner:h,
+            trustedHost:{binding:next.binding,prefs},
+            probe:probeFn,
+            transport,
+            liveUiAllowed:true,
+            ...(autoOpts.continueDelay?{delay:autoOpts.continueDelay}:{}),
+          });
+          const outcome=String(runRes?.result||'hold');
+          const st=outcome==='accepted'?'accepted':(outcome==='unknown'?'unknown':'held');
+          db.prepare('UPDATE jobs SET auto_continue_status=?,auto_continue_at=? WHERE job=?').run(st,Date.now(),id);
+          recordHostEvent(db,'auto_continue_'+st,h,autoOpts.procBorn,outcome,Date.now());
+          if(st==='accepted'){
+            instrument(db,h,id,'observing');
+          }
+        }
+      }
+    }
   }catch(e){j.release(h,'observer_error');throw e;}
   finally{j.close();}
 }
 
-export async function serve(sc,{signal,onReady=()=>{}}={}){
-  const db=registry(sc,'init'), owner=randomUUID(), pending=new Map();
+export async function serve(sc,{signal,onReady=()=>{},autoContinue=false,probeFactory=null,transportFactory=null,prefsReader=null,continueDelay=null}={}){
+  const db=registry(sc,'init'), owner=randomUUID(), pending=new Map(), lastProbeAt=new Map();
   const now=Date.now();
   let lastScanAt=null;
   let exitReason='aborted';
   let claimedHost=false;
+  const autoOpts={autoContinue:Boolean(autoContinue),probeFactory,transportFactory,prefsReader,continueDelay,lastProbeAt,procBorn:now};
   try{
     const claimed=db.prepare('INSERT INTO host(id,owner,pid,born,beat) VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,pid=excluded.pid,born=excluded.born,beat=excluded.beat WHERE host.owner IS NULL OR host.beat<=?')
       .run(owner,process.pid,now,now,now-ttl);
     check(claimed.changes===1,'host_busy');
     claimedHost=true;
-    recordHostEvent(db,'host_ready',owner,now,null,null);
-    onReady({ok:true,state:'host_ready',pid:process.pid});
+    recordHostEvent(db,'host_ready',owner,now,autoContinue?'auto_continue_on':null,null);
+    onReady({ok:true,state:'host_ready',pid:process.pid,autoContinue:Boolean(autoContinue)});
     let beat=now;
     while(!signal?.aborted){
       const t=Date.now();
@@ -142,7 +230,7 @@ export async function serve(sc,{signal,onReady=()=>{}}={}){
       for(const row of rows){
         if(pending.has(row.job))continue;
         lastScanAt=Date.now();
-        const p=tick(sc,db,owner,row)
+        const p=tick(sc,db,owner,row,autoOpts)
           .catch(e=>instrument(db,owner,row.job,'observer_error',briefError(e)))
           .finally(()=>pending.delete(row.job));
         pending.set(row.job,p);
@@ -218,6 +306,7 @@ export function status(sc,id){
       total:m.units.length,files:s?.files??0,formatOk:s?.ok??0,failed:s?.failed??0,
       rev:s?.rev??0,beat:s?.beat??null,progress:s?.progress??null,
       sent:!!s?.sentAt,bound:!!s?.binding,intent:s?.intent??null,
+      autoContinueStatus:row.auto_continue_status??null,autoContinueAt:row.auto_continue_at??null,
       error:row.error||null,contentVerified:false};
   }finally{db.close();}
 }
@@ -266,7 +355,7 @@ export async function plan(sc,spec,opts={}) {
   }catch{return {ok:false,job:r.job_id,state:'check_registration',neverRedispatch:true};}
 }
 
-export function control(sc,id,kind,binding) {
+export function control(sc,id,kind,binding,sessionMeta=null) {
   const s=status(sc,id);
   const db=registry(sc,kind==='stop'?'write':'read');
   try{
@@ -287,7 +376,7 @@ export function control(sc,id,kind,binding) {
         if(kind!=='stop')check(prior?.owner===query(db)?.owner&&prior?.round===round,'not_active');
         if(kind==='ended')check(prior.binding&&binding===prior.binding,'binding_mismatch');
         if(kind==='sent')check(!prior.binding||prior.binding===binding,'binding_mismatch');
-        const change=j.signal(kind,round,{binding,scoped:true});
+        const change=j.signal(kind,round,{binding,sessionMeta:kind==='sent'?sessionMeta:null,scoped:true});
         check(change||kind==='stop','signal_rejected');
       }finally{j.close();}
     }else check(kind==='stop','not_active');
@@ -301,9 +390,11 @@ export async function waitResult(sc,id,ms=1800000) {
   let down=0;
   do {
     const s=status(sc,id);
-    if(!rowActive({phase:s.phase})||['format_ready','collected','stopped','invalid',
+    // 若宿主正在对 check_stall 进行一次性受限续跑探测（<=25s），等待结果而不是提前返回
+    const probingContinue=s.state==='check_stall'&&s.autoContinueStatus==='probing'&&s.autoContinueAt&&(Date.now()-s.autoContinueAt<25000);
+    if(!probingContinue&&(!rowActive({phase:s.phase})||['format_ready','collected','stopped','invalid',
       'needs_review','observer_error','send_unknown','check_stall','partial_file',
-      'resume_unresolved','clock_skew'].includes(s.state))return s;
+      'resume_unresolved','clock_skew'].includes(s.state)))return s;
     if(!s.managed){
       down||=Date.now();
       if(Date.now()-down>=75000)return {...s,ok:false,reason:'monitor_lost',neverRedispatch:true};
@@ -315,7 +406,9 @@ export async function waitResult(sc,id,ms=1800000) {
 
 export async function collect(sc,id){
   const s=status(sc,id);
-  check(s.state==='format_ready'&&s.phase==='format_ready'&&!s.intent,'not_ready');
+  // 允许从未决为 null 或已完成一次性续跑（intent === 'accepted'）且格式全过的任务显式收取；
+  // 仍严禁收取 reserved / unknown 未决发送。
+  check(s.state==='format_ready'&&s.phase==='format_ready'&&(!s.intent||s.intent==='accepted'),'not_ready');
   const {loc,m,round}=scopedJob(sc,id);
   const j=journal(loc.db,id,{readOnly:true});
   let snap;
@@ -423,28 +516,34 @@ export function ackOutbox(sc,id,dedupeKey){
   try{return {ok:jr.ackOutbox(dedupeKey),job:id,acked:true};}finally{jr.close();}
 }
 
-export async function checkContinue(sc,id,{workDbPath='',trustedHost=null,probe=null,delay}={}){
+export async function checkContinue(sc,id,{workDbPath='',trustedHost=null,probe=null,delay,allowAuto=false}={}){
   const {loc}=scopedJob(sc,id);
   check(fs.existsSync(loc.db),'unknown_monitor');
   const jr=journal(loc.db,id,{readOnly:true});
   try{
     const snap=jr.read();
-    const prefs=readTrustedPreferences({workDbPath:workDbPath||process.env.AGY_WORK_DB||''});
+    const prefs=readTrustedPreferences({
+      workDbPath:workDbPath||process.env.AGY_WORK_DB||'',
+      ...(allowAuto?{overrides:{autoAllowed:true}}:{}),
+    });
     const hostCtx={prefs,binding:snap?.binding||null,...(trustedHost&&typeof trustedHost==='object'?trustedHost:{})};
-    const res=await evaluateShadowContinue({journal:jr,trustedHost:hostCtx,probe,...(delay?{delay}:{})});
+    const pFn=typeof probe==='function'?()=>probe({job:id,round:snap?.round||'',binding:snap?.binding||null,sessionMeta:snap?.sessionMeta||null,prefs}):null;
+    const res=await evaluateShadowContinue({journal:jr,trustedHost:hostCtx,probe:pFn,...(delay?{delay}:{})});
     return {ok:true,job:id,decision:res.decision,mode:res.mode,probeMode:'readonly_shadow',uiTouched:false,probeCalls:res.probeCalls,failedGates:(res.failedGates||[]).slice(0,8)};
   }finally{jr.close();}
 }
 
 export async function main([action,jobs,root,work,id,arg,more,...extra]) {
-  check(!extra.length,'bad_arguments');
-  const sc=scope(jobs,root,work);
   if(action==='serve'){
-    check(!id,'bad_arguments');
+    const autoFlag=id==='--auto-continue'||process.env.AGY_AUTO_CONTINUE==='1';
+    check(!arg&&!more&&!extra.length&&(!id||id==='--auto-continue'),'bad_arguments');
+    const sc=scope(jobs,root,work);
     const ac=new AbortController();
     for(const name of ['SIGINT','SIGTERM'])process.once(name,()=>ac.abort());
-    return serve(sc,{signal:ac.signal,onReady:s=>console.log(JSON.stringify(s))});
+    return serve(sc,{signal:ac.signal,autoContinue:autoFlag,onReady:s=>console.log(JSON.stringify(s))});
   }
+  check(!extra.length,'bad_arguments');
+  const sc=scope(jobs,root,work);
   if(action==='health')return status(sc);
   if(action==='events')return hostEvents(sc,id===undefined?5:Number(id));
   if(action==='prune')return prune(sc,id===undefined?{}:{maxAgeMs:Number(id)});

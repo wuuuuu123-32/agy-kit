@@ -1,5 +1,6 @@
 // 真实 Gemini Windows App 受限 UIA 适配器（零外部依赖、零剪贴板、零 BringToFront）。
-// 仅支持：只读探针 probe、空任务准备 prepareEmptyTask、固定格式接力触发句投递 deliverBoundTriggerOnce。
+// 仅支持：只读探针 probe、空任务准备 prepareEmptyTask、固定格式接力触发句投递 deliverBoundTriggerOnce、
+// 以及绑定会话后的固定字面量 "继续" 投递 createLocalContinueTransport。
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,22 +38,47 @@ export function probeLiveGeminiWindow({
   job = '',
   round = '',
   binding = '',
-  accountHash = '',
-  expectedWindow = '',
-  expectedConversation = '',
+  sessionMeta = null,
   prefs = null,
   observerHealthy = false,
   remainingConfirmed = false,
+  prevDomDigest = '',
 } = {}) {
-  const raw = runUiaHelper(['-Action', 'probe'], {}, 15000);
+  const args = ['-Action', 'probe'];
+  if (job) args.push('-JobId', String(job));
+  const raw = runUiaHelper(args, {}, 15000);
+  const meta = sessionMeta && typeof sessionMeta === 'object' ? sessionMeta : null;
+  const sameWindow = Boolean(
+    raw?.ok &&
+    meta?.windowId &&
+    String(raw.windowId) === String(meta.windowId) &&
+    (!meta.appInstance || String(raw.appInstance) === String(meta.appInstance))
+  );
+  const sameAccount = Boolean(
+    raw?.ok &&
+    meta?.accountUiHash &&
+    raw.accountUiHash &&
+    String(raw.accountUiHash) === String(meta.accountUiHash)
+  );
+  const sameConversation = Boolean(
+    raw?.ok &&
+    meta?.conversationHash &&
+    raw.conversationHash &&
+    String(raw.conversationHash) === String(meta.conversationHash) &&
+    (!job || raw.hasJobIdInDom === true)
+  );
+  const noNewMessages = prevDomDigest
+    ? Boolean(raw?.ok && raw.domTextDigest && String(raw.domTextDigest) === String(prevDomDigest))
+    : Boolean(raw?.ok);
+
   const evidence = parseBoundSessionEvidence(raw?.ok ? {
-    accountId: '', // 默认 UIA 树不读取账号邮箱/凭据，严禁伪造 sameAccount=true
-    windowId: raw.windowId || '',
-    conversationId: raw.conversationHint || '',
+    accountId: sameAccount ? meta.accountUiHash : '',
+    windowId: sameWindow ? raw.windowId : '',
+    conversationId: sameConversation ? raw.conversationHash : '',
     lastMessageText: raw.lastAssistantText || '',
     draftText: raw.draftEmpty ? '' : (raw.editFound ? 'non_empty' : undefined),
     isGenerating: raw.isGenerating,
-    newMessagesAfterDisconnect: undefined,
+    newMessagesAfterDisconnect: !noNewMessages,
     unlocked: raw.unlocked,
     idleMs: raw.idleMs,
     foregroundHwnd: raw.foregroundHwnd,
@@ -61,13 +87,13 @@ export function probeLiveGeminiWindow({
     round,
     binding,
     prefs,
-    expectedAccount: accountHash,
-    expectedWindow,
-    expectedConversation,
+    expectedAccount: meta?.accountUiHash || '',
+    expectedWindow: meta?.windowId || '',
+    expectedConversation: meta?.conversationHash || '',
     observerHealthy,
     remainingConfirmed,
   });
-  return { raw, evidence };
+  return { raw, evidence, domTextDigest: raw?.domTextDigest || '' };
 }
 
 export function createLocalGeminiUiAdapter({ allowRestore = true, idleThresholdMs = 0 } = {}) {
@@ -92,6 +118,7 @@ export function createLocalGeminiUiAdapter({ allowRestore = true, idleThresholdM
         pid: Number(res.pid) || 0,
         conversation: String(res.conversation || ''),
         appInstance: String(res.appInstance || ''),
+        accountUiHash: String(res.accountUiHash || ''),
         rootChip: String(res.rootChip || ''),
         empty: res.empty === true,
         draftEmpty: res.draftEmpty === true,
@@ -121,7 +148,7 @@ export function createLocalGeminiUiAdapter({ allowRestore = true, idleThresholdM
         '-WindowId', String(pre.window),
         '-ExpectedPid', String(pre.pid || 0),
         '-RootChip', String(pre.rootChip || ''),
-      ], { AGY_RELAY_TRIGGER_B64: b64 }, 25000);
+      ], { AGY_RELAY_TRIGGER_B64: b64 }, 30000);
       return {
         confirmedJob: res?.confirmedNewTurn ? job : '',
         binding,
@@ -130,6 +157,50 @@ export function createLocalGeminiUiAdapter({ allowRestore = true, idleThresholdM
         focusTouched: Boolean(res?.focusTouched),
         beforeForeground: res?.beforeForeground ?? null,
         afterForeground: res?.afterForeground ?? null,
+        sessionMeta: res?.sessionMeta || null,
+      };
+    },
+  };
+}
+
+export function createLocalContinueTransport({ sessionMeta, job = '' } = {}) {
+  const meta = sessionMeta && typeof sessionMeta === 'object' ? sessionMeta : {};
+  return {
+    async confirmStillSafe() {
+      if (!meta.windowId || !meta.conversationHash) return false;
+      const args = ['-Action', 'probe'];
+      if (job) args.push('-JobId', String(job));
+      const cur = runUiaHelper(args, {}, 15000);
+      if (!cur?.ok || cur.minimized || !cur.unlocked) return false;
+      if (String(cur.windowId) !== String(meta.windowId)) return false;
+      if (meta.pid && Number(cur.pid) !== Number(meta.pid)) return false;
+      if (String(cur.conversationHash) !== String(meta.conversationHash)) return false;
+      if (meta.accountUiHash && String(cur.accountUiHash) !== String(meta.accountUiHash)) return false;
+      if (job && cur.hasJobIdInDom !== true) return false;
+      if (meta.rootChip && !(cur.mountedFolders || []).includes(meta.rootChip)) return false;
+      if (cur.isGenerating || cur.hasPendingPermission || !cur.draftEmpty) return false;
+      return true;
+    },
+    async sendLiteralOnce(literal) {
+      if (literal !== '继续') {
+        throw new Error('forbidden_literal_rejected');
+      }
+      const args = [
+        '-Action', 'deliver_continue',
+        '-WindowId', String(meta.windowId || ''),
+        '-ExpectedPid', String(meta.pid || 0),
+        '-ExpectedConversationHash', String(meta.conversationHash || ''),
+        '-ExpectedAccountUiHash', String(meta.accountUiHash || ''),
+        '-RootChip', String(meta.rootChip || ''),
+        '-JobId', String(job || ''),
+      ];
+      const res = runUiaHelper(args, {}, 25000);
+      return {
+        confirmedNewTurn: res?.confirmedNewTurn === true,
+        focusTouched: Boolean(res?.focusTouched),
+        beforeForeground: res?.beforeForeground ?? null,
+        afterForeground: res?.afterForeground ?? null,
+        reason: res?.reason || 'unknown',
       };
     },
   };
