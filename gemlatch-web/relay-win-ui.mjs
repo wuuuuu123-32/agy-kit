@@ -43,9 +43,13 @@ export function probeLiveGeminiWindow({
   observerHealthy = false,
   remainingConfirmed = false,
   prevDomDigest = '',
+  allowRestore = false,
+  silentStall = false,
+  practical = false,
 } = {}) {
   const args = ['-Action', 'probe'];
   if (job) args.push('-JobId', String(job));
+  if (allowRestore) args.push('-AllowRestore');
   const raw = runUiaHelper(args, {}, 15000);
   const meta = sessionMeta && typeof sessionMeta === 'object' ? sessionMeta : null;
   const sameWindow = Boolean(
@@ -54,28 +58,42 @@ export function probeLiveGeminiWindow({
     String(raw.windowId) === String(meta.windowId) &&
     (!meta.appInstance || String(raw.appInstance) === String(meta.appInstance))
   );
-  const sameAccount = Boolean(
-    raw?.ok &&
-    meta?.accountUiHash &&
-    raw.accountUiHash &&
-    String(raw.accountUiHash) === String(meta.accountUiHash)
-  );
-  const sameConversation = Boolean(
-    raw?.ok &&
-    meta?.conversationHash &&
-    raw.conversationHash &&
-    String(raw.conversationHash) === String(meta.conversationHash) &&
-    (!job || raw.hasJobIdInDom === true)
-  );
+  const sameAccount = practical
+    ? Boolean(raw?.ok && (!meta?.accountUiHash || !raw?.accountUiHash || String(raw.accountUiHash) === String(meta.accountUiHash)))
+    : Boolean(
+        raw?.ok &&
+        meta?.accountUiHash &&
+        raw.accountUiHash &&
+        String(raw.accountUiHash) === String(meta.accountUiHash)
+      );
+  const sameConversation = practical
+    ? Boolean(
+        raw?.ok && (
+          (meta?.conversationHash && raw.conversationHash && String(raw.conversationHash) === String(meta.conversationHash)) ||
+          (!meta?.conversationHash && job && raw.hasJobIdInDom === true)
+        )
+      )
+    : Boolean(
+        raw?.ok &&
+        meta?.conversationHash &&
+        raw.conversationHash &&
+        String(raw.conversationHash) === String(meta.conversationHash) &&
+        (!job || raw.hasJobIdInDom === true)
+      );
   const noNewMessages = prevDomDigest
     ? Boolean(raw?.ok && raw.domTextDigest && String(raw.domTextDigest) === String(prevDomDigest))
     : Boolean(raw?.ok);
 
+  const expectedConversationId = meta?.conversationHash || (practical && job && raw?.hasJobIdInDom ? `dom:${job}` : '');
+  const observedConversationId = sameConversation ? (raw.conversationHash || expectedConversationId) : '';
+  const observedAccountId = sameAccount ? (raw?.accountUiHash || meta?.accountUiHash || '') : (raw?.accountUiHash || '');
+
   const evidence = parseBoundSessionEvidence(raw?.ok ? {
-    accountId: sameAccount ? meta.accountUiHash : '',
+    accountId: observedAccountId,
     windowId: sameWindow ? raw.windowId : '',
-    conversationId: sameConversation ? raw.conversationHash : '',
+    conversationId: observedConversationId,
     lastMessageText: raw.lastAssistantText || '',
+    domTextDigest: raw.domTextDigest || '',
     draftText: raw.draftEmpty ? '' : (raw.editFound ? 'non_empty' : undefined),
     isGenerating: raw.isGenerating,
     newMessagesAfterDisconnect: !noNewMessages,
@@ -89,9 +107,12 @@ export function probeLiveGeminiWindow({
     prefs,
     expectedAccount: meta?.accountUiHash || '',
     expectedWindow: meta?.windowId || '',
-    expectedConversation: meta?.conversationHash || '',
+    expectedConversation: expectedConversationId,
     observerHealthy,
     remainingConfirmed,
+    silentStall: Boolean(silentStall),
+    ignoreUserIdle: practical,
+    allowUnobservedAccount: practical,
   });
   return { raw, evidence, domTextDigest: raw?.domTextDigest || '' };
 }
@@ -163,20 +184,29 @@ export function createLocalGeminiUiAdapter({ allowRestore = true, idleThresholdM
   };
 }
 
-export function createLocalContinueTransport({ sessionMeta, job = '' } = {}) {
+export function createLocalContinueTransport({ sessionMeta, job = '', allowRestore = true, practical = true } = {}) {
   const meta = sessionMeta && typeof sessionMeta === 'object' ? sessionMeta : {};
   return {
     async confirmStillSafe() {
-      if (!meta.windowId || !meta.conversationHash) return false;
+      if (!meta.windowId || (!meta.conversationHash && !(practical && job))) return false;
       const args = ['-Action', 'probe'];
       if (job) args.push('-JobId', String(job));
+      if (allowRestore) args.push('-AllowRestore');
       const cur = runUiaHelper(args, {}, 15000);
       if (!cur?.ok || cur.minimized || !cur.unlocked) return false;
       if (String(cur.windowId) !== String(meta.windowId)) return false;
       if (meta.pid && Number(cur.pid) !== Number(meta.pid)) return false;
-      if (String(cur.conversationHash) !== String(meta.conversationHash)) return false;
-      if (meta.accountUiHash && String(cur.accountUiHash) !== String(meta.accountUiHash)) return false;
-      if (job && cur.hasJobIdInDom !== true) return false;
+      if (meta.conversationHash) {
+        if (String(cur.conversationHash) !== String(meta.conversationHash)) return false;
+        if (!practical && job && cur.hasJobIdInDom !== true) return false;
+      } else if (!job || cur.hasJobIdInDom !== true) {
+        return false;
+      }
+      if (practical) {
+        if (meta.accountUiHash && cur.accountUiHash && String(cur.accountUiHash) !== String(meta.accountUiHash)) return false;
+      } else if (meta.accountUiHash && String(cur.accountUiHash) !== String(meta.accountUiHash)) {
+        return false;
+      }
       if (meta.rootChip && !(cur.mountedFolders || []).includes(meta.rootChip)) return false;
       if (cur.isGenerating || cur.hasPendingPermission || !cur.draftEmpty) return false;
       return true;
@@ -194,6 +224,7 @@ export function createLocalContinueTransport({ sessionMeta, job = '' } = {}) {
         '-RootChip', String(meta.rootChip || ''),
         '-JobId', String(job || ''),
       ];
+      if (allowRestore) args.push('-AllowRestore');
       const res = runUiaHelper(args, {}, 25000);
       return {
         confirmedNewTurn: res?.confirmedNewTurn === true,

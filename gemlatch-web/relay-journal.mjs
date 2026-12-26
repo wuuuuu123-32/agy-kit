@@ -224,12 +224,15 @@ export function journal(file,job,{readOnly=false,clock=Date.now,namespace='local
             s.sessionMeta = cur;
           } else return null;
         }
-        else if(kind==='ended'&&s.sentAt&&!s.endAt){
+        else if(kind==='ended'&&s.sentAt&&(!s.endAt||s.endAt<Math.max(s.progress||0,s.continuedAt||0))){
           // 若请求显式标记未绑定全局信号，或会话已绑定且信号绑定不匹配，一律拒收
           if(opts.scoped === false) return null;
           if(s.binding && opts.binding !== s.binding) return null;
           if(!s.binding && opts.binding) return null;
           s.endAt=t;
+          if(Number.isSafeInteger(opts.graceMs)&&opts.graceMs>=1000&&opts.graceMs<=limits.grace){
+            s.graceMs=opts.graceMs;
+          }
         }
         else return null;
         return s;
@@ -240,11 +243,31 @@ export function journal(file,job,{readOnly=false,clock=Date.now,namespace='local
     },
     // Host must authenticate the supplied binding and obtain current policy
     // outside SQLite. A ticket is never cleared by a restart or timeout.
-    reserve(owner,expected){
+    reserve(owner,expected,opts={}){
       const ticket=randomUUID();
       return tx((s,t)=>{
-        if(!active(s,owner,t)||s.rev!==expected.rev||s.round!==expected.round||
-           s.intent||!s.onlyLast||s.ok<1||s.ok!==s.total-1||decide(s,t)!=='check_stall')return null;
+        if(!active(s,owner,t)||s.rev!==expected.rev||s.round!==expected.round||decide(s,t)!=='check_stall')return null;
+        if(opts?.practical===true){
+          if(s.ok>=s.total||s.failed||s.writing)return null;
+          if(s.intent&&s.intent!=='accepted')return null;
+          const maxC=Math.max(1,Math.min(10,Number(opts.maxContinues)||5));
+          const prevCount=Number(s.continueCount)||0;
+          if(s.intent==='accepted'){
+            const progressed=(Number.isFinite(s.continueBaselineOk)&&s.ok>s.continueBaselineOk)||
+              (s.progress!=null&&s.progress!==s.continueBaselineProgress);
+            if(prevCount>=maxC||!progressed)return null;
+          }
+          return {
+            ...s,
+            ticket,
+            intent:'reserved',
+            state:'send_unknown',
+            continueMax:maxC,
+            pendingContinueBaselineOk:s.ok,
+            pendingContinueBaselineProgress:s.progress??null,
+          };
+        }
+        if(s.intent||!s.onlyLast||s.ok<1||s.ok!==s.total-1)return null;
         return {...s,ticket,intent:'reserved',state:'send_unknown'};
       })?.ticket||null;
     },
@@ -256,8 +279,24 @@ export function journal(file,job,{readOnly=false,clock=Date.now,namespace='local
       return tx((s,t)=>{
         if(!active(s,owner,t)||s.ticket!==ticket||s.intent!=='reserved')return null;
         const accepted=outcome==='accepted';
-        return {...s,intent:accepted?'accepted':'unknown',continuedAt:accepted?t:null,
-          state:accepted?'watch':'send_unknown'};
+        if(accepted){
+          return {
+            ...s,
+            intent:'accepted',
+            continuedAt:t,
+            continueCount:(Number(s.continueCount)||0)+1,
+            continueBaselineOk:Number.isFinite(s.pendingContinueBaselineOk)?s.pendingContinueBaselineOk:s.ok,
+            continueBaselineProgress:s.pendingContinueBaselineProgress!==undefined?s.pendingContinueBaselineProgress:(s.progress??null),
+            pendingContinueBaselineOk:null,
+            pendingContinueBaselineProgress:null,
+            endAt:null,
+            graceMs:null,
+            state:'watch',
+          };
+        }
+        return {...s,intent:'unknown',continuedAt:null,
+          pendingContinueBaselineOk:null,pendingContinueBaselineProgress:null,
+          state:'send_unknown'};
       });
     }
   };

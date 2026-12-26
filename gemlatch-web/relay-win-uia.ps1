@@ -305,7 +305,20 @@ if ($Action -eq 'probe') {
         }
         exit 0
     }
-    Emit-Json (Get-WindowSnapshot $wins[0] $sys $JobId)
+    $targetWin = $wins[0]
+    $probeFocusTouched = $false
+    if ($AllowRestore -and $targetWin.minimized -and $sys.unlocked) {
+        $probeBeforeFg = $sys.foregroundHwnd
+        [void][RelayUiaNative]::ShowWindow($targetWin.handle, 4)  # SW_SHOWNOACTIVATE
+        Start-Sleep -Milliseconds 350
+        $probeAfterFg = [RelayUiaNative]::GetForegroundWindow().ToInt64()
+        if ($probeAfterFg -ne $probeBeforeFg) { $probeFocusTouched = $true }
+        $targetWin.minimized = [RelayUiaNative]::IsIconic($targetWin.handle)
+        $sys = Get-SystemFacts
+    }
+    $pSnap = Get-WindowSnapshot $targetWin $sys $JobId
+    $pSnap.focusTouched = $probeFocusTouched
+    Emit-Json $pSnap
     exit 0
 }
 
@@ -549,37 +562,51 @@ if ($Action -eq 'deliver_continue') {
         exit 0
     }
     if ($win.minimized) {
-        Emit-Json @{ ok = $false; reason = 'window_minimized'; confirmedNewTurn = $false; focusTouched = $false }
-        exit 0
+        if (-not $AllowRestore) {
+            Emit-Json @{ ok = $false; reason = 'window_minimized'; confirmedNewTurn = $false; focusTouched = $false }
+            exit 0
+        }
+        [void][RelayUiaNative]::ShowWindow($win.handle, 4)  # SW_SHOWNOACTIVATE
+        Start-Sleep -Milliseconds 350
+        $afterRestoreFg = [RelayUiaNative]::GetForegroundWindow().ToInt64()
+        if ($afterRestoreFg -ne $beforeFg) { $focusTouched = $true }
+        $win.minimized = [RelayUiaNative]::IsIconic($win.handle)
+        if ($win.minimized) {
+            Emit-Json @{ ok = $false; reason = 'restore_failed'; confirmedNewTurn = $false; focusTouched = $focusTouched }
+            exit 0
+        }
+        $sys = Get-SystemFacts
     }
     if ($WindowId -and ([string]$win.windowId -ne $WindowId)) {
-        Emit-Json @{ ok = $false; reason = 'window_drift'; confirmedNewTurn = $false; focusTouched = $false }
+        Emit-Json @{ ok = $false; reason = 'window_drift'; confirmedNewTurn = $false; focusTouched = $focusTouched }
         exit 0
     }
     if ($ExpectedPid -gt 0 -and $win.pid -ne $ExpectedPid) {
-        Emit-Json @{ ok = $false; reason = 'pid_drift'; confirmedNewTurn = $false; focusTouched = $false }
-        exit 0
-    }
-    if (-not $ExpectedConversationHash) {
-        Emit-Json @{ ok = $false; reason = 'missing_conversation_binding'; confirmedNewTurn = $false; focusTouched = $false }
+        Emit-Json @{ ok = $false; reason = 'pid_drift'; confirmedNewTurn = $false; focusTouched = $focusTouched }
         exit 0
     }
     $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle($win.handle)
     $preSnap = Get-WindowSnapshot $win $sys $JobId
-    if ($preSnap.conversationHash -ne $ExpectedConversationHash) {
-        Emit-Json @{ ok = $false; reason = 'conversation_drift'; confirmedNewTurn = $false; focusTouched = $false }
+    if ($ExpectedConversationHash) {
+        if ($preSnap.conversationHash -ne $ExpectedConversationHash) {
+            Emit-Json @{ ok = $false; reason = 'conversation_drift'; confirmedNewTurn = $false; focusTouched = $focusTouched }
+            exit 0
+        }
+    } elseif ($JobId) {
+        if (-not $preSnap.hasJobIdInDom) {
+            Emit-Json @{ ok = $false; reason = 'job_id_not_in_conversation'; confirmedNewTurn = $false; focusTouched = $focusTouched }
+            exit 0
+        }
+    } else {
+        Emit-Json @{ ok = $false; reason = 'missing_conversation_binding'; confirmedNewTurn = $false; focusTouched = $focusTouched }
         exit 0
     }
-    if ($ExpectedAccountUiHash -and ($preSnap.accountUiHash -ne $ExpectedAccountUiHash)) {
-        Emit-Json @{ ok = $false; reason = 'account_drift'; confirmedNewTurn = $false; focusTouched = $false }
-        exit 0
-    }
-    if ($JobId -and (-not $preSnap.hasJobIdInDom)) {
-        Emit-Json @{ ok = $false; reason = 'job_id_not_in_conversation'; confirmedNewTurn = $false; focusTouched = $false }
+    if ($ExpectedAccountUiHash -and $preSnap.accountUiHash -and ($preSnap.accountUiHash -ne $ExpectedAccountUiHash)) {
+        Emit-Json @{ ok = $false; reason = 'account_drift'; confirmedNewTurn = $false; focusTouched = $focusTouched }
         exit 0
     }
     if ($RootChip -and ($preSnap.mountedFolders -notcontains $RootChip)) {
-        Emit-Json @{ ok = $false; reason = 'root_chip_missing'; confirmedNewTurn = $false; focusTouched = $false }
+        Emit-Json @{ ok = $false; reason = 'root_chip_missing'; confirmedNewTurn = $false; focusTouched = $focusTouched }
         exit 0
     }
     if ($preSnap.isGenerating -or $preSnap.hasPendingPermission -or (-not $preSnap.draftEmpty)) {

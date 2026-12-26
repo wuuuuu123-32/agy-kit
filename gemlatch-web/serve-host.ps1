@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory=$true)][string]$Work,
     [string]$Jobs='',
     [string]$Root='',
-    [ValidateRange(0,3)][int]$MaxRestarts=2
+    [ValidateRange(0,3)][int]$MaxRestarts=2,
+    [switch]$NoAutoContinue
 )
 $ErrorActionPreference='Stop'
 $scriptDir=Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -30,9 +31,11 @@ if (-not (Test-Path -LiteralPath $Jobs)) { New-Item -ItemType Directory -Force -
 $jobsAbs=(Resolve-Path -LiteralPath $Jobs).Path
 
 $dirs=@($jobsAbs,$rootAbs,$workAbs)
+$serveArgs=@('serve') + $dirs
+if (-not $NoAutoContinue) { $serveArgs += '--auto-continue' }
 for ($attempt=0; $attempt -le $MaxRestarts; $attempt++) {
     $script:busy=$false
-    & $exe $hostScript serve @dirs | ForEach-Object {
+    & $exe $hostScript @serveArgs | ForEach-Object {
         try {
             $result=ConvertFrom-Json -InputObject $_
             if ($result.reason -eq 'host_busy') { $script:busy=$true }

@@ -68,6 +68,7 @@ function makeEvidence(job, round, overrides = {}) {
     binding: BINDING,
     at: now,
     messageDigest: 'err-digest-1',
+    domTextDigest: 'dom-digest-1',
     auto: true,
     focusAllowed: true,
     unlocked: true,
@@ -76,6 +77,7 @@ function makeEvidence(job, round, overrides = {}) {
     sameWindow: true,
     sameConversation: true,
     explicitDisconnect: true,
+    silentStall: false,
     draftEmpty: true,
     noNewMessages: true,
     notGenerating: true,
@@ -86,7 +88,7 @@ function makeEvidence(job, round, overrides = {}) {
   };
 }
 
-function forceStall(jobs, root, jobId) {
+function forceStall(jobs, root, jobId, patch = {}) {
   const loc = locations(jobId, jobs, root);
   const jr = journal(loc.db, jobId);
   try {
@@ -96,11 +98,12 @@ function forceStall(jobs, root, jobId) {
     try {
       dbW.prepare('UPDATE state SET body=? WHERE id=1').run(JSON.stringify({
         ...s,
-        sentAt: past,
-        progress: past,
+        sentAt: Math.min(s.sentAt || past, past),
+        progress: s.progress != null ? Math.min(s.progress, past) : null,
+        continuedAt: s.continuedAt != null ? past : null,
         endAt: past + 1000,
-        onlyLast: true,
         state: 'check_stall',
+        ...patch,
       }));
     } finally {
       dbW.close();
@@ -110,7 +113,17 @@ function forceStall(jobs, root, jobId) {
   }
 }
 
-test('断联续跑-01) 只缺末份 + 全部 14 门控通过 -> 仅发 1 次“继续”，waitResult 不提前退出，收齐后显式回写', async (t) => {
+function makeUnits(count) {
+  return Array.from({ length: count }, (_, i) => ({
+    unit_id: `u${i + 1}`,
+    format: 'md',
+    out_file: `${i + 1}.md`,
+    prompt: `unit ${i + 1}`,
+    min_chars: 10,
+  }));
+}
+
+test('断联续跑-01) 任意进度（1/4 缺 3 份）+ 用户正在操作（userIdle=false）-> 照常续发 1 次并收齐回写', async (t) => {
   const { jobs, root, work, sc, writeUnitOutput, sessionMeta } = makeEnv(t);
   let sentCount = 0;
   let probeCall = 0;
@@ -118,13 +131,16 @@ test('断联续跑-01) 只缺末份 + 全部 14 门控通过 -> 仅发 1 次“�
   const serving = hostServe(sc, {
     signal: ac.signal,
     autoContinue: true,
+    continueCooldownMs: 0,
     prefsReader: () => ({ quietOn: false, noFocus: false, noPopup: false, autoAllowed: true }),
     continueDelay: async () => {},
     probeFactory: (snap) => async () => {
       probeCall++;
       const now = Date.now();
-      // 让两次探测满足 b.at - a.at >= 5000（模拟时钟偏移）
-      return makeEvidence(snap.job, snap.round, { at: probeCall === 1 ? now - 6000 : now });
+      return makeEvidence(snap.job, snap.round, {
+        at: probeCall % 2 === 1 ? now - 3000 : now,
+        userIdle: false,
+      });
     },
     transportFactory: () => ({
       confirmStillSafe: async () => true,
@@ -137,46 +153,38 @@ test('断联续跑-01) 只缺末份 + 全部 14 门控通过 -> 仅发 1 次“�
   });
   try {
     await delay(300);
-    const p = await hostPlan(sc, {
-      units: [
-        { unit_id: 'u1', format: 'md', out_file: '1.md', prompt: 'one', min_chars: 10 },
-        { unit_id: 'u2', format: 'md', out_file: '2.md', prompt: 'two', min_chars: 10 },
-      ],
-    });
+    const p = await hostPlan(sc, { units: makeUnits(4) });
     const id = p.job;
     hostControl(sc, id, 'sent', BINDING, sessionMeta);
     writeUnitOutput(id, 'u1');
-    // 等待宿主扫出 1/2
     for (let i = 0; i < 30; i++) {
       if (hostStatus(sc, id).formatOk === 1) break;
       await delay(300);
     }
     assert.equal(hostStatus(sc, id).formatOk, 1);
 
-    // 模拟断联停滞
     forceStall(jobs, root, id);
-    // 等待自动续跑发生
     for (let i = 0; i < 30; i++) {
-      const s = hostStatus(sc, id);
-      if (s.autoContinueStatus === 'accepted') break;
+      if (hostStatus(sc, id).autoContinueStatus === 'accepted') break;
       await delay(300);
     }
     assert.equal(sentCount, 1);
     const st = hostStatus(sc, id);
     assert.equal(st.autoContinueStatus, 'accepted');
+    assert.equal(st.continueCount, 1);
     assert.equal(st.state, 'watch');
 
-    // 写入迟到的第 2 份 -> waitResult 无缝等至 format_ready
     writeUnitOutput(id, 'u2');
+    writeUnitOutput(id, 'u3');
+    writeUnitOutput(id, 'u4');
     const ready = await hostWaitResult(sc, id, 20000);
     assert.equal(ready.state, 'format_ready');
-    assert.equal(ready.formatOk, 2);
+    assert.equal(ready.formatOk, 4);
     assert.equal(sentCount, 1);
 
     const col = await hostCollect(sc, id);
-    assert.equal(col.verified, 2);
-    assert.ok(fs.existsSync(join(work, '1.md')));
-    assert.ok(fs.existsSync(join(work, '2.md')));
+    assert.equal(col.verified, 4);
+    for (let i = 1; i <= 4; i++) assert.ok(fs.existsSync(join(work, `${i}.md`)));
     const ev = hostGetEvents(sc, 10);
     assert.ok(ev.events.some((e) => e.kind === 'auto_continue_accepted'));
   } finally {
@@ -185,12 +193,197 @@ test('断联续跑-01) 只缺末份 + 全部 14 门控通过 -> 仅发 1 次“�
   }
 });
 
-test('断联续跑-02) 负向门控矩阵：草稿非空 / 会话漂移 / 账号漂移 / 用户活跃 / 新消息 / 免打扰 均 0 发送', async (t) => {
+test('断联续跑-02) 多轮续跑与无进展止损：有进展允许连续续跑，零进展立刻停手防死循环', async (t) => {
+  const { jobs, root, sc, writeUnitOutput, sessionMeta } = makeEnv(t);
+  let sentCount = 0;
+  let probeCall = 0;
+  const ac = new AbortController();
+  const serving = hostServe(sc, {
+    signal: ac.signal,
+    autoContinue: true,
+    continueCooldownMs: 0,
+    prefsReader: () => ({ quietOn: false, noFocus: false, noPopup: false, autoAllowed: true }),
+    continueDelay: async () => {},
+    probeFactory: (snap) => async () => {
+      probeCall++;
+      const now = Date.now();
+      return makeEvidence(snap.job, snap.round, {
+        at: probeCall % 2 === 1 ? now - 3000 : now,
+        userIdle: false,
+      });
+    },
+    transportFactory: () => ({
+      confirmStillSafe: async () => true,
+      sendLiteralOnce: async (lit) => {
+        assert.equal(lit, '继续');
+        sentCount++;
+        return { confirmedNewTurn: true };
+      },
+    }),
+  });
+  try {
+    await delay(250);
+    const p = await hostPlan(sc, { units: makeUnits(4) });
+    const id = p.job;
+    hostControl(sc, id, 'sent', BINDING, sessionMeta);
+
+    // 1/4 -> 续第 1 次
+    writeUnitOutput(id, 'u1');
+    for (let i = 0; i < 30; i++) {
+      if (hostStatus(sc, id).formatOk === 1) break;
+      await delay(250);
+    }
+    forceStall(jobs, root, id);
+    for (let i = 0; i < 30; i++) {
+      if (hostStatus(sc, id).continueCount === 1) break;
+      await delay(250);
+    }
+    assert.equal(sentCount, 1);
+
+    // 写入 u2 (2/4 产生进展) -> 再次停滞 -> 续第 2 次
+    writeUnitOutput(id, 'u2');
+    for (let i = 0; i < 30; i++) {
+      if (hostStatus(sc, id).formatOk === 2) break;
+      await delay(250);
+    }
+    forceStall(jobs, root, id);
+    for (let i = 0; i < 30; i++) {
+      if (hostStatus(sc, id).continueCount === 2) break;
+      await delay(250);
+    }
+    assert.equal(sentCount, 2);
+
+    // 写入 u3 (3/4 产生进展) -> 再次停滞 -> 续第 3 次
+    writeUnitOutput(id, 'u3');
+    for (let i = 0; i < 30; i++) {
+      if (hostStatus(sc, id).formatOk === 3) break;
+      await delay(250);
+    }
+    forceStall(jobs, root, id);
+    for (let i = 0; i < 30; i++) {
+      if (hostStatus(sc, id).continueCount === 3) break;
+      await delay(250);
+    }
+    assert.equal(sentCount, 3);
+
+    // 无新文件产出，再次停滞 -> 必须停手为 resume_unresolved，不再发第 4 次
+    forceStall(jobs, root, id);
+    for (let i = 0; i < 20; i++) {
+      if (hostStatus(sc, id).state === 'resume_unresolved') break;
+      await delay(250);
+    }
+    const st = hostStatus(sc, id);
+    assert.equal(st.state, 'resume_unresolved');
+    await delay(1500);
+    assert.equal(sentCount, 3);
+  } finally {
+    ac.abort();
+    await serving.catch(() => {});
+  }
+});
+
+test('断联续跑-03) 早期 0/4 断联也能自动续跑', async (t) => {
+  const { jobs, root, sc, sessionMeta } = makeEnv(t);
+  let sentCount = 0;
+  let probeCall = 0;
+  const ac = new AbortController();
+  const serving = hostServe(sc, {
+    signal: ac.signal,
+    autoContinue: true,
+    continueCooldownMs: 0,
+    prefsReader: () => ({ quietOn: false, noFocus: false, noPopup: false, autoAllowed: true }),
+    continueDelay: async () => {},
+    probeFactory: (snap) => async () => {
+      probeCall++;
+      const now = Date.now();
+      return makeEvidence(snap.job, snap.round, {
+        at: probeCall % 2 === 1 ? now - 3000 : now,
+        userIdle: false,
+      });
+    },
+    transportFactory: () => ({
+      confirmStillSafe: async () => true,
+      sendLiteralOnce: async (lit) => {
+        assert.equal(lit, '继续');
+        sentCount++;
+        return { confirmedNewTurn: true };
+      },
+    }),
+  });
+  try {
+    await delay(250);
+    const p = await hostPlan(sc, { units: makeUnits(4) });
+    const id = p.job;
+    hostControl(sc, id, 'sent', BINDING, sessionMeta);
+    forceStall(jobs, root, id);
+    for (let i = 0; i < 30; i++) {
+      if (hostStatus(sc, id).autoContinueStatus === 'accepted') break;
+      await delay(250);
+    }
+    assert.equal(sentCount, 1);
+    assert.equal(hostStatus(sc, id).formatOk, 0);
+    assert.equal(hostStatus(sc, id).continueCount, 1);
+  } finally {
+    ac.abort();
+    await serving.catch(() => {});
+  }
+});
+
+test('断联续跑-04) 静默停滞（无报错条 explicitDisconnect=false，仅 silentStall=true + domTextDigest 稳定）也能续跑', async (t) => {
+  const { jobs, root, sc, sessionMeta } = makeEnv(t);
+  let sentCount = 0;
+  let probeCall = 0;
+  const ac = new AbortController();
+  const serving = hostServe(sc, {
+    signal: ac.signal,
+    autoContinue: true,
+    continueCooldownMs: 0,
+    prefsReader: () => ({ quietOn: false, noFocus: false, noPopup: false, autoAllowed: true }),
+    continueDelay: async () => {},
+    probeFactory: (snap) => async () => {
+      probeCall++;
+      const now = Date.now();
+      return makeEvidence(snap.job, snap.round, {
+        at: probeCall % 2 === 1 ? now - 3000 : now,
+        messageDigest: '',
+        domTextDigest: 'stable-dom-sha',
+        explicitDisconnect: false,
+        silentStall: true,
+        userIdle: false,
+      });
+    },
+    transportFactory: () => ({
+      confirmStillSafe: async () => true,
+      sendLiteralOnce: async (lit) => {
+        assert.equal(lit, '继续');
+        sentCount++;
+        return { confirmedNewTurn: true };
+      },
+    }),
+  });
+  try {
+    await delay(250);
+    const p = await hostPlan(sc, { units: makeUnits(4) });
+    const id = p.job;
+    hostControl(sc, id, 'sent', BINDING, sessionMeta);
+    forceStall(jobs, root, id);
+    for (let i = 0; i < 30; i++) {
+      if (hostStatus(sc, id).autoContinueStatus === 'accepted') break;
+      await delay(250);
+    }
+    assert.equal(sentCount, 1);
+    assert.equal(hostStatus(sc, id).autoContinueStatus, 'accepted');
+  } finally {
+    ac.abort();
+    await serving.catch(() => {});
+  }
+});
+
+test('断联续跑-05) 核心安全底线负向矩阵：草稿非空 / 会话漂移 / 账号漂移 / 新消息 / 免打扰 均 0 发送', async (t) => {
   const cases = [
     ['draft_non_empty', { draftEmpty: false }, { quietOn: false, noFocus: false, noPopup: false, autoAllowed: true }],
     ['conv_drift', { sameConversation: false }, { quietOn: false, noFocus: false, noPopup: false, autoAllowed: true }],
     ['acct_drift', { sameAccount: false }, { quietOn: false, noFocus: false, noPopup: false, autoAllowed: true }],
-    ['user_active', { userIdle: false }, { quietOn: false, noFocus: false, noPopup: false, autoAllowed: true }],
     ['new_message', { noNewMessages: false }, { quietOn: false, noFocus: false, noPopup: false, autoAllowed: true }],
     ['quiet_on', {}, { quietOn: true, noFocus: true, noPopup: true, autoAllowed: false }],
   ];
@@ -202,11 +395,12 @@ test('断联续跑-02) 负向门控矩阵：草稿非空 / 会话漂移 / 账号
     const serving = hostServe(sc, {
       signal: ac.signal,
       autoContinue: true,
+      continueCooldownMs: 0,
       prefsReader: () => prefs,
       continueDelay: async () => {},
       probeFactory: (snap) => async () => {
         probes++;
-        return makeEvidence(snap.job, snap.round, { at: Date.now() - 6000, ...evPatch });
+        return makeEvidence(snap.job, snap.round, { at: Date.now() - 3000, ...evPatch });
       },
       transportFactory: () => ({
         confirmStillSafe: async () => true,
@@ -215,12 +409,7 @@ test('断联续跑-02) 负向门控矩阵：草稿非空 / 会话漂移 / 账号
     });
     try {
       await delay(250);
-      const p = await hostPlan(sc, {
-        units: [
-          { unit_id: 'u1', format: 'md', out_file: '1.md', prompt: 'one', min_chars: 10 },
-          { unit_id: 'u2', format: 'md', out_file: '2.md', prompt: 'two', min_chars: 10 },
-        ],
-      });
+      const p = await hostPlan(sc, { units: makeUnits(2) });
       hostControl(sc, p.job, 'sent', BINDING, sessionMeta);
       writeUnitOutput(p.job, 'u1');
       for (let i = 0; i < 30; i++) {
@@ -242,7 +431,7 @@ test('断联续跑-02) 负向门控矩阵：草稿非空 / 会话漂移 / 账号
   }
 });
 
-test('断联续跑-03) 发送结果不明永久冻结 send_unknown，绝不重发', async (t) => {
+test('断联续跑-06) 发送结果不明永久冻结 send_unknown，绝不重发', async (t) => {
   const { jobs, root, sc, writeUnitOutput, sessionMeta } = makeEnv(t);
   let sentCount = 0;
   let probeCall = 0;
@@ -250,12 +439,13 @@ test('断联续跑-03) 发送结果不明永久冻结 send_unknown，绝不重�
   const serving = hostServe(sc, {
     signal: ac.signal,
     autoContinue: true,
+    continueCooldownMs: 0,
     prefsReader: () => ({ quietOn: false, noFocus: false, noPopup: false, autoAllowed: true }),
     continueDelay: async () => {},
     probeFactory: (snap) => async () => {
       probeCall++;
       const now = Date.now();
-      return makeEvidence(snap.job, snap.round, { at: probeCall === 1 ? now - 6000 : now });
+      return makeEvidence(snap.job, snap.round, { at: probeCall % 2 === 1 ? now - 3000 : now });
     },
     transportFactory: () => ({
       confirmStillSafe: async () => true,
@@ -264,12 +454,7 @@ test('断联续跑-03) 发送结果不明永久冻结 send_unknown，绝不重�
   });
   try {
     await delay(250);
-    const p = await hostPlan(sc, {
-      units: [
-        { unit_id: 'u1', format: 'md', out_file: '1.md', prompt: 'one', min_chars: 10 },
-        { unit_id: 'u2', format: 'md', out_file: '2.md', prompt: 'two', min_chars: 10 },
-      ],
-    });
+    const p = await hostPlan(sc, { units: makeUnits(2) });
     hostControl(sc, p.job, 'sent', BINDING, sessionMeta);
     writeUnitOutput(p.job, 'u1');
     for (let i = 0; i < 30; i++) {
@@ -285,7 +470,6 @@ test('断联续跑-03) 发送结果不明永久冻结 send_unknown，绝不重�
     const st = hostStatus(sc, p.job);
     assert.equal(st.state, 'send_unknown');
     assert.equal(st.autoContinueStatus, 'unknown');
-    // 多等 2 秒确认绝不会发第 2 次
     await delay(2200);
     assert.equal(sentCount, 1);
   } finally {

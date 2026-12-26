@@ -949,7 +949,7 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
           });
         }
         const hostScript = join(__dirname, 'relay-host.mjs');
-        const child = spawn(process.execPath, [hostScript, 'serve', jobsAbs, rootAbs, workAbs], {
+        const child = spawn(process.execPath, [hostScript, 'serve', jobsAbs, rootAbs, workAbs, '--auto-continue'], {
           cwd: workAbs,
           detached: true,
           windowsHide: true,
@@ -1097,8 +1097,10 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
           const prefs = readTrustedPreferences({ workDbPath: process.env.AGY_WORK_DB || '', overrides: { autoAllowed: true } });
           const res = await hostCheckContinue(sc, id, {
             allowAuto: true,
+            practical: true,
             probe: ({ job, round, binding, sessionMeta }) => probeLiveGeminiWindow({
-              job, round, binding, sessionMeta, prefs, observerHealthy: true, remainingConfirmed: false,
+              job, round, binding, sessionMeta, prefs, observerHealthy: true, remainingConfirmed: true,
+              allowRestore: false, practical: true,
             }).evidence,
           });
           return clampHostReceipt({ ...res, probeMode: 'live_readonly_shadow' });

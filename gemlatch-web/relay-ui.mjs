@@ -5,7 +5,9 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { spawnSync } from 'node:child_process';
-import { continueOnce, eligible } from './relay-policy.mjs';
+import { continueOnce, eligible, PRACTICAL_CONTINUE_POLICY } from './relay-policy.mjs';
+
+export { PRACTICAL_CONTINUE_POLICY };
 
 const ALLOWED_LITERAL = '继续';
 const EXPLICIT_DISCONNECT_RE = /(?:连接已中断|连接中断|网络已断开|网络连接已断开|生成已中断|回答已中断|出现错误|出了点问题|请求超时|连接失败|无法连接|已停止生成|retry_button_visible|Something went wrong|Connection lost|Network error|Request timed out|Interrupted|stopped generating|Unable to connect)/i;
@@ -25,6 +27,9 @@ export function parseBoundSessionEvidence(rawSnapshot, {
   observerHealthy = false,
   remainingConfirmed = false,
   idleThresholdMs = 5000,
+  silentStall = false,
+  ignoreUserIdle = false,
+  allowUnobservedAccount = false,
   now = Date.now(),
 } = {}) {
   const snap = rawSnapshot && typeof rawSnapshot === 'object' ? rawSnapshot : null;
@@ -33,14 +38,17 @@ export function parseBoundSessionEvidence(rawSnapshot, {
   const messageDigest = explicitDisconnect
     ? createHash('sha256').update(JSON.stringify([snap?.conversationId || '', lastMsg])).digest('hex')
     : '';
-  const sameAccount = Boolean(expectedAccount && snap?.accountId && String(snap.accountId) === String(expectedAccount));
+  const domTextDigest = typeof snap?.domTextDigest === 'string' ? snap.domTextDigest.trim() : '';
+  const sameAccount = allowUnobservedAccount
+    ? (!expectedAccount || !snap?.accountId || String(snap.accountId) === String(expectedAccount))
+    : Boolean(expectedAccount && snap?.accountId && String(snap.accountId) === String(expectedAccount));
   const sameWindow = Boolean(expectedWindow && snap?.windowId && String(snap.windowId) === String(expectedWindow));
   const sameConversation = Boolean(expectedConversation && snap?.conversationId && String(snap.conversationId) === String(expectedConversation));
   const draftEmpty = snap?.draftText !== undefined ? String(snap.draftText).trim() === '' : false;
   const notGenerating = snap?.isGenerating === false;
   const noNewMessages = snap?.newMessagesAfterDisconnect === false;
   const unlocked = snap?.unlocked === true;
-  const userIdle = Number.isFinite(snap?.idleMs) && snap.idleMs >= idleThresholdMs;
+  const userIdle = ignoreUserIdle ? true : (Number.isFinite(snap?.idleMs) && snap.idleMs >= idleThresholdMs);
   const quietOff = Boolean(prefs && prefs.quietOn === false && prefs.noFocus === false && prefs.noPopup === false);
   const auto = Boolean(prefs && prefs.autoAllowed === true);
   const focusAllowed = Boolean(prefs && prefs.noFocus === false && prefs.noPopup === false);
@@ -51,6 +59,7 @@ export function parseBoundSessionEvidence(rawSnapshot, {
     binding,
     at: now,
     messageDigest,
+    domTextDigest,
     foregroundHwnd: Number(snap?.foregroundHwnd) || 0,
     auto,
     focusAllowed,
@@ -60,6 +69,7 @@ export function parseBoundSessionEvidence(rawSnapshot, {
     sameWindow,
     sameConversation,
     explicitDisconnect,
+    silentStall: Boolean(silentStall),
     draftEmpty,
     noNewMessages,
     notGenerating,
@@ -264,15 +274,24 @@ export async function probeBoundSession(binding, { probeImpl = null, snapshotRea
   };
 }
 
-function collectFailedGates(s, e, now) {
+function collectFailedGates(s, e, now, policy = null) {
+  const practical = policy?.practical === true;
   const failed = [];
   if (!e || typeof e !== 'object') return ['missing_evidence'];
   if (e.job !== s.job) failed.push('job_mismatch');
   if (e.round !== s.round) failed.push('round_mismatch');
   if (e.binding !== s.binding) failed.push('binding_mismatch');
-  if (!e.messageDigest) failed.push('missing_message_digest');
+  const digest = practical ? (e.messageDigest || e.domTextDigest || '') : (e.messageDigest || '');
+  if (!digest) failed.push('missing_message_digest');
   if (!Number.isFinite(e.at) || e.at > now || now - e.at > 10000) failed.push('stale_evidence');
   for (const k of ELIGIBLE_FLAGS) {
+    if (practical && k === 'userIdle' && policy.ignoreUserIdle !== false) continue;
+    if (practical && k === 'explicitDisconnect') {
+      if (e.explicitDisconnect !== true && !(policy.allowSilentStall === true && e.silentStall === true)) {
+        failed.push('disconnect_or_silent_stall');
+      }
+      continue;
+    }
     if (e[k] !== true) failed.push(k);
   }
   return failed;
@@ -287,7 +306,10 @@ export async function evaluateShadowContinue({
   probe = null,
   delay = (ms) => new Promise((r) => setTimeout(r, ms)),
   now = Date.now,
+  policy = null,
 } = {}) {
+  const practical = policy?.practical === true;
+  const waitMs = practical ? Math.max(500, Number(policy.doubleCheckMs) || 2000) : 5000;
   const s = bindTrustedContext(journal.read(), trustedHost);
   if (!s) return { decision: 'hold', mode: 'shadow', uiTouched: false, probeCalls: 0, failedGates: ['no_state'] };
   if (!s.allowProbe) {
@@ -299,27 +321,29 @@ export async function evaluateShadowContinue({
     return await probeBoundSession(s.binding, { probeImpl: probe, job: s.job, round: s.round });
   };
   const a = await doProbe();
+  const dA = practical ? (a?.messageDigest || a?.domTextDigest || '') : (a?.messageDigest || '');
   const nowA = now();
-  if (!eligible(s, a, nowA) || !a.messageDigest) {
+  if (!eligible(s, a, nowA, policy) || !dA) {
     return {
       decision: 'hold',
       mode: 'shadow',
       uiTouched: false,
       probeCalls,
-      failedGates: collectFailedGates(s, a, nowA),
+      failedGates: collectFailedGates(s, a, nowA, policy),
     };
   }
-  await delay(5000);
+  await delay(waitMs);
   const t = bindTrustedContext(journal.read(), trustedHost);
-  if (!t || !t.allowProbe || t.stop || t.job !== s.job || t.binding !== s.binding || t.round !== s.round || t.progress !== s.progress) {
+  if (!t || !t.allowProbe || t.stop || t.job !== s.job || t.binding !== s.binding || t.round !== s.round || t.progress !== s.progress || (practical && t.ok !== s.ok)) {
     return { decision: 'hold', mode: 'shadow', uiTouched: false, probeCalls, failedGates: ['state_changed_during_wait'] };
   }
   const b = await doProbe();
+  const dB = practical ? (b?.messageDigest || b?.domTextDigest || '') : (b?.messageDigest || '');
   const nowB = now();
-  if (!eligible(t, b, nowB) || b.at - a.at < 5000 || b.messageDigest !== a.messageDigest || b.binding !== a.binding) {
-    const gates = collectFailedGates(t, b, nowB);
-    if (b.at - a.at < 5000) gates.push('interval_too_short');
-    if (b.messageDigest !== a.messageDigest) gates.push('message_drift');
+  if (!eligible(t, b, nowB, policy) || b.at - a.at < waitMs || !dB || dB !== dA || b.binding !== a.binding) {
+    const gates = collectFailedGates(t, b, nowB, policy);
+    if (b.at - a.at < waitMs) gates.push('interval_too_short');
+    if (dB !== dA) gates.push('message_drift');
     return { decision: 'hold', mode: 'shadow', uiTouched: false, probeCalls, failedGates: gates };
   }
   return {
@@ -348,10 +372,11 @@ export async function executeRestrictedContinue({
   now = Date.now,
   liveUiAllowed = false,
   serialGate = null,
+  policy = null,
 } = {}) {
   const run = async () => {
     if (liveUiAllowed !== true) {
-      const shadow = await evaluateShadowContinue({ journal, trustedHost, probe, delay, now });
+      const shadow = await evaluateShadowContinue({ journal, trustedHost, probe, delay, now, policy });
       return { ...shadow, result: 'shadow_only', sent: false };
     }
     if (!transport || typeof transport.sendLiteralOnce !== 'function') {
@@ -362,12 +387,17 @@ export async function executeRestrictedContinue({
     const result = await continueOnce({
       now,
       delay,
+      policy,
       read: () => bindTrustedContext(journal.read(), trustedHost),
       probe: () => {
         const s = bindTrustedContext(journal.read(), trustedHost);
         return probeBoundSession(s?.binding || '', { probeImpl: probe, job: s?.job || '', round: s?.round || '' });
       },
-      reserve: (state) => journal.reserve(owner, state),
+      reserve: (state) => journal.reserve(
+        owner,
+        state,
+        policy?.practical ? { practical: true, maxContinues: policy.maxContinues } : undefined
+      ),
       recheck: async (ticket, evidence) => {
         if (!journal.current(owner, ticket)) return false;
         const latest = bindTrustedContext(journal.read(), trustedHost);
