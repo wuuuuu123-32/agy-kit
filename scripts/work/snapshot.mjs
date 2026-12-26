@@ -3,18 +3,25 @@ import { parseJsonSafe, withReadOnlyWorkDb } from './db.mjs';
 import { scopedKey } from './evidence.mjs';
 import { reconcileTask } from './reconcile.mjs';
 import { envelope, redactText } from './redact.mjs';
+import { readCodexBridgeReceipt, readDesktopRelayReceipt } from './adapters.mjs';
 
 const labels = { active: '进行中', waiting: '等待中', paused: '已暂停', blocked: '受阻',
   done: '已结束', cancelled: '已取消' };
 const short = text => redactText(String(text || '')).replace(/[\r\n\t]+/g, ' ').slice(0, 120);
 
-function describeTask(db, row, workspaceRoot) {
+function describeTask(db, row, workspaceRoot, externalReceipts = null) {
   const id = row.task_id;
   const evidence = db.prepare('SELECT ref,digest FROM task_evidence WHERE task_id=?').all(id);
-  const jobRefs = db.prepare(`SELECT backend,job_id AS jobId,state,payload_json,updated_at AS updatedAt
+  const jobRefs = db.prepare(`SELECT backend,job_id AS jobId,request_id AS requestId,state,payload_json,updated_at AS updatedAt
     FROM task_job_refs WHERE task_id=? ORDER BY updated_at DESC`).all(id)
-    .map(j => ({ ...j, payload: parseJsonSafe(j.payload_json, null) }));
-  const status = reconcileTask({ workspaceKey: row.workspace_key, evidence, jobRefs }, { workspaceRoot });
+    .map(j => {
+      const payload = parseJsonSafe(j.payload_json, null);
+      return { ...j, payload, accountHash: payload?.accountHash || null };
+    });
+  const status = reconcileTask(
+    { workspaceKey: row.workspace_key, evidence, jobRefs },
+    { workspaceRoot, receipts: externalReceipts || undefined },
+  );
   const attention = [];
   if (status.completed.length) attention.push(status.completed.length + ' 单完成待取回');
   if (status.uncertain.length) attention.push(status.uncertain.length + ' 单状态待核');
@@ -42,6 +49,82 @@ function describeTask(db, row, workspaceRoot) {
   };
 }
 
+function collectExternalReceipts(db, rows, { bridgeDbPath, relayJobsDir, accountHash, scope, asOf }) {
+  const receipts = {};
+  const sources = [];
+  const unknowns = [];
+  let queriedExternal = false;
+
+  const taskIds = rows.map(r => r.task_id);
+  const allRefs = [];
+  for (const tid of taskIds) {
+    try {
+      const refs = db.prepare('SELECT backend,job_id AS jobId,payload_json FROM task_job_refs WHERE task_id=?').all(tid);
+      for (const r of refs) allRefs.push(r);
+    } catch {}
+  }
+
+  if (bridgeDbPath) {
+    queriedExternal = true;
+    try {
+      const codexJobs = allRefs.filter(r => r.backend === 'codex');
+      let status = 'local';
+      let reason = null;
+      let observedAt = asOf;
+      let anyMismatch = false;
+      for (const j of codexJobs) {
+        const res = readCodexBridgeReceipt({ bridgeDbPath, jobId: j.jobId, accountHash: accountHash || null, workspaceKey: scope });
+        if (res.status === 'absent') { status = 'absent'; break; }
+        if (res.status === 'degraded') { status = 'degraded'; reason = res.reason || 'bridge_read_error'; continue; }
+        if (res.status === 'account_mismatch' || res.status === 'workspace_mismatch') {
+          anyMismatch = true;
+          reason = res.receipt?.reason || res.status;
+          receipts[`codex:${j.jobId}`] = res.receipt;
+          continue;
+        }
+        if (res.status === 'observed' && res.receipt) {
+          const acct = res.receipt.accountHash;
+          receipts[`codex:${j.jobId}`] = res.receipt;
+          if (acct) receipts[`codex:${acct}:${j.jobId}`] = res.receipt;
+        }
+      }
+      if (anyMismatch && status === 'local') status = 'degraded';
+      if (codexJobs.length === 0) {
+        const probe = readCodexBridgeReceipt({ bridgeDbPath, jobId: '__probe_none__' });
+        if (probe.status === 'absent') status = 'absent';
+        else if (probe.status === 'degraded') { status = 'degraded'; reason = probe.reason || 'bridge_read_error'; }
+      }
+      sources.push({ name: 'codex-bridge', status, observedAt, ...(reason ? { reason } : {}) });
+    } catch {
+      sources.push({ name: 'codex-bridge', status: 'degraded', observedAt: asOf, reason: 'adapter_exception' });
+      unknowns.push('Codex 桥接库只读查询异常，已降级为本地记录');
+    }
+  }
+
+  if (relayJobsDir) {
+    queriedExternal = true;
+    try {
+      const desktopJobs = allRefs.filter(r => r.backend === 'desktop');
+      let status = 'local';
+      let reason = null;
+      for (const j of desktopJobs) {
+        const res = readDesktopRelayReceipt({ jobsDir: relayJobsDir, jobId: j.jobId });
+        if (res.status === 'absent') continue;
+        if (res.status === 'degraded') { status = 'degraded'; reason = res.reason || 'relay_read_error'; continue; }
+        if (res.status === 'observed' && res.receipt) {
+          receipts[`desktop:${j.jobId}`] = res.receipt;
+        }
+      }
+      sources.push({ name: 'desktop-relay', status, observedAt: asOf, ...(reason ? { reason } : {}) });
+    } catch {
+      sources.push({ name: 'desktop-relay', status: 'degraded', observedAt: asOf, reason: 'adapter_exception' });
+      unknowns.push('桌面接力元数据只读查询异常，已降级为本地记录');
+    }
+  }
+
+  return { receipts: Object.keys(receipts).length ? receipts : null, sources, unknowns, queriedExternal };
+}
+
 export function showSnapshot(input = {}, opts = {}) {
   const scope = scopedKey(input);
   if (!scope) return envelope({ ok: false, code: 'WORKSPACE_MISMATCH' });
@@ -58,16 +141,27 @@ export function showSnapshot(input = {}, opts = {}) {
             updated_at DESC LIMIT 51`).all(scope);
       data.sources.push({ name: 'work', status: 'local', observedAt: asOf });
       data.truncated = rows.length > 50;
-      for (const row of rows.slice(0, 50)) {
+      const slice = rows.slice(0, 50);
+      const ext = collectExternalReceipts(db, slice, {
+        bridgeDbPath: opts.bridgeDbPath || input.bridgeDbPath || '',
+        relayJobsDir: opts.relayJobsDir || input.relayJobsDir || '',
+        accountHash: input.accountHash || opts.accountHash || null,
+        scope,
+        asOf,
+      });
+      data.sources.push(...ext.sources);
+      data.unknowns.push(...ext.unknowns);
+
+      for (const row of slice) {
         try {
-          data.tasks.push(describeTask(db, row, input.workspace || (!input.workspaceKey && process.cwd())));
+          data.tasks.push(describeTask(db, row, input.workspace || (!input.workspaceKey && process.cwd()), ext.receipts));
         } catch { data.unknowns.push('有一条任务记录无法核实'); }
       }
       data.tasks.sort((a,b) => Number(!!b.attention.length) - Number(!!a.attention.length));
       const lines = data.tasks.slice(0,5).map(t => t.summary);
       if (data.tasks.length) {
         const last = Math.max(...data.tasks.map(t => t.updatedAt));
-        lines.push('本地记录更新至 ' + new Date(last).toLocaleString('zh-CN') + '，未查询外部服务。');
+        lines.push('本地记录更新至 ' + new Date(last).toLocaleString('zh-CN') + (ext.queriedExternal ? '，已只读核对登记的外部来源。' : '，未查询外部服务。'));
       }
       if (data.truncated || data.tasks.length > 5) lines.push('仅展示前五项，可按任务编号查看。');
       if (data.unknowns.length) lines.push('有 ' + data.unknowns.length + ' 条任务详情无法读取。');

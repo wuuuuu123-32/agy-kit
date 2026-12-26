@@ -13,6 +13,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   unlinkSync,
   watch,
   writeFileSync,
@@ -843,6 +844,95 @@ export function inspectDesktopRelayJob(jobId, jobsDir, {
       last_reason: u.last_reason || '',
       note: u.note || '',
     })),
+  };
+}
+
+/**
+ * 纯只读观察桌面接力任务：绝不调用 verifyAndPromoteUnit、tryCleanupRelayDir、
+ * maybeBuildResumeBrief 或 writeJsonAtomic，绝不修改 meta.json、relay_dir 或 out_file。
+ */
+export function peekDesktopRelayJob(jobId, jobsDir) {
+  const metaPath = join(resolve(jobsDir), `${jobId}.json`);
+  const meta = readJsonFile(metaPath);
+  if (meta?.schema !== 'agy.desktop.job.v2') {
+    throw new Error('not_desktop_v2_job');
+  }
+  const observedAt = new Date().toISOString();
+  const relayDirExists = Boolean(meta.relay_dir && existsSync(meta.relay_dir));
+  let verifiedUnits = 0;
+  let failedUnits = 0;
+  let observingUnits = 0;
+  let awaitingUnits = 0;
+
+  const units = (Array.isArray(meta.units) ? meta.units : []).map((u) => {
+    let status = u.status || 'awaiting_user';
+    let observedBytes = u.bytes || 0;
+    let outputExists = false;
+    let outputMtimeMs = null;
+    if (relayDirExists && u.unit_id) {
+      const candidates = [
+        u.output_file ? join(meta.relay_dir, u.output_file) : null,
+        join(meta.relay_dir, 'out', `${u.unit_id}.${u.format || 'md'}`),
+        join(meta.relay_dir, `${u.unit_id}.${u.format || 'md'}`),
+      ].filter(Boolean);
+      for (const cp of candidates) {
+        try {
+          if (within(meta.relay_dir, cp) && existsSync(cp)) {
+            const st = statSync(cp);
+            if (st.isFile()) {
+              outputExists = true;
+              observedBytes = st.size;
+              outputMtimeMs = st.mtimeMs;
+              break;
+            }
+          }
+        } catch {}
+      }
+    }
+    if (status === 'verified') verifiedUnits += 1;
+    else if (status === 'needs_review') failedUnits += 1;
+    else if (status === 'observing' || (outputExists && status === 'awaiting_user')) {
+      if (status === 'awaiting_user') status = 'observing';
+      observingUnits += 1;
+    } else awaitingUnits += 1;
+
+    return {
+      unit_id: u.unit_id,
+      attempt: u.attempt,
+      format: u.format,
+      status,
+      bytes: observedBytes,
+      output_exists: outputExists,
+      output_mtime_ms: outputMtimeMs,
+      sha256: u.sha256 || '',
+      last_reason: u.last_reason || '',
+    };
+  });
+
+  const totalUnits = units.length;
+  let aggregateStatus = meta.status || 'awaiting_user';
+  if (totalUnits > 0 && verifiedUnits === totalUnits) aggregateStatus = 'verified';
+  else if (verifiedUnits > 0) aggregateStatus = 'partial';
+  else if (failedUnits > 0 && observingUnits === 0) aggregateStatus = 'needs_review';
+  else if (observingUnits > 0) aggregateStatus = 'observing';
+  else aggregateStatus = 'awaiting_user';
+
+  return {
+    ok: aggregateStatus !== 'needs_review',
+    readOnly: true,
+    jobId: meta.job_id,
+    backend: 'desktop',
+    mode: meta.mode,
+    status: aggregateStatus,
+    observedAt,
+    totalUnits,
+    verifiedUnits,
+    failedUnits,
+    observingUnits,
+    awaitingUnits,
+    relayDirExists,
+    relayCleaned: Boolean(meta.relay_cleaned),
+    units,
   };
 }
 

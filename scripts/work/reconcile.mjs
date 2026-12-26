@@ -12,6 +12,11 @@ export function isRegression(before, after) {
 export function resolveJob(job, receipt) {
   const old = job.state;
   const state = typeof receipt === 'string' ? receipt : receipt?.state ?? receipt?.status;
+  const jobAccount = job.accountHash || job.payload?.accountHash || null;
+  const receiptAccount = (receipt && typeof receipt === 'object' && receipt.accountHash) ? receipt.accountHash : null;
+  if (jobAccount && receiptAccount && String(jobAccount) !== String(receiptAccount)) {
+    return 'uncertain';
+  }
   const evidence = receipt?.resultDigest || job.payload?.resultDigest;
   const hasDigest = typeof evidence === 'string' && /^[a-f0-9]{64}$/i.test(evidence);
   if (receipt && ((receipt.jobId && receipt.jobId !== job.jobId) ||
@@ -32,11 +37,21 @@ export function reconcileTask(task, { currentDigests, receipts, workspaceRoot } 
     readOnlyReconcile: true, overwrites: 0, submits: 0, resubmits: 0,
   };
   for (const job of task.jobRefs) {
+    const jobAccount = job.accountHash || job.payload?.accountHash || null;
+    const acctKey = jobAccount ? `${job.backend}:${jobAccount}:${job.jobId}` : null;
     const key = job.backend + ':' + job.jobId;
-    const bare = task.jobRefs.filter(j => j.jobId === job.jobId).length === 1;
-    const receipt = receipts && Object.hasOwn(receipts, key) ? receipts[key]
-      : receipts && Object.hasOwn(receipts, job.jobId)
-        ? (bare ? receipts[job.jobId] : { state: 'uncertain' }) : null;
+    const bareCount = task.jobRefs.filter(j => j.jobId === job.jobId).length;
+    const pairCount = task.jobRefs.filter(j => j.backend === job.backend && j.jobId === job.jobId).length;
+    let receipt = null;
+    if (receipts) {
+      if (acctKey && Object.hasOwn(receipts, acctKey)) {
+        receipt = receipts[acctKey];
+      } else if (Object.hasOwn(receipts, key)) {
+        receipt = pairCount === 1 ? receipts[key] : { state: 'uncertain' };
+      } else if (Object.hasOwn(receipts, job.jobId)) {
+        receipt = bareCount === 1 ? receipts[job.jobId] : { state: 'uncertain' };
+      }
+    }
     const state = resolveJob(job, receipt);
     const bucket = terminal.has(state) ? 'failed' : state === 'uncertain' ? 'uncertain'
       : state === 'completed' ? 'completed'

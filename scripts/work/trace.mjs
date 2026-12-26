@@ -125,6 +125,7 @@ export function replayTurnEvents(input = {}) {
   const events = Array.isArray(input.events) ? input.events : [];
   const uniqueThreads = new Set();
   const uniqueGenerations = new Map();
+  const verifiedGenerations = new Set();
   const completedKeys = new Set();
   const retrievalKeys = new Set();
 
@@ -133,6 +134,7 @@ export function replayTurnEvents(input = {}) {
     const threadKey = `${t.backend || 'codex'}:${t.threadId}`;
     uniqueThreads.add(threadKey);
     const genKey = `${threadKey}:${t.turnId}`;
+    if (t.threadId && t.turnId) verifiedGenerations.add(genKey);
     if (!uniqueGenerations.has(genKey)) {
       uniqueGenerations.set(genKey, { purpose: t.purpose === 'production' ? 'production' : 'test' });
     }
@@ -155,6 +157,7 @@ export function replayTurnEvents(input = {}) {
     if (ev.eventType === 'route_skipped' && ev.reasonCode) skipReason = ev.reasonCode;
     if (ev.eventType === 'generation' && genKey && !ev.inherited) {
       uniqueThreads.add(`${ev.backend || 'codex'}:${ev.threadId || ev.jobId}`);
+      if (ev.threadId && ev.turnId) verifiedGenerations.add(genKey);
       if (!uniqueGenerations.has(genKey)) {
         uniqueGenerations.set(genKey, { purpose: ev.purpose === 'production' ? 'production' : 'test' });
       }
@@ -183,12 +186,22 @@ export function replayTurnEvents(input = {}) {
 
   const completed = completedKeys.size || (completedSec !== null ? 1 : 0);
   const retrievals = retrievalKeys.size;
+  const missingLogs = Array.isArray(input.missingLogs) ? input.missingLogs.map((x) => redactText(x)) : [];
+  const untraceableGenerations = events.filter(
+    (ev) => ev && ev.eventType === 'generation' && !ev.inherited && (!ev.threadId || !ev.turnId),
+  ).length;
+  const hasMissingLogs = missingLogs.length > 0 || untraceableGenerations > 0;
   return envelope({
     ok: true,
     code: 'OK',
     data: {
       threads: uniqueThreads.size,
       generations: uniqueGenerations.size,
+      generationsLowerBound: verifiedGenerations.size,
+      hasMissingLogs,
+      missingLogs,
+      untraceableGenerations,
+      billingClaimForbidden: true,
       test,
       production,
       completed,
