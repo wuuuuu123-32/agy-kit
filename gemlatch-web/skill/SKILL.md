@@ -8,8 +8,18 @@ description: 预计新增合计 ≥8000 字独立长稿/多日讲义初稿、大
 
 长任务默认使用独立托管 `--hosted`。用户只需交代任务，AGY 自动解析账号、启动监控并派单。旧 `--watch` 只作显式兼容，禁止与托管混用。网页仅限用户显式要求。
 
+**日常短入口（免读源码）**：执行已验证的派单流程默认只读规格、用法、健康状态与异常码；**严禁在日常派单前通读 `relay-*.mjs` 源码**，也不要先 `plan` 再 `oneshot` 建同一单（未结旧单只 `host await` / `collect`）。仅修改接力框架或排查特定错误码时按 `agy-map.mjs` 定位相关片段。
+
+~~~powershell
+$S = Join-Path $HOME '.gemini\config\skills\gemlatch-web\scripts'
+node "$S\gemlatch-cli.mjs" host ensure --workdir $PWD.Path
+node "$S\gemlatch-cli.mjs" host oneshot --dry-run --spec <spec.json> --workdir $PWD.Path   # 预演校验（≈110 字节，不建单不发送）
+node "$S\gemlatch-cli.mjs" host oneshot --live-ui --spec <spec.json> --workdir $PWD.Path --timeout-ms 1800000
+node "$S\gemlatch-cli.mjs" collect --hosted <job_id>
+~~~
+
 1. 根目录固定使用非隐藏独立目录，如 `E:/agy-desktop-relay01`。禁止挂载工作区、台账或敏感材料。先看本轮指令及本机 `ui.noFocus`、`ui.noPopup`。用户说“我来”“别打扰”“别弹窗”或免打扰开启时只建包，使用 `batch plan --hosted --spec <文件> --workdir <目录>` 和 `relay copy --job <id>` 供手动触发。禁止 UIA、开窗、截图、剪贴板和自动发送。`--local-only` 不写接力目录，`--dry-run` 不建包、不返回触发句。
-2. 运行 `gemlatch-cli.mjs host ensure --workdir <目录>`。若返回 `start_daemon_required`，AGY 用 `run_command(IsDaemon: true)` 启动返回的 `daemonCommand`，再确认 live。仅用专用接力目录。规格支持 1–12 单元与 groups，长稿按预计耗时拆短批。不要重复通读源码或把正文和整棵控件树塞进上下文。
+2. 运行 `gemlatch-cli.mjs host ensure --workdir <目录>`。若返回 `start_daemon_required`，AGY 用 `run_command(IsDaemon: true)` 启动返回的 `daemonCommand`，再确认 live（实测 2026-12-26：AGY 命令环境中 `host ensure --start` 的分离进程跨命令会被回收，因此未获独立宿主验证前仍保留 `IsDaemon: true`）。仅用专用接力目录。规格支持 1–12 单元与 groups，长稿按预计耗时拆短批。不要重复通读源码或把正文和整棵控件树塞进上下文。
 3. 日常用 `gemlatch-cli.mjs host oneshot --live-ui --spec <文件> --workdir <目录> --timeout-ms 1800000` 一次建单、直发、等待。不要先 plan 同一单。仅首发可临时展开已最小化窗口，期间可能可见。首发结束后仅当窗口身份、前台和最近输入未变才尝试收回。已接管、最小化、草稿、权限或会话不明均应尊重用户当前状态。禁止使用 `desktop-control`、`focusFallback`、旧 `dispatch-desktop.ps1` 或自写脚本强行点击、停止、取消或重派。窗口未启动或不可用时报告原因。
 4. 宿主 `--auto-continue` 只读检查，不展开窗口。最小化时只看文件，自动续发暂停。可见且确认断联或持续停滞时，核对绑定、账号、无草稿和权限弹窗，双检后只允许发送“继续”。最多 5 次，每次间隔至少 30 秒，上次有新进展才可再续。发送不明禁止重试。界面显示生成中或被最小化时继续有界等待，距最近进展满 10 分钟仍无变化则报告阻塞。某一份缺章节可先收齐其余文件，不能自动覆盖。不要用 `schedule`、截图、频繁 status 查询代替等待。命令断开优先一次 `host await --job <id> --workdir <目录>`，超时或状态冲突不擅自停止回答、另开任务或转网页。
 5. `collect --hosted <id>` 显式校验回写，托管保留接力目录。区分收到、格式通过、回写和内容终审。手改后用 `relay revise --job <id> --unit <uid>`，终审前 `relay manifest --job <id> --out <json>` 纳入计划页给 `page-qa.mjs --manifest`。查询 `status`、`read`、`relay doctor` 只读。

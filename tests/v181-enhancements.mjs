@@ -171,7 +171,48 @@ test('scripts/agy-run.ps1 直包执行、精简输出并精确透传退出码', 
   );
   assert.equal(rFail.status, 17, rFail.stdout + rFail.stderr);
   assert.match(rFail.stdout, /boom_17/);
+  assert.doesNotMatch(rFail.stdout, /agy-run:brief_failed/);
   assert.match(rFail.stdout, /原命令退出码 17/);
+
+  // 摘要失败但原命令成功：保留真实 brief 失败、禁止自动重跑原命令
+  const cnDir = path.join(d, '中文 路径');
+  fs.mkdirSync(cnDir, { recursive: true });
+  const counterFile = path.join(cnDir, 'run-count.txt');
+  const badLog = path.join(cnDir, '坏编码.log');
+  const badCmd = `Add-Content -LiteralPath '${counterFile.replace(/'/g, "''")}' -Value '1'; [Console]::OpenStandardOutput().Write([byte[]](0xff,0x80), 0, 2); exit 0`;
+  const rBriefFail = spawnSync(
+    shellExe,
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', runner, '-Command', badCmd, '-LogFile', badLog],
+    { encoding: 'utf8', windowsHide: true }
+  );
+  assert.equal(rBriefFail.status, 2, rBriefFail.stdout + rBriefFail.stderr);
+  assert.match(rBriefFail.stdout, /agy-run:brief_failed/);
+  assert.match(rBriefFail.stdout, /command_exit=0; no auto-rerun/);
+  assert.equal(fs.readFileSync(counterFile, 'utf8').trim().split(/\r?\n/).length, 1);
+
+  // 原命令输出含 NUL 的二进制字节：只报大小、类型、读取方式，不误报 brief_failed
+  const binLog = path.join(cnDir, '二进制.png');
+  const binCmd = '[Console]::OpenStandardOutput().Write([byte[]](0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00), 0, 10); exit 0';
+  const rBin = spawnSync(
+    shellExe,
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', runner, '-Command', binCmd, '-LogFile', binLog],
+    { encoding: 'utf8', windowsHide: true }
+  );
+  assert.equal(rBin.status, 0, rBin.stdout + rBin.stderr);
+  assert.doesNotMatch(rBin.stdout, /agy-run:brief_failed/);
+  assert.match(rBin.stdout, /二进制\/含空字符/);
+  assert.match(rBin.stdout, /type=png/);
+
+  // -Command 模式下原生程序非零退出码（无显式 exit）必须透传，且无虚假 brief_failed
+  const logNative = path.join(cnDir, 'native9.log');
+  const rNative = spawnSync(
+    shellExe,
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', runner, '-Command', 'node --nonexistent-flag-999', '-LogFile', logNative],
+    { encoding: 'utf8', windowsHide: true }
+  );
+  assert.equal(rNative.status, 9, rNative.stdout + rNative.stderr);
+  assert.doesNotMatch(rNative.stdout, /agy-run:brief_failed/);
+  assert.match(rNative.stdout, /原命令退出码 9/);
 });
 
 test('agy-dashboard 诊断洞察：高耗工具 Top-10 与缓存断崖脱敏输出', async (t) => {

@@ -48,7 +48,9 @@ export function brief(text,{budget=1800,range}={}) {
   const priority=[errors[0],errors.at(-1),stats.at(-1),tails.at(-1),places[0],errors[0]+1,
     ...errors.slice(1,5),...stats.reverse(),...errors.slice(5),...places,
     ...errors.flatMap(i=>[i+1,i-1]),...heads,...tails.reverse()];
-  const header='[已精简 '+rows.length+' 行，诊断候选 '+signals+' 行；有省略，按原行号 --lines 起:止 补读，成功与否看退出码]';
+  const idxNote=(budget>=1000 && errors.length>1)?'；错行:'+errors.slice(0,8).map(i=>i+1).join(',')+(errors.length>8?'…':''):'';
+  const singleNote=rows.length===1?'（单行超长，补读请加大 --budget 或按字符截取）':'';
+  const header='[已精简 '+rows.length+' 行，诊断候选 '+signals+' 行'+idxNote+singleNote+'；有省略，按原行号 --lines 起:止 补读，成功与否看退出码]';
   const selected=new Map();
   let left=budget-header.length;
   for(const i of priority){
@@ -59,6 +61,17 @@ export function brief(text,{budget=1800,range}={}) {
     left-=item.length+1;
   }
   return [header,...[...selected.keys()].sort((a,b)=>a-b).map(i=>selected.get(i))].join('\n');
+}
+
+function detectBinaryKind(buf,file){
+  if(buf.length>=8&&buf[0]===0x89&&buf[1]===0x50&&buf[2]===0x4e&&buf[3]===0x47) return 'png';
+  if(buf.length>=4&&buf[0]===0x25&&buf[1]===0x50&&buf[2]===0x44&&buf[3]===0x46) return 'pdf';
+  if(buf.length>=4&&buf[0]===0x50&&buf[1]===0x4b&&buf[2]===0x03&&buf[3]===0x04) return 'zip/office';
+  if(buf.length>=16&&buf.subarray(0,16).toString('latin1').startsWith('SQLite format 3')) return 'sqlite';
+  if(buf.length>=2&&buf[0]===0x4d&&buf[1]===0x5a) return 'pe/exe';
+  if(buf.length>=4&&buf[0]===0x7f&&buf[1]===0x45&&buf[2]===0x4c&&buf[3]===0x46) return 'elf';
+  const m=/\.([a-z0-9]{1,8})$/i.exec(file);
+  return m?'binary/'+m[1].toLowerCase():'binary/nul';
 }
 
 function main([file,...args]){
@@ -76,6 +89,13 @@ function main([file,...args]){
   if(!stat.isFile()||stat.size>16*1024*1024) throw Error('仅支持不超过 16 MiB 的普通文件');
   const buf=readFileSync(file);
   const enc=buf[0]===255 && buf[1]===254?'utf-16le':buf[0]===254 && buf[1]===255?'utf-16be':'utf-8';
+  if(enc==='utf-8'&&buf.includes(0)){
+    const kind=detectBinaryKind(buf,file);
+    if(code) process.stdout.write('[原命令退出码 '+code+']\n');
+    process.stdout.write('[二进制/含空字符，未按文本展开 | size='+stat.size+'B | type='+kind+' | read=专用工具或按字节偏移读取]');
+    process.exitCode=code;
+    return;
+  }
   const text=new TextDecoder(enc,{fatal:true}).decode(buf);
   const result=brief(text,opts);
   if(code) process.stdout.write('[原命令退出码 '+code+']\n');

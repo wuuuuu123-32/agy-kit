@@ -33,5 +33,17 @@ try{
   assert.deepEqual(readFileSync(file),raw);
   writeFileSync(file,Buffer.from([0xff,0x80]));
   assert.equal(run().status,2);
+  // Binary / NUL file CLI summary: size, type, read method (API brief() still rejects NUL above)
+  const binFile=join(dir,'样本.png');
+  writeFileSync(binFile,Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x01,0x02,0x03]));
+  const binRes=spawnSync(process.execPath,[script,binFile],{encoding:'utf8',windowsHide:true});
+  assert.equal(binRes.status,0);
+  assert.match(binRes.stdout,/size=12B/);
+  assert.match(binRes.stdout,/type=png/);
+  // Three independent failures + failure line index + ultra-long single line hint
+  const multi='ok\n'.repeat(200)+'ERROR alpha\n'+'ok\n'.repeat(200)+'ERROR beta\n'+'ok\n'.repeat(200)+'ERROR gamma\n'+'ok\n'.repeat(200);
+  const mOut=brief(multi,{budget:1800});
+  for(const t of ['201│ERROR alpha','402│ERROR beta','603│ERROR gamma','错行:201,402,603']) assert.ok(mOut.includes(t),t);
+  assert.match(brief(long),/单行超长/);
 }finally{rmSync(dir,{recursive:true,force:true});}
 console.log('PASS agy-brief');

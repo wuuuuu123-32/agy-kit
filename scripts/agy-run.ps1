@@ -147,8 +147,10 @@ try {
             "`$ProgressPreference = 'SilentlyContinue'"
             "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(`$false)"
             "`$OutputEncoding = [System.Text.UTF8Encoding]::new(`$false)"
+            "`$global:LASTEXITCODE = 0"
         ) -join "`r`n"
-        $scriptBody = $scriptHeader + "`r`n" + $Command + "`r`n"
+        $scriptFooter = "if (`$null -ne `$global:LASTEXITCODE -and `$global:LASTEXITCODE -ne 0) { exit `$global:LASTEXITCODE }"
+        $scriptBody = $scriptHeader + "`r`n" + $Command + "`r`n" + $scriptFooter + "`r`n"
         [System.IO.File]::WriteAllText($tmpScript, $scriptBody, $utf8WithBom)
         $psi.FileName = $shellExe
         $psi.Arguments = Format-NativeArg -ArgsList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-InputFormat', 'None', '-File', $tmpScript)
@@ -226,10 +228,15 @@ $briefRc = 0
 try {
     $OutputEncoding = $utf8NoBom
     [Console]::OutputEncoding = $utf8NoBom
-    & node $briefScript $LogFile --budget $Budget --exit $rc
+    # Only the wrapper propagates the command exit status.
+    if ($rc -ne 0) {
+        $label = [regex]::Unescape('\u539f\u547d\u4ee4\u9000\u51fa\u7801')
+        Write-Output "[$label $rc]"
+    }
+    & node $briefScript $LogFile --budget $Budget
     $briefRc = $LASTEXITCODE
     if ($briefRc -ne 0) {
-        Write-Output ("[agy-run:brief_failed] agy-brief exited with code $briefRc")
+        Write-Output ("[agy-run:brief_failed] agy-brief exited with code $briefRc (command_exit=$rc; no auto-rerun)")
     }
     if (-not $QuietPath) {
         $lblLog = [regex]::Unescape('\u539f\u6587\u65e5\u5fd7')
