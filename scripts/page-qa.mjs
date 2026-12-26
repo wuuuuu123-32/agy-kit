@@ -91,6 +91,7 @@ let rubric = null;
 let scanIdArg = '';
 let manifestPath = '';
 let allPending = false;
+let short = false;
 const targets = [];
 
 for (let i = 0; i < rest.length; i++) {
@@ -101,13 +102,41 @@ for (let i = 0; i < rest.length; i++) {
     rubric = String(rest[++i]);
   } else if (a === '--scan' && rest[i + 1]) {
     scanIdArg = String(rest[++i]);
-  } else if (a === '--manifest' && rest[i + 1]) {
+  } else if (a === '--short') {
+    short = true;
+  } else if (a === '--manifest') {
+    if(!rest[i+1]||rest[i+1].startsWith('--')||manifestPath){
+      console.log(JSON.stringify({ok:false,reason:'invalid_manifest'}));process.exit(2);
+    }
     manifestPath = String(rest[++i]);
   } else if (a === '--all-pending') {
     allPending = true;
   } else {
     targets.push(a);
   }
+}
+
+// 短回执只返回页码。完整文件名仍在原目录和扫描缓存中，省略不得等同于通过。
+function pageRanges(numbers) {
+  const ranges=[];
+  for(const n of numbers) {
+    const prev=ranges.at(-1);
+    if(prev&&prev[1]+1===n)prev[1]=n;
+    else ranges.push([n,n]);
+  }
+  return {count:numbers.length,ranges:ranges.slice(0,10).map(([a,b])=>a===b?String(a):a+'-'+b),more:ranges.length>10};
+}
+function emit(report) {
+  if(!short){console.log(JSON.stringify(report));return;}
+  const out={ok:report.ok,scan_id:report.scan_id,count:report.count,expected:report.expected,
+    expected_mismatch:report.expected_mismatch,version_mismatch:report.version_mismatch,
+    version_mismatch_count:report.version_mismatches?.length,missing_count:report.missing_pages?.length,
+    removed_count:report.removed?.length,approved_count:report.approved?.length,
+    format_ok:report.format_ok,visual_qa_passed:report.visual_qa_passed,
+    content_verified:report.content_verified,retrieved:report.retrieved,
+    visual_passed_count:report.visual_passed_count,
+    pending:pageRanges(report.pending.map(it=>it.page)),suspect_blank:pageRanges(report.suspect_blank.map(it=>it.page))};
+  console.log(JSON.stringify(out));
 }
 
 function loadManifest(file) {
@@ -119,10 +148,16 @@ function loadManifest(file) {
     throw new Error('invalid_manifest');
   }
   const expectedFiles = [];
+  const bindings=new Map();
   const docStatus = [];
   for (const item of obj.items) {
     const pagesList = Array.isArray(item.pages) ? item.pages.map(String) : [];
-    for (const p of pagesList) expectedFiles.push(p);
+    if(!pagesList.length)throw Error('empty_page_map');
+    for (const [index,p] of pagesList.entries()) {
+      if(!IMAGE_RE.test(p)||path.basename(p)!==p||bindings.has(p))throw Error('invalid_page_map');
+      bindings.set(p,JSON.stringify([item.id||'',item.final_digest||item.raw_digest||'',index]));
+      expectedFiles.push(p);
+    }
     let versionOk = true;
     let currentDigest = null;
     let versionReason = '';
@@ -161,12 +196,19 @@ function loadManifest(file) {
       version_reason: versionReason,
     });
   }
-  return { expectedFiles, docStatus, totalDocs: obj.items.length };
+  if(!expectedFiles.length)throw Error('empty_page_map');
+  return { expectedFiles, docStatus, totalDocs: obj.items.length,bindings };
 }
 
 if (expectedCount !== null && (!Number.isSafeInteger(expectedCount) || expectedCount < 1)) {
   console.log(JSON.stringify({ ok: false, reason: 'invalid_expected' }));
   process.exit(2);
+}
+let manifestInfo;
+try {manifestInfo=loadManifest(manifestPath);}
+catch {console.log(JSON.stringify({ok:false,reason:'invalid_manifest'}));process.exit(2);}
+if(cmd==='approve'&&manifestInfo?.docStatus.some(item=>!item.version_ok)){
+  console.log(JSON.stringify({ok:false,reason:'version_mismatch'}));process.exit(1);
 }
 const previous = readCacheSafe(cacheFile);
 const activeRubric = rubric || previous.rubric || 'v1';
@@ -188,7 +230,8 @@ names.forEach((name, idx) => {
     console.log(JSON.stringify({ ok: false, reason: 'empty_image', file: name }));
     process.exit(1);
   }
-  const digest = hashImage(activeRubric, name, data);
+  const binding=manifestInfo?.bindings.get(name);
+  const digest = hashImage(binding?activeRubric+'\0'+binding:activeRubric, name, data);
   pages[name] = digest;
   pageMap[String(pageNum)] = name;
   if (data.length < MIN_NONBLANK_BYTES) {
@@ -199,13 +242,6 @@ names.forEach((name, idx) => {
 });
 
 if (cmd === 'scan') {
-  let manifestInfo = null;
-  try {
-    manifestInfo = loadManifest(manifestPath);
-  } catch {
-    console.log(JSON.stringify({ ok: false, reason: 'invalid_manifest' }));
-    process.exit(2);
-  }
   const scanId = randomUUID();
   const removed = Object.keys(previous.pages).filter((n) => !pages[n]);
   const pending = names
@@ -218,7 +254,7 @@ if (cmd === 'scan') {
     ? manifestInfo.docStatus.filter((d) => !d.version_ok).map((d) => ({ id: d.id, reason: d.version_reason }))
     : [];
   const effectiveExpected = expectedCount ?? (manifestInfo ? manifestInfo.expectedFiles.length : null);
-  const expectedMismatch = (effectiveExpected !== null && Number.isFinite(effectiveExpected) && names.length !== effectiveExpected) || missingPages.length > 0;
+  const expectedMismatch = (effectiveExpected !== null && Number.isFinite(effectiveExpected) && names.length !== effectiveExpected) || missingPages.length > 0 || Boolean(manifestInfo&&manifestInfo.expectedFiles.length!==names.length);
   const hasHardFail = expectedMismatch || versionMismatchDocs.length > 0;
   const docsWithPages = manifestInfo
     ? manifestInfo.docStatus.map(({ expected_file_list, ...pub }) => ({
@@ -261,7 +297,7 @@ if (cmd === 'scan') {
     retrieved: manifestInfo ? manifestInfo.docStatus.every((d) => d.retrieved) : false,
     ...(docsWithPages ? { docs: docsWithPages } : {}),
   };
-  console.log(JSON.stringify(out));
+  emit(out);
   process.exit(hasHardFail ? 2 : 0);
 }
 
@@ -312,7 +348,7 @@ if (allPending) {
 
 const blocked = suspectBlank.filter(it => approveNames.includes(it.file));
 if (blocked.length) {
-  console.log(JSON.stringify({ ok: false, reason: 'suspect_blank', suspect_blank: blocked }));
+  console.log(JSON.stringify({ ok: false, reason: 'suspect_blank', suspect_blank: short?pageRanges(blocked.map(it=>it.page)):blocked }));
   process.exit(1);
 }
 for (const n of approveNames) {
@@ -332,11 +368,11 @@ writeCacheAtomic(cacheFile, {
   passed,
 });
 
-console.log(JSON.stringify({
+emit({
   ok: true,
   scan_id: previous.scan_id,
   approved: approveNames,
   count: names.length,
   suspect_blank: suspectBlank,
   pending: remainingPending,
-}));
+});

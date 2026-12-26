@@ -825,3 +825,45 @@ test('单命令 CLI 主动启用才建任务，预演、仅本地和免打扰无
     if(quiet===undefined)delete process.env.AGY_UI_QUIET;else process.env.AGY_UI_QUIET=quiet;
   }
 });
+
+test('批量 QA 短回执保留异常和审批边界，修改文稿只作废相关页',t=>{
+  const {dir}=makeEnv(t);
+  const pages=join(dir,'pages');
+  fs.mkdirSync(pages);
+  const files=Array.from({length:92},(_,i)=>'page_'+(i+1)+'.png');
+  for(const name of files)fs.writeFileSync(join(pages,name),Buffer.alloc(5000,1));
+  const doc=join(dir,'doc.md');
+  const path=join(dir,'manifest.json');
+  fs.writeFileSync(doc,'old');
+  const items=[{id:'a',pages:[files[0]],doc_path:doc,final_digest:sha256('old')},{id:'b',pages:files.slice(1)}];
+  const save=()=>fs.writeFileSync(path,JSON.stringify({items}));
+  save();
+  const run=(...args)=>{
+    const r=spawnSync(process.execPath,[pageQaScript,pages,...args],{encoding:'utf8',windowsHide:true});
+    if(args.includes('--short'))assert.ok(Buffer.byteLength(r.stdout)<=1024);
+    return JSON.parse(r.stdout);
+  };
+  const scan=()=>run('scan','--manifest',path,'--short');
+  const initial=scan();
+  assert.equal(initial.pending.count,92);
+  assert.deepEqual(initial.pending.ranges,['1-92']);
+  assert.equal(initial.visual_qa_passed,false);
+  const approve=['approve','--short','--scan',initial.scan_id,'--all-pending'];
+  assert.equal(run(...approve).ok,false);
+  fs.writeFileSync(doc,'new');
+  assert.equal(run(...approve,'--manifest',path).reason,'version_mismatch');
+  fs.writeFileSync(doc,'old');
+  assert.equal(run(...approve,'--manifest',path).approved_count,92);
+  assert.equal(scan().visual_qa_passed,true);
+  fs.writeFileSync(doc,'new');
+  items[0].final_digest=sha256('new');save();
+  assert.deepEqual(scan().pending.ranges,['1']);
+  for(let i=2;i<40;i+=2)fs.writeFileSync(join(pages,files[i]),Buffer.alloc(17,5));
+  const changed=scan();
+  assert.equal(changed.pending.more,true);
+  assert.equal(changed.suspect_blank.count,19);
+  items[1].pages.push(files[0]);save();
+  assert.equal(scan().reason,'invalid_manifest');
+  items[1].pages=[];save();
+  assert.equal(scan().reason,'invalid_manifest');
+});
