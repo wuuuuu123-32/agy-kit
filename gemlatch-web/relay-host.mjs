@@ -118,7 +118,7 @@ async function tick(sc,db,h,row,autoOpts={}){
     instrument(db,h,id,next.owner?'observing':next.state);
 
     // 可选受限断联自动续跑（默认关闭，仅在显式 --auto-continue 时启用；同一串行 tick 内执行，零 rev 冲突）
-    if(autoOpts.autoContinue&&next.owner&&next.sentAt&&next.binding&&next.sessionMeta){
+    if(!autoOpts.signal?.aborted&&autoOpts.autoContinue&&next.owner&&next.sentAt&&next.binding&&next.sessionMeta){
       const policy=autoOpts.continuePolicy||PRACTICAL_CONTINUE_POLICY;
       const readPrefs=autoOpts.prefsReader||(()=>readTrustedPreferences({workDbPath:process.env.AGY_WORK_DB||'',overrides:{autoAllowed:true}}));
       const prefs=readPrefs();
@@ -238,12 +238,12 @@ async function tick(sc,db,h,row,autoOpts={}){
             confirmStillSafe:async(...args)=>{
               if(stillSafe&&!await stillSafe(...args))return false;
               const current=readPrefs();
-              if(current.quietOn||current.noFocus||current.noPopup||!current.autoAllowed)return false;
+              if(autoOpts.signal?.aborted||current.quietOn||current.noFocus||current.noPopup||!current.autoAllowed)return false;
               const fresh=await scanAsync(loc,next,Date.now(),{forceHash:true});
               return !fresh.changed&&!fresh.writing&&!fresh.failed&&fresh.ok===next.ok&&
                 query(db)?.owner===h&&rowActive(entry(db,id));
             },
-            sendLiteralOnce:(...args)=>transport.sendLiteralOnce(...args),
+            sendLiteralOnce:(...args)=>autoOpts.signal?.aborted?false:transport.sendLiteralOnce(...args),
           };
           // Permit observation of pending units on a soft failure, never a send.
           if(next.failed)await probeFn();
@@ -274,15 +274,60 @@ async function tick(sc,db,h,row,autoOpts={}){
   finally{j.close();}
 }
 
+// Optional single-command monitor. It cannot outlive the caller. The normal
+// durable host remains the default. An inline owner never adopts other jobs.
+const inlineOwner=h=>typeof h?.owner==='string'&&h.owner.startsWith('inline:');
+function allowedOwner(h,sc) {
+  if(sc.inline)return h?.owner===sc.inline.owner;
+  return !inlineOwner(h);
+}
+export async function withInlineMonitor(sc,{job=null,autoContinue=false}={},work){
+  check(typeof work==='function'&&!sc.inline,'invalid_operation');
+  // Resuming is file-only, and is restricted to an existing registration.
+  if(job){
+    const prior=status(sc,job);
+    check(!autoContinue,'resume_read_only');
+    if(!rowActive({phase:prior.phase}))return {...prior,neverRedispatch:true};
+    check(!['unknown','reserved'].includes(prior.intent),'unresolved_intent');
+  }
+  const controller=new AbortController();
+  const inline={job,owner:'inline:'+randomUUID()};
+  const local={...sc,inline};
+  let ready=false,failure=null,result;
+  const serving=serve(local,{
+    signal:controller.signal,autoContinue,
+    onReady(){ready=true;},
+  }).catch(e=>{failure=e;});
+  try{
+    // serve claims synchronously before its first await. Never start a send
+    // without a live claim, even in the presence of another concurrent host.
+    if(!ready){
+      await serving;
+      throw failure||Error('host_unconfirmed');
+    }
+    result=await work(local);
+  }finally{
+    controller.abort();
+    await serving;
+  }
+  if(failure) return {ok:false,job:inline.job,state:'monitor_lost',neverRedispatch:true};
+  return {...result,host:'offline',monitor:'offline',managed:false,inlineEnded:true,
+    ...(result?.job?{neverRedispatch:true}:{})};
+}
+
 export async function serve(sc,{signal,onReady=()=>{},autoContinue=false,continuePolicy=PRACTICAL_CONTINUE_POLICY,continueCooldownMs=null,probeFactory=null,transportFactory=null,prefsReader=null,continueDelay=null}={}){
-  const db=registry(sc,'init'), owner=randomUUID(), pending=new Map(), lastProbeAt=new Map();
+  const db=registry(sc,'init'), owner=sc.inline?.owner??randomUUID(), pending=new Map(), lastProbeAt=new Map();
   const silentTracker=new Map(), silentDetectedMap=new Map();
   const now=Date.now();
   let lastScanAt=null;
   let exitReason='aborted';
   let claimedHost=false;
-  const autoOpts={autoContinue:Boolean(autoContinue),continuePolicy,continueCooldownMs,probeFactory,transportFactory,prefsReader,continueDelay,lastProbeAt,silentTracker,silentDetectedMap,procBorn:now};
+  const autoOpts={signal,autoContinue:Boolean(autoContinue),continuePolicy,continueCooldownMs,probeFactory,transportFactory,prefsReader,continueDelay,lastProbeAt,silentTracker,silentDetectedMap,procBorn:now};
   try{
+    if(sc.inline){
+      const other=db.prepare("SELECT 1 FROM jobs WHERE phase IN ('queued','observing','lease_wait') AND job<>? LIMIT 1").get(sc.inline.job||'');
+      check(!other,'existing_jobs_require_host');
+    }
     const claimed=db.prepare('INSERT INTO host(id,owner,pid,born,beat) VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,pid=excluded.pid,born=excluded.born,beat=excluded.beat WHERE host.owner IS NULL OR host.beat<=?')
       .run(owner,process.pid,now,now,now-ttl);
     check(claimed.changes===1,'host_busy');
@@ -304,6 +349,7 @@ export async function serve(sc,{signal,onReady=()=>{},autoContinue=false,continu
       if(query(db)?.owner!==owner){exitReason='host_fenced';break;}
       const rows=db.prepare("SELECT * FROM jobs WHERE phase IN ('queued','observing','lease_wait') ORDER BY last_ok ASC LIMIT 32").all();
       for(const row of rows){
+        if(sc.inline&&row.job!==sc.inline.job)continue;
         if(pending.has(row.job))continue;
         lastScanAt=Date.now();
         const p=tick(sc,db,owner,row,autoOpts)
@@ -341,7 +387,13 @@ function register(sc,id){
   check(!m.relay_cleaned&&m.status!=='verified','already_collected');
   const db=registry(sc,'write');
   try{
-    check(live(query(db)),'host_offline');
+    const h=query(db);
+    check(live(h),'host_offline');
+    check(allowedOwner(h,sc),'inline_host_busy');
+    if(sc.inline){
+      check(!sc.inline.job||sc.inline.job===id,'inline_host_busy');
+      sc.inline.job=id;
+    }
     const old=entry(db,id);
     if(old){
       check(old.round===round,'round_changed');
@@ -359,6 +411,7 @@ export function status(sc,id){
     const h=query(db);
     const host=live(h)?'live':'offline';
     if(!id){
+      if(host==='live'&&!allowedOwner(h,sc))return {ok:false,host:'busy',reason:'inline_host_busy'};
       let lastEv=null;
       try{
         const has=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='host_events'").get();
@@ -422,7 +475,9 @@ export async function plan(sc,spec,opts={}) {
     try{hostState=status(sc).host;}catch{hostState='offline';}
     return {ok:true,dryRun:true,state:'dry_run',host:hostState,units:units.length,registered:false,neverRedispatch:true};
   }
-  check(status(sc).host==='live','host_offline');
+  const currentHost=status(sc);
+  check(currentHost.host==='live',currentHost.reason||'host_offline');
+  check(!sc.inline?.job,'inline_host_busy');
   const r=prepareDesktopRelayJob({workdir:sc.work,jobsDir:sc.jobs,desktopRoot:sc.root,
     accountHash:sc.account,units,keepRelay:true});
   try{
@@ -531,6 +586,7 @@ export async function rebind(sc,id){
   const db=registry(sc,'init');
   try{
     check(live(query(db)),'host_offline');
+    check(!inlineOwner(query(db)),'inline_host_busy');
     const old=entry(db,id);
     check(old,'not_registered');
     check(old.round!==round,'round_unchanged');

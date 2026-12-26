@@ -77,6 +77,12 @@ function makeEnv(t) {
     child.once('exit', () => children.delete(child));
     const line = await once(child.stdout, 'data', { signal: AbortSignal.timeout(8000) });
     assert.equal(JSON.parse(String(line[0])).state, 'host_ready');
+    // stdout 仅表示进程已启动。等父进程在 SQLite 里也能读到有效租约。
+    for(let i=0;i<50;i++){
+      if(hostStatus(sc).host==='live')break;
+      await wait(40);
+    }
+    assert.equal(hostStatus(sc).host,'live','host heartbeat not observable after ready');
     return child;
   };
 
@@ -790,4 +796,32 @@ test('R4-01) isAllowedRelayTrigger 严格限定标准接力触发句', () => {
   assert.equal(isAllowedRelayTrigger('随便打一段话'), false);
   assert.equal(isAllowedRelayTrigger(''), false);
   assert.equal(isAllowedRelayTrigger('relay-dr_20261226_194019_451c46/brief.txt ' + 'x'.repeat(400)), false);
+});
+
+test('单命令 CLI 主动启用才建任务，预演、仅本地和免打扰无副作用',async t=>{
+  const {dir,work,jobs,sc}=makeEnv(t);
+  const spec=join(dir,'one.json');
+  fs.writeFileSync(spec,JSON.stringify({units:[{unit_id:'u1',format:'md',out_file:'o.md',prompt:'fixture'}]}));
+  const args=['host','oneshot','--spec',spec,'--workdir',work,'--jobs-dir',jobs,'--inline-host'];
+  const dry=await runCli([...args,'--dry-run']);
+  assert.equal(dry.dryRun,true);
+  assert.equal((await runCli([...args,'--local-only'])).ok,false);
+  assert.equal((await runCli([...args,'--start'])).ok,false);
+  assert.equal((await runCli([...args,'--timeout-ms','0'])).ok,false);
+  assert.equal(fs.existsSync(sc.file),false);
+  const quiet=process.env.AGY_UI_QUIET;
+  process.env.AGY_UI_QUIET='1';
+  try{
+    const r=await runCli([...args,'--live-ui']);
+    assert.equal(r.state,'manual',JSON.stringify(r));
+    assert.equal(r.uiTouched,false);
+    assert.ok(r.inlineEnded);
+    assert.equal(r.host,'offline');
+    assert.ok(Buffer.byteLength(JSON.stringify(r))<=1024);
+    const wait=['host','await','--job',r.job,'--inline-host','--workdir',work,'--jobs-dir',jobs,'--timeout-ms','500'];
+    assert.equal((await runCli([...wait,'--live-ui'])).ok,false);
+    assert.equal((await runCli(wait)).state,'wait_timeout');
+  }finally{
+    if(quiet===undefined)delete process.env.AGY_UI_QUIET;else process.env.AGY_UI_QUIET=quiet;
+  }
 });

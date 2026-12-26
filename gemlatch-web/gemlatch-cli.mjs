@@ -18,6 +18,7 @@ import {
   plan as hostPlan,
   control as hostControl,
   waitResult as hostWaitResult,
+  withInlineMonitor,
   collect as hostCollect,
   rebind as hostRebind,
   prune as hostPrune,
@@ -576,6 +577,7 @@ export function parseCliArgs(argv) {
       case 'dedupe-key': opts.dedupeKey = nextVal(); break;
       case 'max-age-ms': opts.maxAgeMs = Number(nextVal()); break;
       case 'start': opts.start = true; break;
+      case 'inline-host': opts.inlineHost = true; break;
       case 'live-ui': opts.liveUi = true; break;
       case 'live-probe': opts.liveProbe = true; break;
       case 'note': opts.note = nextVal(); break;
@@ -890,6 +892,10 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
     return { ok: false, status: 'param_conflict', reason: 'param_conflict', error: 'hosted 与 watch 不能同时启用', neverRedispatch: true };
   }
   let ctx;
+  if (opts.inlineHost && (!['oneshot','await'].includes(action) || opts.start ||
+      (action==='await'&&(opts.liveUi||opts.localOnly||opts.dryRun)))) {
+    return {ok:false,reason:'param_conflict',neverRedispatch:true};
+  }
   let preSpec = null;
   if ((action === 'plan' || action === 'oneshot') && opts.specFile) {
     preSpec = JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
@@ -927,6 +933,7 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
       case 'ensure': {
         let h = { ok: false, host: 'offline', pid: null, lastBeat: null };
         try { h = hostStatus(sc); } catch {}
+        if (h.host === 'busy') return {...h,neverRedispatch:true};
         if (h.host === 'live') {
           return clampHostReceipt({
             ok: true,
@@ -1037,7 +1044,7 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
         const liveUi = Boolean(opts.liveUi);
         const ms = opts.waitMs ?? opts.timeoutMs ?? 1800000;
         if (!Number.isSafeInteger(ms) || ms < 100 || ms > 14400000) throw new Error('invalid_timeout');
-        const res = await oneshotSubmitAndWait({
+        const submit = (sc) => oneshotSubmitAndWait({
           host: { plan: hostPlan, status: hostStatus, control: hostControl, waitResult: hostWaitResult },
           sc,
           spec,
@@ -1055,6 +1062,9 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
             };
           }) : null,
         });
+        const res = opts.inlineHost
+          ? await withInlineMonitor(sc,{autoContinue:liveUi},submit)
+          : await submit(sc);
         return clampHostReceipt(res);
       }
       case 'continue': {
@@ -1119,7 +1129,10 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
         if (!id) throw new Error('missing_job_id');
         const ms = opts.waitMs ?? opts.timeoutMs ?? 1800000;
         if (!Number.isSafeInteger(ms) || ms < 100 || ms > 14400000) throw new Error('invalid_timeout');
-        return clampHostReceipt(await hostWaitResult(sc, id, ms));
+        const wait = local => hostWaitResult(local,id,ms);
+        return clampHostReceipt(opts.inlineHost
+          ? await withInlineMonitor(sc,{job:id},wait)
+          : await wait(sc));
       }
       case 'follow': {
         if (!id) throw new Error('missing_job_id');
@@ -1340,6 +1353,7 @@ async function handleBatchCommand(action, opts, jobsDir) {
 
 export async function runCli(argv) {
   const { command, positional, opts } = parseCliArgs(argv);
+  if(opts.inlineHost&&command!=='host')return {ok:false,reason:'param_conflict',neverRedispatch:true};
   const jobsDir = opts.jobsDir
     ? resolve(opts.jobsDir)
     : resolveDefaultJobsDir(opts.configPath || '', opts.workdir || '.');

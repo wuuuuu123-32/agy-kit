@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import {
   scope as hostScope,
+  withInlineMonitor,
   serve as hostServe,
   plan as hostPlan,
   control as hostControl,
@@ -533,4 +534,44 @@ test('续发复查期间结果到达，不发送、不误报未知，继续验�
     assert.equal(result.state,'format_ready');
     assert.equal(result.intent,null);
   }finally{ac.abort();await serving;}
+});
+
+test('单命令观察严格隔离，超时可手动恢复，禁止代管无关任务',async t=>{
+  const {sc,writeUnitOutput}=makeEnv(t);
+  const result=await withInlineMonitor(sc,{},async local=>{
+    const plan=await hostPlan(local,{units:makeUnits(2)});
+    assert.ok(plan.job);
+    assert.equal(hostStatus(sc).reason,'inline_host_busy');
+    await assert.rejects(hostPlan(sc,{units:makeUnits(1)}),/inline_host_busy/);
+    await assert.rejects(hostPlan(local,{units:makeUnits(1)}),/inline_host_busy/);
+    const row=hostStatus(local,plan.job);
+    assert.ok(row.managed);
+    hostControl(local,plan.job,'sent',BINDING);
+    writeUnitOutput(plan.job,'u1');
+    return hostWaitResult(local,plan.job,300);
+  });
+  assert.ok(result.inlineEnded);
+  assert.equal(result.state,'wait_timeout');
+  assert.equal(result.managed,false);
+  assert.equal(hostStatus(sc).host,'offline');
+  await assert.rejects(withInlineMonitor(sc,{},()=>assert.fail()),/existing_jobs_require_host/);
+  await assert.rejects(withInlineMonitor(sc,{job:result.job,autoContinue:true},()=>assert.fail()),/resume_read_only/);
+  writeUnitOutput(result.job,'u2');
+  const r=await withInlineMonitor(sc,{job:result.job},local=>hostWaitResult(local,result.job,18000));
+  assert.equal(r.state,'format_ready');
+  assert.equal(r.monitor,'offline');
+  assert.equal(hostStatus(sc).host,'offline');
+  assert.equal((await hostCollect(sc,result.job)).verified,2);
+});
+
+test('单命令发生异常时释放租约，不能抢占已有独立监控',async t=>{
+  const {sc}=makeEnv(t);
+  await assert.rejects(withInlineMonitor(sc,{},()=>{throw Error('test_failure');}),/test_failure/);
+  assert.equal(hostStatus(sc).host,'offline');
+  const ac=new AbortController();
+  const p=hostServe(sc,{signal:ac.signal});
+  try{
+    await assert.rejects(withInlineMonitor(sc,{},()=>assert.fail()),/host_busy/);
+    assert.equal(hostStatus(sc).host,'live');
+  }finally{ac.abort();await p;}
 });

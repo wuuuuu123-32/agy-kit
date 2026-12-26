@@ -1,4 +1,6 @@
 ﻿$ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 的重定向默认编码可能不匹配 Node UTF-8 输出。
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Set-Location (Split-Path $PSScriptRoot)
 $d = Join-Path $env:TEMP ('agy-check-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $d | Out-Null
