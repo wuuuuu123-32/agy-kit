@@ -1,6 +1,7 @@
 // M3 受限桌面 UI 适配器（零外部依赖、自包含、严禁 import plugins/、严禁暴露任意打字接口）。
 // 默认只判不发（影子模式）；仅在显式 liveUiAllowed === true 且全部安全门控通过时，
 // 通过 relay-policy.mjs continueOnce 发送固定字面量 "继续"。
+import {join} from 'node:path';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -114,6 +115,9 @@ export function readTrustedPreferences({ workDbPath = '', env = process.env, ove
     result.source = 'env';
     return result;
   }
+  // Match scripts/work/db.mjs even when the caller has no AGY_WORK_DB override.
+  const home = env?.AGY_WORK_HOME || (env?.LOCALAPPDATA && join(env.LOCALAPPDATA,'agy-kit','work'));
+  workDbPath ||= env?.AGY_WORK_DB || (home && join(home,'state.sqlite'));
   if (workDbPath && fs.existsSync(workDbPath)) {
     let db = null;
     try {

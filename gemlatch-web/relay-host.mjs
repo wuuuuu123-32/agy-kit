@@ -1,4 +1,4 @@
-// Separate long-lived host. No browser, network, UI transport, or model loop.
+// Long-lived file observer. Optional bound UI checks run outside the heartbeat loop.
 // One registry per trusted workdir/account/root. Only explicit registrations are eligible.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -60,6 +60,7 @@ function registry(sc,mode='read'){
     // 兼容迁移旧版 jobs 表
     const cols=new Set(db.prepare('PRAGMA table_info(jobs)').all().map(c=>c.name));
     if(!cols.has('auto_continue_status'))db.exec('ALTER TABLE jobs ADD COLUMN auto_continue_status TEXT');
+    if(!cols.has('hold_reason'))db.exec('ALTER TABLE jobs ADD COLUMN hold_reason TEXT');
     if(!cols.has('auto_continue_at'))db.exec('ALTER TABLE jobs ADD COLUMN auto_continue_at INTEGER');
   }
   return db;
@@ -125,18 +126,22 @@ async function tick(sc,db,h,row,autoOpts={}){
       if(!next.sessionMeta.conversationHash&&!autoOpts.probeFactory&&!prefs.quietOn&&!prefs.noFocus&&!prefs.noPopup&&prefs.autoAllowed===true){
         const lastBindMap=autoOpts.lastProbeAt;
         const lastTry=lastBindMap?.get('bind:'+id)||0;
-        if(Date.now()-lastTry>=4000){
+        if(Date.now()-lastTry>=15000){
           lastBindMap?.set('bind:'+id,Date.now());
           try{
-            const bp=probeLiveGeminiWindow({job:id,round:next.round,binding:next.binding,sessionMeta:next.sessionMeta,prefs,allowRestore:true,practical:policy.practical===true});
+            const bp=await probeLiveGeminiWindow({job:id,round:next.round,binding:next.binding,sessionMeta:next.sessionMeta,prefs,practical:policy.practical===true});
             const sameWin=bp?.raw?.ok&&String(bp.raw.windowId)===String(next.sessionMeta.windowId);
             const sameAcct=!next.sessionMeta.accountUiHash||!bp.raw.accountUiHash||bp.raw.accountUiHash===next.sessionMeta.accountUiHash;
-            if(sameWin&&sameAcct&&bp.raw.conversationHash){
+            if(sameWin&&sameAcct&&bp.raw.appInstance===next.sessionMeta.appInstance&&bp.raw.hasJobIdInDom&&bp.raw.conversationHash){
               const updated=j.signal('session_meta',round,{sessionMeta:{conversationHash:bp.raw.conversationHash,accountUiHash:bp.raw.accountUiHash}});
               if(updated)next.sessionMeta=updated.sessionMeta;
             }
           }catch{}
         }
+      }
+      if(sample.changed){
+        autoOpts.silentTracker.delete(id);
+        autoOpts.silentDetectedMap.delete(id);
       }
       const canContinueCount=policy.practical===true
         ?(!next.intent||(next.intent==='accepted'&&(Number(next.continueCount)||0)<(Number(policy.maxContinues)||5)&&((Number.isFinite(next.continueBaselineOk)&&next.ok>next.continueBaselineOk)||(next.progress!=null&&next.progress!==next.continueBaselineProgress))))
@@ -144,10 +149,10 @@ async function tick(sc,db,h,row,autoOpts={}){
       const hasBoundIdentity=policy.practical===true
         ?Boolean(next.sessionMeta.conversationHash||next.sessionMeta.windowId)
         :Boolean(next.sessionMeta.conversationHash);
-      if(hasBoundIdentity&&next.ok<next.total&&!next.failed&&!next.writing&&canContinueCount){
+      if(hasBoundIdentity&&next.ok<next.total&&(!next.failed||next.state==='check_stall')&&!next.writing&&canContinueCount){
         if(prefs.quietOn||prefs.noFocus||prefs.noPopup||prefs.autoAllowed!==true){
           if(next.state==='check_stall'){
-            db.prepare("UPDATE jobs SET auto_continue_status='held',auto_continue_at=? WHERE job=?").run(Date.now(),id);
+            db.prepare("UPDATE jobs SET auto_continue_status='held',hold_reason='quiet',auto_continue_at=? WHERE job=?").run(Date.now(),id);
           }
           return;
         }
@@ -156,15 +161,14 @@ async function tick(sc,db,h,row,autoOpts={}){
         const lastRef=Math.max(next.sentAt||0,next.progress||0,next.continuedAt||0,next.resumedFromSleepAt||0);
         const lastProbeMap=autoOpts.lastProbeAt;
         const lastProbe=lastProbeMap?.get(id)||0;
-        const probeFn=autoOpts.probeFactory
+        const readProbe=autoOpts.probeFactory
           ?autoOpts.probeFactory(next,prefs)
           :(()=>{
               let prevDigest='';
               return async()=>{
-                const r=probeLiveGeminiWindow({
+                const r=await probeLiveGeminiWindow({
                   job:id,round:next.round,binding:next.binding,sessionMeta:next.sessionMeta,
                   prefs,observerHealthy:true,remainingConfirmed:true,prevDomDigest:prevDigest,
-                  allowRestore:true,
                   silentStall:Boolean(silentDetectedMap?.get(id)),
                   practical:policy.practical===true,
                 });
@@ -172,9 +176,14 @@ async function tick(sc,db,h,row,autoOpts={}){
                 return r.evidence;
               };
             })();
+        let lastEvidence=null;
+        const probeFn=async()=>{
+          lastEvidence=await readProbe();
+          return lastEvidence;
+        };
         // 双通道断联/停滞感知：距上次进展/发送/续跑 >=15s 且尚未有有效 ended，每 15s 探测一次
         const hasFreshEnd=next.endAt&&next.endAt>=lastRef;
-        if(!hasFreshEnd&&Date.now()-lastRef>=15000&&Date.now()-lastProbe>=15000){
+        if(next.state!=='check_stall'&&!hasFreshEnd&&Date.now()-lastRef>=15000&&Date.now()-lastProbe>=15000){
           lastProbeMap?.set(id,Date.now());
           try{
             const ev=await probeFn();
@@ -207,7 +216,7 @@ async function tick(sc,db,h,row,autoOpts={}){
                 silentTracker?.delete(id);
                 silentDetectedMap?.delete(id);
               }
-            }else if(ev&&!ev.notGenerating){
+            }else{
               silentTracker?.delete(id);
               silentDetectedMap?.delete(id);
             }
@@ -219,23 +228,40 @@ async function tick(sc,db,h,row,autoOpts={}){
           ?Boolean(row.auto_continue_at&&Date.now()-row.auto_continue_at<cooldownMs)
           :false;
         if(next.state==='check_stall'&&row.auto_continue_status!=='unknown'&&!cooling){
-          db.prepare("UPDATE jobs SET auto_continue_status='probing',auto_continue_at=? WHERE job=?").run(Date.now(),id);
+          db.prepare("UPDATE jobs SET auto_continue_status='probing',hold_reason=NULL,auto_continue_at=? WHERE job=?").run(Date.now(),id);
           const transport=autoOpts.transportFactory
             ?autoOpts.transportFactory(next)
-            :createLocalContinueTransport({sessionMeta:next.sessionMeta,job:id,allowRestore:true,practical:policy.practical===true});
-          const runRes=await executeRestrictedContinue({
+            :createLocalContinueTransport({sessionMeta:next.sessionMeta,job:id,record:(kind,data)=>j.recordWindow(round,kind,data),practical:policy.practical===true});
+          // File activity or user settings may change while UIA is waiting.
+          const stillSafe=transport?.confirmStillSafe?.bind(transport);
+          const guardedTransport={
+            confirmStillSafe:async(...args)=>{
+              if(stillSafe&&!await stillSafe(...args))return false;
+              const current=readPrefs();
+              if(current.quietOn||current.noFocus||current.noPopup||!current.autoAllowed)return false;
+              const fresh=await scanAsync(loc,next,Date.now(),{forceHash:true});
+              return !fresh.changed&&!fresh.writing&&!fresh.failed&&fresh.ok===next.ok&&
+                query(db)?.owner===h&&rowActive(entry(db,id));
+            },
+            sendLiteralOnce:(...args)=>transport.sendLiteralOnce(...args),
+          };
+          // Permit observation of pending units on a soft failure, never a send.
+          if(next.failed)await probeFn();
+          const runRes=next.failed?{result:'hold'}:await executeRestrictedContinue({
             journal:j,owner:h,
             trustedHost:{binding:next.binding,prefs},
             probe:probeFn,
-            transport,
+            transport:typeof transport?.sendLiteralOnce==='function'?guardedTransport:null,
             policy,
             liveUiAllowed:true,
             ...(autoOpts.continueDelay?{delay:autoOpts.continueDelay}:{}),
           });
           const outcome=String(runRes?.result||'hold');
           const st=outcome==='accepted'?'accepted':(outcome==='unknown'?'unknown':'held');
-          db.prepare('UPDATE jobs SET auto_continue_status=?,auto_continue_at=? WHERE job=?').run(st,Date.now(),id);
-          recordHostEvent(db,'auto_continue_'+st,h,autoOpts.procBorn,outcome,Date.now());
+          const reason=st==='held'?holdReason(lastEvidence):null;
+          db.prepare('UPDATE jobs SET auto_continue_status=?,auto_continue_at=?,hold_reason=? WHERE job=? AND round=? AND owner=?')
+            .run(st,Date.now(),reason,id,round,h);
+          recordHostEvent(db,'auto_continue_'+st,h,autoOpts.procBorn,reason||outcome,Date.now());
           if(st==='accepted'){
             silentTracker?.delete(id);
             silentDetectedMap?.delete(id);
@@ -344,8 +370,8 @@ export function status(sc,id){
     check(row,'not_registered');
     const {loc,round,m}=scopedJob(sc,id,row.round);
     const j=fs.existsSync(loc.db)?journal(loc.db,id,{readOnly:true}):null;
-    let s;
-    try{s=j?.read();}finally{j?.close();}
+    let s,windowAudit;
+    try{s=j?.read();windowAudit=j?.windowSummary(round);}finally{j?.close();}
     if(s)check(s.round===round,'round_changed');
     const state=s?.stop?'stopped':m.status==='verified'?'collected':
       !rowActive(row)?row.phase:s?.state||row.phase;
@@ -355,9 +381,11 @@ export function status(sc,id){
     return {ok:true,job:id,host,phase:row.phase,monitor,managed:!!managed,state,
       total:m.units.length,files:s?.files??0,formatOk:s?.ok??0,failed:s?.failed??0,
       rev:s?.rev??0,beat:s?.beat??null,progress:s?.progress??null,
+      lastActivity:Math.max(s?.sentAt||0,s?.progress||0,s?.continuedAt||0,s?.resumedFromSleepAt||0),
       sent:!!s?.sentAt,bound:!!s?.binding,intent:s?.intent??null,
       continueCount:s?.continueCount??0,
       autoContinueStatus:row.auto_continue_status??null,autoContinueAt:row.auto_continue_at??null,
+      holdReason:row.hold_reason??null,windowAudit:windowAudit??null,
       error:row.error||null,contentVerified:false};
   }finally{db.close();}
 }
@@ -435,6 +463,22 @@ export function control(sc,id,kind,binding,sessionMeta=null) {
   }finally{db.close();}
 }
 
+export function holdReason(e) {
+  if(e?.minimized===true)return 'minimized';
+  if(!e?.unlocked||!e.sameWindow||!e.sameAccount||!e.sameConversation)return 'unobservable';
+  if(e.pendingPermission||!e.draftEmpty)return 'user_action';
+  return e.generating===true?'generating':'review';
+}
+
+// A hold is not always actionable. Bound extra waiting by both clocks, even
+// when the caller repeatedly reattaches or the UI shows a stale Stop button.
+export function waitOnHold(s,now) {
+  if(!s.managed||s.state!=='check_stall'||s.autoContinueStatus!=='held')return false;
+  if(!['generating','minimized'].includes(s.holdReason))return false;
+  return s.autoContinueAt<=now && now-s.autoContinueAt<=60000 &&
+    s.lastActivity>0 && now>=s.lastActivity && now-s.lastActivity<600000;
+}
+
 export async function waitResult(sc,id,ms=1800000) {
   check(Number.isSafeInteger(ms)&&ms>=100&&ms<=14400000,'invalid_timeout');
   const end=Date.now()+ms;
@@ -442,16 +486,17 @@ export async function waitResult(sc,id,ms=1800000) {
   let stallGraceStart=0;
   do {
     const s=status(sc,id);
-    // 若宿主正在对 check_stall 进行续跑探测（<=25s），或刚进入 check_stall 尚未被 tick 接管（<=5s），等待结果而不是提前退出
-    const probingContinue=s.state==='check_stall'&&s.autoContinueStatus==='probing'&&s.autoContinueAt&&(Date.now()-s.autoContinueAt<25000);
+    // Wait through the bounded probe and its in-flight reservation, never a committed unknown.
+    const probingContinue=['check_stall','send_unknown'].includes(s.state)&&s.intent!=='unknown'&&
+      s.managed&&s.autoContinueStatus==='probing'&&s.autoContinueAt&&(Date.now()-s.autoContinueAt<55000);
     let waitingFirstTick=false;
-    if(s.state==='check_stall'&&!s.autoContinueStatus&&s.managed){
+    if(s.state==='check_stall'&&(!s.autoContinueStatus||s.autoContinueAt<s.lastActivity)&&s.managed){
       stallGraceStart||=Date.now();
       waitingFirstTick=Date.now()-stallGraceStart<5000;
     }else{
       stallGraceStart=0;
     }
-    if(!probingContinue&&!waitingFirstTick&&(!rowActive({phase:s.phase})||['format_ready','collected','stopped','invalid',
+    if(!probingContinue&&!waitingFirstTick&&!waitOnHold(s,Date.now())&&(!rowActive({phase:s.phase})||['format_ready','collected','stopped','invalid',
       'needs_review','observer_error','send_unknown','check_stall','partial_file',
       'resume_unresolved','clock_skew'].includes(s.state)))return s;
     if(!s.managed){
@@ -502,7 +547,7 @@ export async function rebind(sc,id){
     }
     db.prepare('INSERT INTO jobs_history(job,round,phase,archived_at,reason) VALUES(?,?,?,?,?)')
       .run(old.job,old.round,old.phase,Date.now(),'round_rebound');
-    db.prepare("UPDATE jobs SET round=?,until_ms=?,phase='queued',owner=NULL,last_ok=0,error=NULL WHERE job=?")
+    db.prepare("UPDATE jobs SET round=?,until_ms=?,phase='queued',owner=NULL,last_ok=0,error=NULL,hold_reason=NULL,auto_continue_at=NULL,auto_continue_status=NULL WHERE job=?")
       .run(round,Date.now()+4*3600000,id);
   }finally{db.close();}
   return await attach(sc,id);

@@ -861,6 +861,7 @@ export function verifyAndPromoteUnit(jobMeta, unit, {
     }
     const integrity = checkMarkdownIntegrity(text, {
       requiredSections: unit.required_sections || [],
+      relaxCjkSpacing: true,
       checkLatex: true,
     });
     if (!integrity.ok) {

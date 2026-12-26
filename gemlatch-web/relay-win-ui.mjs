@@ -1,10 +1,13 @@
 // 真实 Gemini Windows App 受限 UIA 适配器（零外部依赖、零剪贴板、零 BringToFront）。
 // 仅支持：只读探针 probe、空任务准备 prepareEmptyTask、固定格式接力触发句投递 deliverBoundTriggerOnce、
 // 以及绑定会话后的固定字面量 "继续" 投递 createLocalContinueTransport。
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseBoundSessionEvidence } from './relay-ui.mjs';
+import { startWindowAudit } from './relay-window-audit.mjs';
+import { locations } from './relay-scan.mjs';
+import { journal } from './relay-journal.mjs';
+import { parseBoundSessionEvidence, readTrustedPreferences } from './relay-ui.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HELPER_PS1 = join(__dirname, 'relay-win-uia.ps1');
@@ -14,16 +17,15 @@ export function isAllowedRelayTrigger(text) {
   return typeof text === 'string' && text.trim().length > 0 && text.trim().length <= 400 && TRIGGER_RE.test(text);
 }
 
-function runUiaHelper(args, extraEnv = {}, timeoutMs = 20000) {
-  const r = spawnSync('powershell.exe', [
-    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-    '-File', HELPER_PS1,
-    ...args,
-  ], {
-    env: { ...process.env, ...extraEnv },
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: timeoutMs,
+async function runUiaHelper(args, extraEnv = {}, timeoutMs = 20000) {
+  const prefs = readTrustedPreferences();
+  if (prefs.quietOn || prefs.noFocus || prefs.noPopup) return {ok:false,reason:'quiet'};
+  // Never block host heartbeats while PowerShell or a UIA provider is slow.
+  const r = await new Promise(resolve => {
+    execFile('powershell.exe', [
+      '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',HELPER_PS1,...args,
+    ], {env:{...process.env,...extraEnv},encoding:'utf8',windowsHide:true,timeout:timeoutMs},
+    (error,stdout) => resolve({stdout:error?'':stdout,status:error?.code}));
   });
   const lines = String(r.stdout || '').trim().split(/\r?\n/).filter(Boolean);
   const last = lines[lines.length - 1] || '';
@@ -34,7 +36,7 @@ function runUiaHelper(args, extraEnv = {}, timeoutMs = 20000) {
   }
 }
 
-export function probeLiveGeminiWindow({
+export async function probeLiveGeminiWindow({
   job = '',
   round = '',
   binding = '',
@@ -43,14 +45,13 @@ export function probeLiveGeminiWindow({
   observerHealthy = false,
   remainingConfirmed = false,
   prevDomDigest = '',
-  allowRestore = false,
   silentStall = false,
   practical = false,
 } = {}) {
   const args = ['-Action', 'probe'];
   if (job) args.push('-JobId', String(job));
-  if (allowRestore) args.push('-AllowRestore');
-  const raw = runUiaHelper(args, {}, 15000);
+  const raw = await runUiaHelper(args, {}, 15000);
+  if (raw.minimized) return {raw, evidence:{minimized:true}, domTextDigest:''};
   const meta = sessionMeta && typeof sessionMeta === 'object' ? sessionMeta : null;
   const sameWindow = Boolean(
     raw?.ok &&
@@ -114,15 +115,38 @@ export function probeLiveGeminiWindow({
     ignoreUserIdle: practical,
     allowUnobservedAccount: practical,
   });
+  evidence.generating = raw.isGenerating === true;
+  evidence.pendingPermission = raw.hasPendingPermission === true;
+  if (!sameAccount) evidence.sameAccount=false;
+  if (evidence.pendingPermission || !raw.editFound) evidence.draftEmpty=false;
   return { raw, evidence, domTextDigest: raw?.domTextDigest || '' };
 }
 
 export function createLocalGeminiUiAdapter({ allowRestore = true, idleThresholdMs = 0 } = {}) {
+  let audit, guard;
   return {
+    async startAudit(sc,job) {
+      audit=await startWindowAudit(journal(locations(job,sc.jobs,sc.root).db,job));
+      return audit;
+    },
+    async returnWindow() {
+      if (!guard) return;
+      const g=guard;
+      guard=null;
+      const res=await runUiaHelper(['-Action','return_minimized','-WindowId',g.window,
+        '-ExpectedPid',String(g.pid),'-ExpectedInstance',g.instance,
+        '-InputTick',g.inputTick,'-OriginalForeground',g.foreground],{},8000);
+      audit.record('return',res.audit);
+    },
     async prepareEmptyTask({ job, root, account }) {
-      const args = ['-Action', 'prepare_empty', '-RootPath', String(root)];
-      if (allowRestore) args.push('-AllowRestore');
-      const res = runUiaHelper(args, {}, 30000);
+      if (!audit?.target) return {ok:false,reason:'window_unobservable'};
+      const t=audit.target;
+      const args = ['-Action','prepare_empty','-RootPath',String(root),'-WindowId',t.window,'-ExpectedPid',String(t.pid)];
+      // Respect a minimize action between observer startup and preparation.
+      if (allowRestore && t.minimized===true) args.push('-AllowRestore');
+      const res=await runUiaHelper(args,{},30000);
+      guard=res.restoreGuard;
+      audit.record(res.audit?'prepare':'unavailable',res.audit);
       if (!res?.ok) {
         return {
           ok: false,
@@ -152,9 +176,10 @@ export function createLocalGeminiUiAdapter({ allowRestore = true, idleThresholdM
     },
     async recheck(pre) {
       if (!pre?.window || !pre?.pid) return false;
-      const cur = runUiaHelper(['-Action', 'probe'], {}, 15000);
+      const cur = await runUiaHelper(['-Action', 'probe'], {}, 15000);
       if (!cur?.ok || cur.minimized) return false;
       if (String(cur.windowId) !== String(pre.window) || Number(cur.pid) !== Number(pre.pid)) return false;
+      if (cur.appInstance !== pre.appInstance || cur.conversationHint !== pre.conversation) return false;
       if (cur.isGenerating || cur.hasPendingPermission || !cur.draftEmpty) return false;
       if (pre.rootChip && !(cur.mountedFolders || []).includes(pre.rootChip)) return false;
       return true;
@@ -164,12 +189,15 @@ export function createLocalGeminiUiAdapter({ allowRestore = true, idleThresholdM
         throw new Error('invalid_trigger_format');
       }
       const b64 = Buffer.from(String(trigger).trim(), 'utf8').toString('base64');
-      const res = runUiaHelper([
+      const res = await runUiaHelper([
         '-Action', 'deliver_trigger',
         '-WindowId', String(pre.window),
         '-ExpectedPid', String(pre.pid || 0),
+        '-ExpectedInstance', pre.appInstance,
+        '-ExpectedConversationHash', pre.conversation,
         '-RootChip', String(pre.rootChip || ''),
       ], { AGY_RELAY_TRIGGER_B64: b64 }, 30000);
+      audit.record(res.audit?'trigger':'unavailable',res.audit);
       return {
         confirmedJob: res?.confirmedNewTurn ? job : '',
         binding,
@@ -184,17 +212,17 @@ export function createLocalGeminiUiAdapter({ allowRestore = true, idleThresholdM
   };
 }
 
-export function createLocalContinueTransport({ sessionMeta, job = '', allowRestore = true, practical = true } = {}) {
+export function createLocalContinueTransport({ sessionMeta, job = '', practical = true, record = null } = {}) {
   const meta = sessionMeta && typeof sessionMeta === 'object' ? sessionMeta : {};
   return {
     async confirmStillSafe() {
       if (!meta.windowId || (!meta.conversationHash && !(practical && job))) return false;
       const args = ['-Action', 'probe'];
       if (job) args.push('-JobId', String(job));
-      if (allowRestore) args.push('-AllowRestore');
-      const cur = runUiaHelper(args, {}, 15000);
+      const cur = await runUiaHelper(args, {}, 15000);
       if (!cur?.ok || cur.minimized || !cur.unlocked) return false;
       if (String(cur.windowId) !== String(meta.windowId)) return false;
+      if (meta.appInstance && cur.appInstance !== meta.appInstance) return false;
       if (meta.pid && Number(cur.pid) !== Number(meta.pid)) return false;
       if (meta.conversationHash) {
         if (String(cur.conversationHash) !== String(meta.conversationHash)) return false;
@@ -224,8 +252,9 @@ export function createLocalContinueTransport({ sessionMeta, job = '', allowResto
         '-RootChip', String(meta.rootChip || ''),
         '-JobId', String(job || ''),
       ];
-      if (allowRestore) args.push('-AllowRestore');
-      const res = runUiaHelper(args, {}, 25000);
+      if (meta.appInstance) args.push('-ExpectedInstance', meta.appInstance);
+      const res = await runUiaHelper(args, {}, 25000);
+      record?.(res.audit?'continue':'unavailable',res.audit);
       return {
         confirmedNewTurn: res?.confirmedNewTurn === true,
         focusTouched: Boolean(res?.focusTouched),

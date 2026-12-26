@@ -3,7 +3,7 @@
 # Never reads Chrome windows, never uses clipboard, never calls BringToFront/SendInput.
 # All account names and chat URLs are SHA-256 hashed in-process and never emitted in plain text.
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('probe','prepare_empty','deliver_trigger','deliver_continue')][string]$Action,
+    [Parameter(Mandatory=$true)][ValidateSet('probe','prepare_empty','deliver_trigger','deliver_continue','return_minimized')][string]$Action,
     [string]$RootPath='',
     [string]$WindowId='',
     [int]$ExpectedPid=0,
@@ -11,6 +11,9 @@ param(
     [string]$JobId='',
     [string]$ExpectedConversationHash='',
     [string]$ExpectedAccountUiHash='',
+    [string]$ExpectedInstance='',
+    [string]$InputTick='',
+    [string]$OriginalForeground='',
     [switch]$AllowRestore
 )
 $ErrorActionPreference='Stop'
@@ -39,6 +42,18 @@ public static class RelayUiaNative {
 $script:DisconnectRegex = '(连接已中断|连接中断|网络已断开|网络连接已断开|生成已中断|回答已中断|出现错误|出了点问题|请求超时|连接失败|无法连接|已停止生成|Something went wrong|Connection lost|Network error|Request timed out|Interrupted|stopped generating|Unable to connect)'
 
 function Emit-Json($obj) {
+    if ($script:restoreGuard) { $obj.restoreGuard = $script:restoreGuard }
+    if ($script:win -and $script:sys) {
+        $target = $script:win.handle
+        $fgNow = [RelayUiaNative]::GetForegroundWindow().ToInt64()
+        $obj.audit = @{
+            minimizedBefore = $script:initialMinimized
+            minimizedAfter = [RelayUiaNative]::IsIconic($target)
+            foregroundBefore = if ($script:beforeFg) { $script:beforeFg -eq $target.ToInt64() } else { $null }
+            foregroundAfter = if ($fgNow) { $fgNow -eq $target.ToInt64() } else { $null }
+            restoreRequested = [bool]$script:restoreGuard
+        }
+    }
     $json = $obj | ConvertTo-Json -Depth 10 -Compress
     [Console]::Out.WriteLine($json)
 }
@@ -55,13 +70,13 @@ function Get-SystemFacts {
     $lii = New-Object RelayUiaNative+LASTINPUTINFO
     $lii.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($lii)
     $okIdle = [RelayUiaNative]::GetLastInputInfo([ref]$lii)
-    $idleMs = if ($okIdle) { [int64](([uint32][Environment]::TickCount) - $lii.dwTime) } else { -1 }
+    $idleMs = if ($okIdle) { ([int64][Environment]::TickCount - $lii.dwTime) -band 4294967295L } else { -1 }
     if ($idleMs -lt 0) { $idleMs = 0 }
     $hDesk = [RelayUiaNative]::OpenInputDesktop(0, $false, 0x0001)
     $unlocked = ($hDesk -ne [IntPtr]::Zero)
     if ($unlocked) { [void][RelayUiaNative]::CloseDesktop($hDesk) }
     $fg = [RelayUiaNative]::GetForegroundWindow().ToInt64()
-    return @{ unlocked = $unlocked; idleMs = $idleMs; foregroundHwnd = $fg }
+    return @{ unlocked = $unlocked; idleMs = $idleMs; foregroundHwnd = $fg; inputTick = if ($okIdle) { [string]$lii.dwTime } else { $null } }
 }
 
 function Get-GeminiWindows {
@@ -125,7 +140,7 @@ function Get-EditTextInfo($editEl) {
     $hasVal = $editEl.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat)
     $txt = ''
     if ($hasVal) {
-        try { $txt = ([string]$valPat.Current.Value).Trim() } catch {}
+        try { $txt = ([string]$valPat.Current.Value).Trim() } catch { $hasVal = $false }
     }
     $placeholderRe = '^(描述任务|为 Gemini 输入提示|问问 Gemini|接着提问|Ask Gemini|Enter a prompt for Gemini)$'
     $isEmpty = $hasVal -and ((-not $txt) -or ($txt -match $placeholderRe))
@@ -263,6 +278,10 @@ function Get-WindowSnapshot($win, $sys, $targetJobId='') {
 }
 
 function Invoke-UiaElement($el) {
+    if ([RelayUiaNative]::IsIconic($script:win.handle)) {
+        Emit-Json @{ ok=$false; reason='window_minimized' }
+        exit 0
+    }
     $inv = $null
     if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)) {
         $inv.Invoke()
@@ -306,18 +325,9 @@ if ($Action -eq 'probe') {
         exit 0
     }
     $targetWin = $wins[0]
-    $probeFocusTouched = $false
-    if ($AllowRestore -and $targetWin.minimized -and $sys.unlocked) {
-        $probeBeforeFg = $sys.foregroundHwnd
-        [void][RelayUiaNative]::ShowWindow($targetWin.handle, 4)  # SW_SHOWNOACTIVATE
-        Start-Sleep -Milliseconds 350
-        $probeAfterFg = [RelayUiaNative]::GetForegroundWindow().ToInt64()
-        if ($probeAfterFg -ne $probeBeforeFg) { $probeFocusTouched = $true }
-        $targetWin.minimized = [RelayUiaNative]::IsIconic($targetWin.handle)
-        $sys = Get-SystemFacts
-    }
+    # A probe may observe a minimized window, never change its state.
     $pSnap = Get-WindowSnapshot $targetWin $sys $JobId
-    $pSnap.focusTouched = $probeFocusTouched
+    if ($targetWin.minimized) { $pSnap.reason = 'window_minimized'; $pSnap.isGenerating = $null }
     Emit-Json $pSnap
     exit 0
 }
@@ -327,12 +337,36 @@ if ($wins.Count -ne 1) {
     exit 0
 }
 $win = $wins[0]
+$initialMinimized = $win.minimized
 $beforeFg = $sys.foregroundHwnd
 $focusTouched = $false
+
+if ($ExpectedInstance -and ($ExpectedInstance -ne $win.appInstance -or $WindowId -ne [string]$win.windowId)) {
+    Emit-Json @{ ok=$false; reason='window_drift' }
+    exit 0
+}
+if ($Action -eq 'return_minimized') {
+    $now = Get-SystemFacts
+    if (-not $ExpectedInstance -or -not $InputTick -or -not $OriginalForeground -or
+        $ExpectedPid -ne $win.pid -or -not $now.unlocked -or -not $now.foregroundHwnd -or
+        $now.inputTick -ne $InputTick -or [string]$now.foregroundHwnd -ne $OriginalForeground -or
+        $now.foregroundHwnd -eq $win.windowId -or [RelayUiaNative]::IsIconic($win.handle)) {
+        Emit-Json @{ ok=$false; reason='return_skipped' }
+        exit 0
+    }
+    [void][RelayUiaNative]::ShowWindow($win.handle, 7) # SW_SHOWMINNOACTIVE
+    Start-Sleep -Milliseconds 150
+    Emit-Json @{ ok=[RelayUiaNative]::IsIconic($win.handle); reason='return_checked' }
+    exit 0
+}
 
 if ($Action -eq 'prepare_empty') {
     if (-not $sys.unlocked) {
         Emit-Json @{ ok = $false; reason = 'screen_locked'; focusTouched = $false }
+        exit 0
+    }
+    if (-not $WindowId -or $WindowId -ne [string]$win.windowId -or $ExpectedPid -ne $win.pid) {
+        Emit-Json @{ ok=$false; reason='window_drift' }
         exit 0
     }
     if (-not $RootPath) {
@@ -345,6 +379,15 @@ if ($Action -eq 'prepare_empty') {
             Emit-Json @{ ok = $false; reason = 'window_minimized'; focusTouched = $false }
             exit 0
         }
+        $check = Get-SystemFacts
+        if ($win.appInstance -match ':0$' -or -not $check.inputTick -or -not $check.unlocked -or
+            -not $check.foregroundHwnd -or $check.foregroundHwnd -eq $win.windowId -or
+            $check.inputTick -ne $sys.inputTick -or -not [RelayUiaNative]::IsIconic($win.handle)) {
+            Emit-Json @{ ok=$false; reason='window_changed' }
+            exit 0
+        }
+        $script:restoreGuard = @{ pid=$win.pid; window=[string]$win.windowId; instance=$win.appInstance
+            inputTick=$check.inputTick; foreground=[string]$check.foregroundHwnd }
         [void][RelayUiaNative]::ShowWindow($win.handle, 4)  # SW_SHOWNOACTIVATE
         Start-Sleep -Milliseconds 350
         $afterRestoreFg = [RelayUiaNative]::GetForegroundWindow().ToInt64()
@@ -365,7 +408,7 @@ if ($Action -eq 'prepare_empty') {
         Emit-Json @{ ok = $false; reason = 'window_busy_generating'; focusTouched = $focusTouched }
         exit 0
     }
-    if ($preSnap.editFound -and -not $preSnap.draftEmpty) {
+    if (-not $preSnap.editFound -or -not $preSnap.draftEmpty) {
         Emit-Json @{ ok = $false; reason = 'draft_not_empty'; focusTouched = $focusTouched }
         exit 0
     }
@@ -374,8 +417,15 @@ if ($Action -eq 'prepare_empty') {
     if ($null -eq $newChat) {
         $newChat = Wait-Control $rootEl 'Button' '^(发起新对话|New chat)' 4 150
     }
+    if ($null -eq $newChat -and $preSnap.hasChatId) {
+        Emit-Json @{ ok=$false; reason='new_chat_unavailable' }
+        exit 0
+    }
     if ($null -ne $newChat) {
-        [void](Invoke-UiaElement $newChat)
+        if (-not (Invoke-UiaElement $newChat)) {
+            Emit-Json @{ ok=$false; reason='new_chat_failed' }
+            exit 0
+        }
         Start-Sleep -Milliseconds 700
     }
 
@@ -408,6 +458,10 @@ if ($Action -eq 'prepare_empty') {
     $postSys = Get-SystemFacts
     if ($postSys.foregroundHwnd -ne $beforeFg) { $focusTouched = $true }
     $postSnap = Get-WindowSnapshot $win $postSys
+    if ($preSnap.hasChatId -and $postSnap.conversationHash -eq $preSnap.conversationHash) {
+        Emit-Json @{ ok=$false; reason='conversation_unchanged' }
+        exit 0
+    }
     $chipMounted = ($postSnap.mountedFolders -contains $chipName)
     $okReady = $postSnap.unlocked -and $postSnap.editFound -and $postSnap.hasValuePattern -and $postSnap.draftEmpty -and (-not $postSnap.isGenerating) -and (-not $postSnap.hasPendingPermission) -and $chipMounted
     $reason = if ($okReady) { 'ready' }
@@ -469,6 +523,10 @@ if ($Action -eq 'deliver_trigger') {
     }
     $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle($win.handle)
     $preSnap = Get-WindowSnapshot $win $sys
+    if ($ExpectedConversationHash -and $preSnap.conversationHint -ne $ExpectedConversationHash) {
+        Emit-Json @{ ok=$false; reason='conversation_drift'; confirmedNewTurn=$false }
+        exit 0
+    }
     if ($preSnap.isGenerating -or $preSnap.hasPendingPermission -or (-not $preSnap.draftEmpty)) {
         Emit-Json @{ ok = $false; reason = 'state_changed_before_send'; confirmedNewTurn = $false; focusTouched = $false }
         exit 0
@@ -487,6 +545,10 @@ if ($Action -eq 'deliver_trigger') {
         Emit-Json @{ ok = $false; reason = 'no_value_pattern'; confirmedNewTurn = $false; focusTouched = $false }
         exit 0
     }
+    if ([RelayUiaNative]::IsIconic($win.handle)) {
+        Emit-Json @{ ok=$false; reason='window_minimized'; confirmedNewTurn=$false }
+        exit 0
+    }
     $valPat.SetValue($trigger)
     Start-Sleep -Milliseconds 250
     $echo = ([string]$valPat.Current.Value).Trim()
@@ -502,6 +564,14 @@ if ($Action -eq 'deliver_trigger') {
     $inv = $null
     if (-not $sendBtn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)) {
         Emit-Json @{ ok = $false; reason = 'send_no_invoke'; confirmedNewTurn = $false; focusTouched = $false }
+        exit 0
+    }
+    if ([RelayUiaNative]::IsIconic($win.handle)) {
+        Emit-Json @{ ok=$false; reason='window_minimized'; confirmedNewTurn=$false }
+        exit 0
+    }
+    if (([string]$valPat.Current.Value).Trim() -ne $trigger) {
+        Emit-Json @{ ok=$false; reason='draft_changed'; confirmedNewTurn=$false }
         exit 0
     }
     $inv.Invoke()
@@ -562,20 +632,8 @@ if ($Action -eq 'deliver_continue') {
         exit 0
     }
     if ($win.minimized) {
-        if (-not $AllowRestore) {
-            Emit-Json @{ ok = $false; reason = 'window_minimized'; confirmedNewTurn = $false; focusTouched = $false }
-            exit 0
-        }
-        [void][RelayUiaNative]::ShowWindow($win.handle, 4)  # SW_SHOWNOACTIVATE
-        Start-Sleep -Milliseconds 350
-        $afterRestoreFg = [RelayUiaNative]::GetForegroundWindow().ToInt64()
-        if ($afterRestoreFg -ne $beforeFg) { $focusTouched = $true }
-        $win.minimized = [RelayUiaNative]::IsIconic($win.handle)
-        if ($win.minimized) {
-            Emit-Json @{ ok = $false; reason = 'restore_failed'; confirmedNewTurn = $false; focusTouched = $focusTouched }
-            exit 0
-        }
-        $sys = Get-SystemFacts
+        Emit-Json @{ ok=$false; reason='window_minimized'; confirmedNewTurn=$false }
+        exit 0
     }
     if ($WindowId -and ([string]$win.windowId -ne $WindowId)) {
         Emit-Json @{ ok = $false; reason = 'window_drift'; confirmedNewTurn = $false; focusTouched = $focusTouched }
@@ -623,6 +681,10 @@ if ($Action -eq 'deliver_continue') {
         Emit-Json @{ ok = $false; reason = 'no_value_pattern'; confirmedNewTurn = $false; focusTouched = $false }
         exit 0
     }
+    if ([RelayUiaNative]::IsIconic($win.handle)) {
+        Emit-Json @{ ok=$false; reason='window_minimized'; confirmedNewTurn=$false }
+        exit 0
+    }
     $valPat.SetValue($literal)
     Start-Sleep -Milliseconds 250
     $echo = ([string]$valPat.Current.Value).Trim()
@@ -638,6 +700,14 @@ if ($Action -eq 'deliver_continue') {
     $inv = $null
     if (-not $sendBtn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)) {
         Emit-Json @{ ok = $false; reason = 'send_no_invoke'; confirmedNewTurn = $false; focusTouched = $false }
+        exit 0
+    }
+    if ([RelayUiaNative]::IsIconic($win.handle)) {
+        Emit-Json @{ ok=$false; reason='window_minimized'; confirmedNewTurn=$false }
+        exit 0
+    }
+    if (([string]$valPat.Current.Value).Trim() -ne $literal) {
+        Emit-Json @{ ok=$false; reason='draft_changed'; confirmedNewTurn=$false }
         exit 0
     }
     $inv.Invoke()

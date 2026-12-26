@@ -21,11 +21,19 @@ function hasProgressSinceContinue(s) {
     (s.progress != null && s.progress !== s.continueBaselineProgress);
 }
 
+export function pendingReview(s) {
+  if (!s.failed || !Array.isArray(s.marks) || s.marks.length!==s.total) return false;
+  const soft=s.marks.filter(m=>m.kind==='failed' && m.reason==='missing_sections');
+  return soft.length===s.failed && s.marks.some(m=>m.kind==='missing'||m.kind==='writing');
+}
+
 export function decide(s, now) {
   if (s.stop) return 'stopped';
   if (!s.valid || s.total<1 || s.total>12 || s.ok<0 || s.ok>s.total) return 'invalid';
   if (s.ok===s.total) return 'format_ready';
-  if (s.failed) return 'needs_review';
+  // A complete pair with a missing section is reviewable. Observe the other
+  // units without ever treating a malformed/lost pair as safe to resend.
+  if (s.failed && !pendingReview(s)) return 'needs_review';
   if (s.intent==='reserved' || s.intent==='unknown') return 'send_unknown';
   if (!s.sentAt && !s.progress) return 'await_trigger';
   const last=Math.max(s.sentAt||0,s.progress||0,s.continuedAt||0,s.resumedFromSleepAt||0);

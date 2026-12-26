@@ -1,3 +1,4 @@
+import {recordWindow,windowSummary} from './relay-window-audit.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {createHash, randomUUID} from 'node:crypto';
 import {decide, limits} from './relay-policy.mjs';
@@ -49,6 +50,9 @@ export function journal(file,job,{readOnly=false,clock=Date.now,namespace='local
   const db=new DatabaseSync(file,{readOnly,timeout:3000});
   if(!readOnly) db.exec(`
     CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS window_events (
+      round TEXT,at INTEGER,kind TEXT,minimized INTEGER,foreground INTEGER,restored INTEGER,before_min INTEGER,before_fg INTEGER
+    );
     CREATE TABLE IF NOT EXISTS events (rev INTEGER PRIMARY KEY, at INTEGER, kind TEXT, ok INTEGER);
     CREATE TABLE IF NOT EXISTS outbox (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -114,6 +118,8 @@ export function journal(file,job,{readOnly=false,clock=Date.now,namespace='local
   }
   const active=(s,id,t)=>s && s.owner===id && !!id && !s.stop && t>=s.beat && t-s.beat<limits.lease;
   return {
+    recordWindow:(round,kind,data)=>recordWindow(db,round,kind,data),
+    windowSummary:round=>windowSummary(db,round),
     read,close:()=>db.close(),
     events:()=>db.prepare('SELECT * FROM events ORDER BY rev DESC LIMIT 20').all(),
     outbox({onlyPending=true, limit=50}={}) {
@@ -173,6 +179,10 @@ export function journal(file,job,{readOnly=false,clock=Date.now,namespace='local
           sentAt: null,
           endAt: null,
           continuedAt: null,
+          continueCount: 0,
+          continueBaselineOk: null,
+          continueBaselineProgress: null,
+          graceMs: null,
           resumedFromSleepAt: null,
           sessionMeta: null,
           progress: null,
@@ -278,6 +288,13 @@ export function journal(file,job,{readOnly=false,clock=Date.now,namespace='local
     finish(owner,ticket,outcome){
       return tx((s,t)=>{
         if(!active(s,owner,t)||s.ticket!==ticket||s.intent!=='reserved')return null;
+        // 'blocked' can only originate before deliver(). Preserve earlier
+        // accepted attempts and keep scanning files. Unknown stays frozen.
+        if(outcome==='blocked'){
+          return {...s,intent:s.continuedAt?'accepted':null,ticket:null,
+            pendingContinueBaselineOk:null,pendingContinueBaselineProgress:null,
+            state:'watch'};
+        }
         const accepted=outcome==='accepted';
         if(accepted){
           return {

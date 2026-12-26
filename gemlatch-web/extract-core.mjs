@@ -437,11 +437,17 @@ export function checkLatexIntegrity(body) {
 }
 
 // Markdown 结构完整性检查：检测未闭合代码围栏、截断占位符、缺失章节/引用及可选 LaTeX 配对。
-export function checkMarkdownIntegrity(body, { requiredSections = [], expectedRefs = [], checkLatex = false } = {}) {
+export function checkMarkdownIntegrity(body, { relaxCjkSpacing = false, requiredSections = [], expectedRefs = [], checkLatex = false } = {}) {
   const text = String(body || '');
   const missingSections = [];
+  // Only fold horizontal gaps between a Han character and a number.
+  // Preserve line boundaries, distinct numbers and Latin words/units.
+  const fold = s => s.replace(/(?<=\p{Script=Han})[ \t\u00a0\u3000]{1,8}(?=\d)|(?<=\d)[ \t\u00a0\u3000]{1,8}(?=\p{Script=Han})/gu, '');
+  let normalized;
   for (const sec of requiredSections || []) {
-    if (sec && !text.includes(sec)) missingSections.push(sec);
+    if (!sec || text.includes(sec)) continue;
+    if (relaxCjkSpacing && (normalized ??= fold(text)).includes(fold(String(sec)))) continue;
+    missingSections.push(sec);
   }
   const brokenRefs = [];
   for (const ref of expectedRefs || []) {

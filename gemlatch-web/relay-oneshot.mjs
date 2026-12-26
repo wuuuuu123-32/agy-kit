@@ -105,55 +105,75 @@ export async function submitAndWait({
   };
   if (!current()) return hold(job, 'state_changed', { uiTouched: false });
 
-  const pre = await ui.prepareEmptyTask({ job, root: sc.root, account: sc.account });
-  if (
-    !pre ||
-    pre.account !== sc.account ||
-    pre.root !== sc.root ||
-    !pre.window ||
-    !pre.conversation ||
-    !pre.appInstance ||
-    pre.empty !== true ||
-    pre.userIdle !== true ||
-    pre.unlocked !== true ||
-    pre.draftEmpty !== true ||
-    pre.notGenerating !== true ||
-    pre.noPendingPermission !== true
-  ) {
-    return hold(job, 'unsafe_window');
-  }
-
-  const binding = buildBindingDigest(job, sc.key, pre);
-  const intent = join(sc.jobs, `${job}.first-send.intent`);
-  let fd;
+  const audit = await ui.startAudit?.(sc,job);
+  let receipt;
   try {
-    fd = openSync(intent, 'wx', 0o600);
-  } catch {
-    return hold(job, 'intent_unavailable');
-  }
-  try {
-    writeFileSync(fd, JSON.stringify({ job, binding, at: Date.now() }));
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-
-  // 一旦预留 intent，后续任何异常/中断均冻结为未决，严禁重发。
-  try {
-    if (!policyAllowsUi(await readPolicy()) || !current() || (await ui.recheck(pre)) !== true) {
-      return hold(job, 'reserved_hold');
+    if (audit && !audit.target) return receipt=hold(job,'window_unobservable');
+    try {
+      receipt = await dispatch();
+    } finally {
+      await ui.returnWindow?.();
     }
-    const reply = await ui.deliverBoundTriggerOnce({ job, pre, binding, trigger: p.trigger });
-    if (reply?.confirmedJob !== job || reply?.binding !== binding || reply?.newTurn !== true) {
+    if (!receipt) receipt=await host.waitResult(sc, job, timeout);
+    return receipt;
+  } finally {
+    if (audit) {
+      const summary = await audit.stop().catch(()=>null);
+      if (receipt) receipt.windowAudit=summary;
+    }
+  }
+
+  async function dispatch() {
+    if (!current() || !policyAllowsUi(await readPolicy())) return hold(job,'state_changed');
+    const pre = await ui.prepareEmptyTask({ job, root: sc.root, account: sc.account });
+    if (
+      !pre ||
+      pre.account !== sc.account ||
+      pre.root !== sc.root ||
+      !pre.window ||
+      !pre.conversation ||
+      !pre.appInstance ||
+      pre.empty !== true ||
+      pre.userIdle !== true ||
+      pre.unlocked !== true ||
+      pre.draftEmpty !== true ||
+      pre.notGenerating !== true ||
+      pre.noPendingPermission !== true
+    ) {
+      return hold(job, 'unsafe_window');
+    }
+
+    const binding = buildBindingDigest(job, sc.key, pre);
+    const intent = join(sc.jobs, `${job}.first-send.intent`);
+    let fd;
+    try {
+      fd = openSync(intent, 'wx', 0o600);
+    } catch {
+      return hold(job, 'intent_unavailable');
+    }
+    try {
+      writeFileSync(fd, JSON.stringify({ job, binding, at: Date.now() }));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+
+    // 一旦预留 intent，后续任何异常/中断均冻结为未决，严禁重发。
+    try {
+      if (!policyAllowsUi(await readPolicy()) || !current() || (await ui.recheck(pre)) !== true) {
+        return hold(job, 'reserved_hold');
+      }
+      const reply = await ui.deliverBoundTriggerOnce({ job, pre, binding, trigger: p.trigger });
+      if (reply?.confirmedJob !== job || reply?.binding !== binding || reply?.newTurn !== true) {
+        return hold(job, 'send_unknown');
+      }
+      if (reply.sessionMeta && typeof reply.sessionMeta === 'object') {
+        host.control(sc, job, 'sent', binding, reply.sessionMeta);
+      } else {
+        host.control(sc, job, 'sent', binding);
+      }
+    } catch {
       return hold(job, 'send_unknown');
     }
-    if (reply.sessionMeta && typeof reply.sessionMeta === 'object') {
-      host.control(sc, job, 'sent', binding, reply.sessionMeta);
-    } else {
-      host.control(sc, job, 'sent', binding);
-    }
-  } catch {
-    return hold(job, 'send_unknown');
   }
-  return host.waitResult(sc, job, timeout);
 }

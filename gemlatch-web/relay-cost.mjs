@@ -59,11 +59,31 @@ export async function analyze(file,from,to,units,stages=[]){
   for(const k of ['input','output','cache','rounds'])perUnit[k]=total.missing?null:Math.round(total[k]/units*10)/10;
   return {from,to,units,total,top,perUnit,phase,complete:total.missing===0,quotaSavings:null};
 }
+// Resolve the most recent request from the log, including pre-dispatch work.
+// Stop at the last observed step; the eventual final answer is not yet known.
+export async function latestRequest(file,units) {
+  const stream=fs.createReadStream(file,{encoding:'utf8'});
+  const lines=createInterface({input:stream,crlfDelay:Infinity});
+  let from,to;
+  try{
+    for await(const line of lines){
+      if(!line.trim())continue;
+      const x=JSON.parse(line.replace(/^\uFEFF/,''));
+      if(!Number.isSafeInteger(x.step_index))continue;
+      if(x.type==='USER_INPUT')from=x.step_index;
+      to=x.step_index;
+    }
+  }finally{lines.close();stream.destroy();}
+  const cost=await analyze(file,from,to,units);
+  return {...cost,scope:'latest_user_input_through_observed_step',subagentsIncluded:false,desktopUsage:null};
+}
 if(resolve(process.argv[1]||'')===fileURLToPath(import.meta.url)){
   try{
     const [file,from,to,units,split]=process.argv.slice(2);
     const stages=split?JSON.parse(split):[];
     check(Array.isArray(stages)&&stages.length<=12);
-    console.log(JSON.stringify(await analyze(file,Number(from),Number(to),Number(units),stages)));
+    const result=from==='--latest-request'?await latestRequest(file,Number(to)):
+      await analyze(file,Number(from),Number(to),Number(units),stages);
+    console.log(JSON.stringify(result));
   }catch{console.log(JSON.stringify({ok:false,reason:'check_transcript_or_range'}));process.exitCode=2;}
 }

@@ -1003,19 +1003,19 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
       }
       case 'probe': {
         const prefs = readTrustedPreferences({ workDbPath: process.env.AGY_WORK_DB || '' });
-        const { raw, evidence } = probeLiveGeminiWindow({ accountHash: sc.account, prefs });
+        const { raw, evidence } = await probeLiveGeminiWindow({ accountHash: sc.account, prefs });
         return clampHostReceipt({
           ok: Boolean(raw?.ok),
           reason: raw?.reason || (raw?.ok ? 'ok' : 'probe_failed'),
           windowCount: raw?.windowCount ?? 0,
           windowId: raw?.windowId || null,
-          minimized: Boolean(raw?.minimized),
+          minimized: raw?.minimized ?? null,
           unlocked: Boolean(raw?.unlocked),
           idleMs: raw?.idleMs ?? null,
           editFound: Boolean(raw?.editFound),
           hasValuePattern: Boolean(raw?.hasValuePattern),
           draftEmpty: Boolean(raw?.draftEmpty),
-          isGenerating: Boolean(raw?.isGenerating),
+          isGenerating: raw?.isGenerating ?? null,
           hasSendButton: Boolean(raw?.hasSendButton),
           hasNewChatButton: Boolean(raw?.hasNewChatButton),
           hasTaskButton: Boolean(raw?.hasTaskButton),
@@ -1098,10 +1098,10 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
           const res = await hostCheckContinue(sc, id, {
             allowAuto: true,
             practical: true,
-            probe: ({ job, round, binding, sessionMeta }) => probeLiveGeminiWindow({
+            probe: async ({ job, round, binding, sessionMeta }) => (await probeLiveGeminiWindow({
               job, round, binding, sessionMeta, prefs, observerHealthy: true, remainingConfirmed: true,
-              allowRestore: false, practical: true,
-            }).evidence,
+              practical: true,
+            })).evidence,
           });
           return clampHostReceipt({ ...res, probeMode: 'live_readonly_shadow' });
         }

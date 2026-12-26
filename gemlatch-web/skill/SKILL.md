@@ -4,20 +4,16 @@ description: 预计新增合计 ≥8000 字独立长稿/多日讲义初稿、大
 ---
 `prepare-web.mjs` 会复用干净 `/app?hl=en` 首页或新开专用空白标签页，不覆盖旧对话；禁止 `--detach`、自动点击权限卡或盲目重复派单。High 保留复杂推导与验收；短稿、急用与局部改动直接本地处理。
 
-### 方案 1 默认主通道：Gemini Desktop 文件夹接力（v1.9.4+，默认独立托管 `--hosted`）
+### 方案 1 默认主通道：Gemini Desktop 文件夹接力（v1.9.4+，默认独立托管 `--hosted` + 自动解析账号）
 
-实测无头 Gemini Web 存在服务端静默挂起（`processSession` 200 OK 后长期无正文），且 AGY 普通命令退出会回收旧 `--watch` 子进程。自 Relay-2 起，**长任务与批量接力默认走独立托管宿主 `--hosted` + `host ensure`**（直接复用已有订阅、零额外 API 费用、零前台弹窗抢焦点、等待期间零模型调用与零 `schedule`）。
+长任务默认使用独立托管 `--hosted`。用户只需交代任务，AGY 自动解析账号、启动监控并派单。旧 `--watch` 只作显式兼容，禁止与托管混用。网页仅限用户显式要求。
 
-- **根目录规范**：必须使用非隐藏独立目录且优先放 **E 盘**（如 `E:\agy-desktop-relay01`，避开 C 盘空间与 `.gemini` 隐藏父目录；命名 `^agy-desktop-[a-z0-9_-]{4,}$`）。禁止挂载工作区、台账或敏感材料。
-- **日常自动全流程（用户只需用中文交代任务，无需手工配哈希或启监控）**：
-  1. AGY 先运行 `gemlatch-cli.mjs host ensure --workdir <dir>`：自动结合本机 Windows SID 与唯一 Gemini 本地配置目录解析可信账号作用域并检查宿主（不读取凭据或邮箱；多账号或异常立即阻塞）。若返回 `start_daemon_required`，AGY 直接用 `run_command(IsDaemon: true)` 自动启动返回的 `daemonCommand`（外部独立终端也可运行安装目录下的 `serve-host.ps1`）。
-  2. 建单：`gemlatch-cli.mjs batch plan --hosted --spec <groups模板json> --workdir <dir>`（自动展开 `relay-brief` 模板、校验 `--dry-run` / `--local-only` 前置拦截、输出 ≤1 KiB 短回执；严禁与 `--watch` 同用）。
-  3. 一步程序直发与等待（首选）：若未开启免打扰（`ui.noFocus`/`ui.noPopup`），优先用 `gemlatch-cli.mjs host oneshot --live-ui --spec <json> --workdir <dir> --timeout-ms 1800000` **一次调用**完成建包、检查空会话与挂载目录、UIA `ValuePattern` 填入触发句、点击发送、绑定脱敏 `sessionMeta`（`windowId`/`conversationHash`/`accountUiHash`/`rootChip`，零明文邮箱或 URL）及本地等待（0 截图、0 剪贴板、0 `schedule`、0 轮询；实测 `app-1.29.3` 一次直发 45.9s 全流程通过）。仅当免打扰开启时退回零 UI 人工粘贴；仅当 `oneshot` 报控件未识别时才按需回退 `desktop-control`。若已有任务只需续等，调用一次 `host await --job <id>`。
-  4. 实用断联自动续跑：`host ensure` 返回的守护命令默认带 `--auto-continue`（采用日常实用策略 `PRACTICAL_CONTINUE_POLICY`）。只要还有未完成单元（如 `0/9`–`8/9`，不再要求只缺末份）、无失败/半写文件、免打扰关闭、且无用户正在输入的草稿/权限弹窗，无需等鼠标键盘空闲（后台 UIA 写入不抢焦点、不动剪贴板，最小化时也会后台无焦点恢复）；检测到明确断联文案/重试按钮（快通道）或无报错条但连续停滞 ≥45s 且页面无变化 ≥20s（静默通道）后，隔 2s 复核同一窗口与同一对话（URL 哈希优先，长对话滚出任务号不误拦；若观测到账号按钮则核对无漂移），自动经 UIA 发送硬编码 **`继续`**。每轮最多续 **5** 次（两次间隔 ≥30s），**仅当上次续完有新进展才继续下一次**（零进展立即停手防死循环）；若发送结果不明仍永久冻结 `send_unknown`，绝不盲目重发。
-  4. 收取与修订：`gemlatch-cli.mjs collect --hosted <id>` 显式回写（记录 `raw_digest`/`final_revision_digest`）；后续人工改稿运行 `relay revise --job <id> --unit <uid>`，终审前用 `relay manifest --job <id> --out <json>` 生成含计划页的统一清单交 `page-qa.mjs --manifest` 验收。
-- **兼容与诊断入口**：旧 `--watch` 仅作显式兼容且禁止与 `--hosted` 同用；`host info|health|events|rebind|prune|outbox|outbox-ack|check-continue|oneshot|continue` 均保持短回执与 fail-closed；`relay doctor`、`relay copy --job <job_id>`、`status` / `read` 严格纯只读，区分「收到 / 格式通过 / 已回写 / 已取回 / 内容未验收」五项事实。
-- **验收与自动清理**：多采样稳定性（`md` 3s / Office 5s）+ Markdown/LaTeX/OOXML 双层验收 + 写前持久化预期摘要与跨卷原子回写（保留 `.bak`、发现目标被手动修改则拒覆盖 `destination_modified_conflict`）。全部单元 `verified`、已回写或已取回、且无活跃观察者后才**自动清理 `relay-<job_id>` 子目录**（加 `--keep-relay` 可保留）。部分失败自动归档旧轮产物与旧 `DONE.json`，基于 `request.orig.txt` 生成仅含失败单元的 `brief-resume-a<n>.txt`，绝不重跑已通过单元。
-- **硬红线**：默认 `never` / v2 下**严禁**调用 `dispatch-desktop.ps1`、严禁激活窗口或操作 UIA、严禁在 Desktop 缺根/宿离线/超时后静默回退无头 Web 或旧 `--watch`；`--local-only` 严禁写入接力目录，`--dry-run` 严禁建包或返回触发句。
+1. 根目录固定使用非隐藏独立目录，如 `E:/agy-desktop-relay01`。禁止挂载工作区、台账或敏感材料。先看本轮指令及本机 `ui.noFocus`、`ui.noPopup`。用户说“我来”“别打扰”“别弹窗”或免打扰开启时只建包，使用 `batch plan --hosted --spec <文件> --workdir <目录>` 和 `relay copy --job <id>` 供手动触发。禁止 UIA、开窗、截图、剪贴板和自动发送。`--local-only` 不写接力目录，`--dry-run` 不建包、不返回触发句。
+2. 运行 `gemlatch-cli.mjs host ensure --workdir <目录>`。若返回 `start_daemon_required`，AGY 用 `run_command(IsDaemon: true)` 启动返回的 `daemonCommand`，再确认 live。仅用专用接力目录。规格支持 1–12 单元与 groups，长稿按预计耗时拆短批。不要重复通读源码或把正文和整棵控件树塞进上下文。
+3. 日常用 `gemlatch-cli.mjs host oneshot --live-ui --spec <文件> --workdir <目录> --timeout-ms 1800000` 一次建单、直发、等待。不要先 plan 同一单。仅首发可临时展开已最小化窗口，期间可能可见。首发结束后仅当窗口身份、前台和最近输入未变才尝试收回。已接管、最小化、草稿、权限或会话不明均应尊重用户当前状态。禁止使用 `desktop-control`、`focusFallback`、旧 `dispatch-desktop.ps1` 或自写脚本强行点击、停止、取消或重派。窗口未启动或不可用时报告原因。
+4. 宿主 `--auto-continue` 只读检查，不展开窗口。最小化时只看文件，自动续发暂停。可见且确认断联或持续停滞时，核对绑定、账号、无草稿和权限弹窗，双检后只允许发送“继续”。最多 5 次，每次间隔至少 30 秒，上次有新进展才可再续。发送不明禁止重试。界面显示生成中或被最小化时继续有界等待，距最近进展满 10 分钟仍无变化则报告阻塞。某一份缺章节可先收齐其余文件，不能自动覆盖。不要用 `schedule`、截图、频繁 status 查询代替等待。命令断开优先一次 `host await --job <id> --workdir <目录>`，超时或状态冲突不擅自停止回答、另开任务或转网页。
+5. `collect --hosted <id>` 显式校验回写，托管保留接力目录。区分收到、格式通过、回写和内容终审。手改后用 `relay revise --job <id> --unit <uid>`，终审前 `relay manifest --job <id> --out <json>` 纳入计划页给 `page-qa.mjs --manifest`。查询 `status`、`read`、`relay doctor` 只读。
+6. 汇报先说结果、异常和是否需要用户处理。区分临时展开、实际前台与监控在线。按 `windowAudit` 的 initialForeground、expandedFromMinimized、restoreRequested、minimizedAfterReturn、foreground 和 coverage 说明首发到等待返回期间的观察结果。未记录或 partial 写证据不完整，不许承诺全程零干扰。续发看 continueCount，held 只表示没发。复盘用 `relay-cost.mjs <transcript> --latest-request <单元数>` 从最近用户消息统计到已记录步骤。多条指令时按实际起止步用显式范围，注明范围、准备/收尾、子代理与未统计项，不把派单后局部数字当整轮成本。Gemini 端消耗未知。
 
 ### 原生任务接力优先
 
@@ -25,7 +21,7 @@ description: 预计新增合计 ≥8000 字独立长稿/多日讲义初稿、大
 
 ### 个人 Gemini App 与后台任务共存（仅用户显式要求网页时使用）
 
-预计新增合计 ≥8,000 字的长稿或学习包 Markdown+LaTeX 正文初稿，**默认优先使用上方 Gemini Desktop 文件夹接力（`--backend auto` / `--backend desktop`）**；严禁以“含 LaTeX / 拆多文件”为由改用大批 `Model: inherit` 原生子代理绕过，也严禁在未获明确授权时静默回退无头 Web。
+预计新增合计 ≥8,000 字的长稿或学习包 Markdown+LaTeX 正文初稿，**默认优先使用上方 Gemini Desktop 文件夹接力（`--hosted` + `host ensure`，禁止用旧 `--watch` 作为新默认）**；严禁以“含 LaTeX / 拆多文件”为由改用大批 `Model: inherit` 原生子代理绕过，也严禁在未获明确授权时静默回退无头 Web。
 
 仅当用户显式允许云端网页派单且个人 App 可能在用时，保留它的窗口和进程。独立文本优先用下方脚本目录中的 `gemlatch-cli.mjs delegate --backend web`（或 `--backend background`）。需要读仓库、工具调用或 Swarm 时明确用 `--backend web`。不要把仓库工具请求当纯文本派发。
 明确允许将材料正文发往云端时可用 --backend background 加逐个 --context-file，限 UTF-8 的 md、txt、csv、tsv，合计含指令和包装不超过 96 KiB。设 --min-chars 和 --required-section 核验长交付。默认成功后尝试清理本次新对话，需留存加 --keep-chat。同账号历史和额度可能共享。

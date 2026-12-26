@@ -477,3 +477,60 @@ test('断联续跑-06) 发送结果不明永久冻结 send_unknown，绝不重�
     await serving.catch(() => {});
   }
 });
+
+test('后台等待不会因生成中、最小化或单份缺标题中断，迟到的结果照常接收', async (t) => {
+  const { jobs, root, sc, sessionMeta, writeUnitOutput }=makeEnv(t);
+  const ac=new AbortController();
+  let sends=0;
+  const serving=hostServe(sc,{
+    signal:ac.signal,autoContinue:true,
+    prefsReader:()=>({quietOn:false,noFocus:false,noPopup:false,autoAllowed:true}),
+    probeFactory:s=>async()=>makeEvidence(s.job,s.round,{notGenerating:false,generating:true}),
+    transportFactory:()=>({sendLiteralOnce:async()=>{sends++;}}),
+  });
+  try {
+    const units=makeUnits(2);
+    units[0].required_sections=['考前1小时'];
+    const {job}=await hostPlan(sc,{units});
+    hostControl(sc,job,'sent',BINDING,sessionMeta);
+    forceStall(jobs,root,job);
+    const result=hostWaitResult(sc,job,30000);
+    await delay(3000);
+    assert.equal(hostStatus(sc,job).holdReason,'generating');
+    writeUnitOutput(job,'u1','# 待审核\n\nThis draft is missing a section.');
+    for(let i=0;i<35&&!hostStatus(sc,job).failed;i++)await delay(250);
+    assert.equal(hostStatus(sc,job).failed,1);
+    assert.equal(hostStatus(sc,job).state,'watch');
+    await delay(1800);
+    writeUnitOutput(job,'u1','# 考前 1 小时\n\nThis is now complete.');
+    writeUnitOutput(job,'u2');
+    assert.equal((await result).state,'format_ready');
+    assert.equal(sends,0);
+  } finally {ac.abort();await serving;}
+});
+
+test('续发复查期间结果到达，不发送、不误报未知，继续验收',async t=>{
+  const {jobs,root,sc,sessionMeta,writeUnitOutput}=makeEnv(t);
+  const ac=new AbortController();
+  let sent=0,probes=0,checked=false;
+  const serving=hostServe(sc,{
+    signal:ac.signal,autoContinue:true,
+    prefsReader:()=>({quietOn:false,noFocus:false,noPopup:false,autoAllowed:true}),
+    continueDelay:async()=>{},
+    probeFactory:s=>async()=>makeEvidence(s.job,s.round,{at:Date.now()-(++probes%2?3000:0)}),
+    transportFactory:s=>({
+      confirmStillSafe:async()=>{checked=true;writeUnitOutput(s.job,'u1');return true;},
+      sendLiteralOnce:async()=>{sent++;return {confirmedNewTurn:true};},
+    }),
+  });
+  try{
+    const {job}=await hostPlan(sc,{units:makeUnits(1)});
+    hostControl(sc,job,'sent',BINDING,sessionMeta);
+    forceStall(jobs,root,job);
+    const result=await hostWaitResult(sc,job,18000);
+    assert.equal(checked,true);
+    assert.equal(sent,0);
+    assert.equal(result.state,'format_ready');
+    assert.equal(result.intent,null);
+  }finally{ac.abort();await serving;}
+});
