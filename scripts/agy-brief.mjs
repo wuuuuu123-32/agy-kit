@@ -8,6 +8,37 @@ const failure = /(?:^\s*(?:✖|×|❌|not ok\b)|\b(?:fail(?:ed|ure|ures)?|fatal|
 const totals = /^\s*(?:ℹ|#|✓|✔)?\s*(?:tests?|suites?|pass(?:ed)?|fail(?:ed)?|skipped|cancelled|todo|duration_ms|total|合计|总计|通过|失败)\s*[:：= ]\s*\d|\b\d+ (?:passed|failed|skipped)\b/i;
 const location = /(?:\.[\w-]{1,12}[:(]\d+|line \d+|第\s*\d+\s*行|^\s*(?:expected|actual|cause|原因|预期|实际)[:：])/i;
 
+// 只合并连续完整的 Node spec/TAP 尾部。未知格式仍走原始诊断，不以文本判成功。
+const nodeKeys=['tests','suites','pass','fail','cancelled','skipped','todo'];
+const passLine=/^✔ .+ \(\d+(?:\.\d+)?ms\)$/;
+const failedTotal=/^(?:ℹ |# )?(?:fail|cancelled|失败)\s*[:：= ]\s*[1-9]\d*\b|\b[1-9]\d* failed\b/i;
+function nodeBlocks(rows) {
+  const totals={tests:0,pass:0,fail:0,cancelled:0,skipped:0,todo:0};
+  const summaryLines=new Set();
+  let count=0;
+  for(let i=0;i+7<rows.length;i++){
+    const start=/^(ℹ|#) tests \d+$/.exec(rows[i]);
+    if(!start)continue;
+    const v=[];
+    for(const field of nodeKeys){
+      const part=rows[i+v.length].split(' ');
+      if(part.length!==3||part[0]!==start[1]||part[1]!==field||!/^\d{1,9}$/.test(part[2]))break;
+      v.push(Number(part[2]));
+    }
+    if(v.length!==7||v[0]!==v.slice(2).reduce((a,b)=>a+b,0))continue;
+    const end=rows[i+7];
+    if(!end.startsWith(start[1]+' duration_ms ')||!/^(ℹ|#) duration_ms \d+(?:\.\d+)?$/.test(end))continue;
+    count++;
+    for(const k of Object.keys(totals))totals[k]+=v[nodeKeys.indexOf(k)];
+    for(let j=i;j<=i+7;j++)summaryLines.add(j);
+    i+=7;
+  }
+  const {tests,pass,fail,cancelled,skipped,todo}=totals;
+  const note=count?'；Node 已识别 '+count+' 组，tests '+tests+'，pass '+pass+'，fail '+fail+
+    '，cancelled '+cancelled+'，skipped '+skipped+'，todo '+todo:'';
+  return {note,summaryLines};
+}
+
 function clip(s,n) {
   if (s.length<=n) return s;
   const end=Math.floor(n/3);
@@ -28,17 +59,18 @@ export function brief(text,{budget=1800,range}={}) {
     if(part.length>budget) throw Error('补读超过预算，请缩小范围或提高预算');
     return part;
   }
+  const {note,summaryLines}=nodeBlocks(rows);
   const errors=[],stats=[],places=[],heads=[],tails=[];
   let signals=0;
   const distinct=new Set();
   for(let i=0;i<rows.length;i++){
     const s=rows[i].trim();
-    if(!s) continue;
+    if(!s||summaryLines.has(i)||passLine.test(s)||(note&&/^ok \d+ - /.test(s))) continue;
     if(heads.length<3) heads.push(i);
     tails.push(i);
     if(tails.length>8) tails.shift();
-    if(totals.test(s)) { stats.push(i); if(stats.length>16) stats.shift(); }
-    else if(failure.test(s)){
+    if(totals.test(s)&&!failedTotal.test(s)) { stats.push(i); if(stats.length>16) stats.shift(); }
+    else if(failure.test(s)||failedTotal.test(s)){
       signals++;
       if(errors.length<128 && !distinct.has(s)){errors.push(i);distinct.add(s);}
       else if(errors.length>=128) errors[127]=i;
@@ -50,7 +82,7 @@ export function brief(text,{budget=1800,range}={}) {
     ...errors.flatMap(i=>[i+1,i-1]),...heads,...tails.reverse()];
   const idxNote=(budget>=1000 && errors.length>1)?'；错行:'+errors.slice(0,8).map(i=>i+1).join(',')+(errors.length>8?'…':''):'';
   const singleNote=rows.length===1?'（单行超长，补读请加大 --budget 或按字符截取）':'';
-  const header='[已精简 '+rows.length+' 行，诊断候选 '+signals+' 行'+idxNote+singleNote+'；有省略，按原行号 --lines 起:止 补读，成功与否看退出码]';
+  const header='[已精简 '+rows.length+' 行，诊断候选 '+signals+' 行'+idxNote+note+singleNote+'；有省略，按原行号 --lines 起:止 补读，成功与否看退出码]';
   const selected=new Map();
   let left=budget-header.length;
   for(const i of priority){

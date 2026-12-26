@@ -21,6 +21,21 @@ for(const budget of [600,1800]){
   assert.ok(s.length<=budget);
   for(const term of ['已精简','1001│ERROR first','main.ts:128','not ok last','# fail 2'])assert.ok(s.includes(term),term);
 }
+const summary=(prefix,n=0)=>['tests 4','suites 0','pass '+(3-n),'fail '+n,'cancelled 0','skipped 1','todo 0','duration_ms 12.453'].map(x=>prefix+' '+x+'\n').join('');
+const okRun='✔ 测试多个失败和错误状态 (1.3ms)\nok 2 - does not fail\n'.repeat(90);
+const cleanRun=brief(okRun+summary('ℹ')+summary('#'),{budget:600});
+assert.match(cleanRun,/诊断候选 0 行/);
+assert.match(cleanRun,/Node 已识别 2 组，tests 8，pass 6，fail 0，cancelled 0，skipped 2/);
+assert.ok(cleanRun.length<=600);
+const failed=brief(okRun+'✖ first error\n'+summary('ℹ',1)+okRun+'not ok 5 - last issue\n'+summary('#',1));
+assert.match(failed,/fail 2/);
+assert.match(failed,/✖ first error/);
+assert.match(failed,/not ok 5 - last issue/);
+const incomplete=brief(okRun+summary('#').replace('pass 3','pass 14')+'# fail 3\n');
+assert.doesNotMatch(incomplete,/Node 已识别/);
+assert.match(incomplete,/# fail 3/);
+assert.match(brief(okRun+'# cancelled 2\n'+summary('ℹ')),/# cancelled 2/);
+assert.match(brief(okRun+'✔ unexpected error\n'),/unexpected error/);
 const dir=mkdtempSync(join(tmpdir(),'agy-brief-'));
 try{
   const file=join(dir,'中文 测试.log');
