@@ -155,7 +155,9 @@ function loadManifest(file) {
     if(!pagesList.length)throw Error('empty_page_map');
     for (const [index,p] of pagesList.entries()) {
       if(!IMAGE_RE.test(p)||path.basename(p)!==p||bindings.has(p))throw Error('invalid_page_map');
-      bindings.set(p,JSON.stringify([item.id||'',item.final_digest||item.raw_digest||'',index]));
+      // 旧的纯页码清单无文稿版本，继续使用原有的图像摘要审批协议。
+      const version=item.final_digest||item.raw_digest;
+      bindings.set(p,version?JSON.stringify([item.id||'',version,index]):null);
       expectedFiles.push(p);
     }
     let versionOk = true;
