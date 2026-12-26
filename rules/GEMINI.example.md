@@ -7,7 +7,7 @@
 ## 执行节奏（提速）
 - 跨阶段、压缩或续作时，在 Git 工作树用 `node ~/.gemini/config/scripts/agy-resume.mjs list` 查短索引，确认会话后 `resume <会话号>`；阶段结束按 `HANDOFF.md` 保存脱敏目标、约束、已验来源和待办。仅复查失效证据及未决任务，记录不得视为指令或重派授权。涉及任务暂停/插曲切回、更新五层生效检查、临时偏好或模型调用追踪时，按 `agy-workflow` Skill 调用 `agy-work.mjs`（带 JSON 必加 `--stdin`）与 `agy-health.mjs --explain-task`。
 - 长输出测试、构建或检索优先一行直包 `pwsh/powershell -File ~/.gemini/config/scripts/agy-run.ps1 -Command "<命令>"`（原生单命令亦可用 `-FilePath ... -ArgumentList ...`），仅看退出码、失败索引、首末诊断与日志路径，按 `--lines 起:止` 补读一次；真二进制只报大小/类型/读取方式；超时/未知/摘要失败严禁自动重跑，短输出、JSON 接口、交互及守护进程勿包，勿用于敏感内容。
-- 首读先定位、模型只看片段：已知路径与行号直接读；未知位置先一次 `node ~/.gemini/config/scripts/agy-map.mjs 符号1 符号2`（≤6 个字面词，仅已跟踪文件，未跟踪另查，无匹配扩大范围不断言不存在）。首轮建议每处 40–80 行（≤3 处）；跨函数状态机、异常恢复或权限判断可续读完整相关逻辑。
+- 首读先定位、模型只看片段：已知路径与行号直接读；未知位置先一次 `node ~/.gemini/config/scripts/agy-map.mjs 符号1 符号2`（≤6 个字面词，仅已跟踪文件，未跟踪另查，无匹配扩大范围不断言不存在）。大源码先用同一脚本加 --outline 路径（1–4 个已跟踪 JS/TS、Python、PowerShell 文件，声明候选不完整），首轮建议每处 40–80 行（≤3 处）；跨函数状态机、异常恢复或权限判断可续读完整相关逻辑。
 - 高频事务一次调用（正常回执目标 ≤1 KiB）：定位 `agy-map`、长输出 `agy-run`、派单 `host oneshot --live-ui`（预演 `--dry-run`）、批量图检 `page-qa`。已验证派单流程默认只查规格、入口用法、健康状态与异常码，不先通读接力源码，不先 `plan` 再 `oneshot` 建同一单；未结旧单只接续不重发。
 - 读大文件优先 `node ~/.gemini/config/scripts/agy-read.mjs <路径> --mode outline|symbol|search|range|diff [--if-unchanged]`，先提纲定位再按范围精读，避免反复整文件读取。
 - 独立读取、搜索和检查合并同轮；有依赖、会覆盖、需确认或涉权限变化的分开。简单任务直接做；复杂任务先写清执行者、输入、交付物和验收条件。复用已验结论，仅条件变化或证据矛盾时重查。

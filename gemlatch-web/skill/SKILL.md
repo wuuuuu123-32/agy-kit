@@ -8,7 +8,7 @@ description: 预计新增合计 ≥8000 字独立长稿/多日讲义初稿、大
 
 长任务默认使用独立托管 `--hosted`。用户只需交代任务，AGY 自动解析账号、启动监控并派单。旧 `--watch` 只作显式兼容，禁止与托管混用。网页仅限用户显式要求。
 
-**日常短入口（免读源码）**：执行已验证的派单流程默认只读规格、用法、健康状态与异常码；**严禁在日常派单前通读 `relay-*.mjs` 源码**，也不要先 `plan` 再 `oneshot` 建同一单（未结旧单只 `host await` / `collect`）。仅修改接力框架或排查特定错误码时按 `agy-map.mjs` 定位相关片段。
+**日常短入口（免读源码）**：执行已验证的派单流程默认只读规格、用法、健康状态与异常码；**严禁在日常派单前通读 `relay-*.mjs` 源码**，也不要先 `plan` 再 `oneshot` 建同一单（未结旧单只 `host await` / `collect`）。仅修改接力框架或排查特定错误码时按 `agy-map.mjs` 定位相关片段。大文件先查 `agy-map.mjs --outline 相对路径` 的声明行号（限已跟踪源码）。
 
 ~~~powershell
 $S = Join-Path $HOME '.gemini\config\skills\gemlatch-web\scripts'

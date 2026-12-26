@@ -31,5 +31,33 @@ try {
   assert.equal(JSON.parse(query('缺失')).hits[0].count,0);
   assert.notEqual(spawnSync(process.execPath,[script,'bad\nline'],options).status,0);
   assert.deepEqual(readFileSync(join(cwd,'.git','index')),index);
+  const src=join(cwd,'中文 脚本.mjs');
+  writeFileSync(src,'export async function one() { return "隐藏值" }\r\nconst two=async x=>x;\nclass Demo {}\n');
+  writeFileSync(join(cwd,'check.ps1'),'\uFEFFfunction Get-Result($p) {}\n');
+  writeFileSync(join(cwd,'code.py'),'class 甲:\n    async def task(self): pass\n');
+  writeFileSync(join(cwd,'.env.ts'),'function sensitive(){}');
+  writeFileSync(join(cwd,'bad.ts'),Buffer.from([0,97,0]));
+  writeFileSync(join(cwd,'huge.ts'),Array.from({length:400},(_,i)=>'function item'+i+'() {}').join('\n'));
+  git('add','-f','.');
+  writeFileSync(join(cwd,'new.ts'),'function untracked(){}');
+  const index2=readFileSync(join(cwd,'.git','index'));
+  const rawOutline=query('--outline','中文 脚本.mjs','check.ps1','code.py','huge.ts');
+  assert.ok(Buffer.byteLength(rawOutline)<=4096);
+  assert.doesNotMatch(rawOutline,/隐藏值|return|sensitive/);
+  const [js,ps,py,big]=JSON.parse(rawOutline).files;
+  assert.deepEqual(js.defs,[[1,'one'],[2,'two'],[3,'Demo']]);
+  assert.deepEqual(ps.defs,[[1,'Get-Result']]);
+  assert.deepEqual(py.defs,[[1,'甲'],[2,'task']]);
+  assert.ok(big.next>1);
+  const page=JSON.parse(query('--outline','--from',String(big.next),'huge.ts')).files[0];
+  assert.equal(page.defs[0][0],big.next);
+  assert.equal(big.defs.at(-1)[0],big.next-1);
+  for(const p of ['bad.ts','new.ts','.env.ts','../escape.ts','*.ts','code.py:stream.ts','中文 文件.txt']){
+    const err=spawnSync(process.execPath,[script,'--outline',p],options);
+    assert.notEqual(err.status,0);
+    assert.equal(err.stdout,'');
+    assert.doesNotMatch(err.stderr,/sensitive|untracked|隐藏值/);
+  }
+  assert.deepEqual(readFileSync(join(cwd,'.git','index')),index2);
   console.log('PASS agy-map');
 } finally { rmSync(cwd,{recursive:true,force:true}); }
