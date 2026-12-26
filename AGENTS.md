@@ -73,4 +73,4 @@ node scripts/bench/agy-speed.cjs --since 2026-12-01  # 仅当 qc.mismatch == 0 �
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-**验证基线提醒**：改 `plugins/` 桥接插件需按安装 `env` 核查 `tools/list`；`install.ps1` 保持 `core=1 / full=8` 插件数；不要用真实邮箱、已登录网页或有写入副作用的动作做默认回归。在 `agy-kit` 完成更新、通过双 Shell 回归测试与脱敏核查后，**默认直接 `git commit` 并推送 `origin/main`**（仍严禁提交敏感/未追踪隐私文件；打 Git tag 按需确认）。
+**验证基线提醒**：改 `plugins/` 桥接插件需按安装 `env` 核查 `tools/list`；`install.ps1` 保持 `core=1 / full=8` 插件数；不要用真实邮箱、已登录网页或有写入副作用的动作做默认回归。在 `agy-kit` 完成更新、通过双 Shell 回归测试与脱敏核查后，**默认直接运行 `install.ps1` 更新本地配置（保留个人配置），并 `git commit` 且推送 `origin/main`**（无需重复确认；仍严禁提交敏感/未追踪隐私文件；打 Git tag 按需确认）。

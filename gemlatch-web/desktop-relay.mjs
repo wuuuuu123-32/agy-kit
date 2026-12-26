@@ -4,10 +4,12 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   accessSync,
+  closeSync,
   constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -17,9 +19,11 @@ import {
   unlinkSync,
   watch,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { atomicPromoteFile, checkMarkdownIntegrity } from './extract-core.mjs';
 
@@ -80,7 +84,172 @@ function readJsonFile(filePath, maxBytes = 256 * 1024) {
   return JSON.parse(stripBom(raw));
 }
 
-function resolveShellExe() {
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isSafeInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function withFileLock(lockPath, fn, { timeoutMs = 10000, staleMs = 30000, pollMs = 25 } = {}) {
+  const abs = resolve(lockPath);
+  mkdirSync(dirname(abs), { recursive: true });
+  const owner = randomUUID();
+  const start = Date.now();
+  let fd = -1;
+  while (true) {
+    try {
+      fd = openSync(abs, 'wx');
+      writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), owner }) + '\n', null, 'utf8');
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      try {
+        const raw = stripBom(readFileSync(abs, 'utf8'));
+        const info = JSON.parse(raw);
+        const age = Date.now() - (Number(info?.at) || 0);
+        if (age > staleMs || (info?.pid && !isPidAlive(info.pid))) {
+          try { unlinkSync(abs); } catch {}
+          continue;
+        }
+      } catch {
+        try {
+          const st = statSync(abs);
+          if (Date.now() - st.mtimeMs > Math.min(staleMs, 5000)) {
+            unlinkSync(abs);
+            continue;
+          }
+        } catch {}
+      }
+      if (Date.now() - start >= timeoutMs) {
+        const e = new Error('lock_timeout');
+        e.code = 'LOCK_TIMEOUT';
+        throw e;
+      }
+      sleepSyncMs(pollMs);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { if (fd >= 0) closeSync(fd); } catch {}
+    try {
+      const cur = JSON.parse(stripBom(readFileSync(abs, 'utf8')));
+      if (cur?.owner === owner) unlinkSync(abs);
+    } catch {}
+  }
+}
+
+function readWatchSnapshotReadOnly(jobsDir, jobId) {
+  const dbPath = join(resolve(jobsDir), `${jobId}.watch.sqlite`);
+  if (!existsSync(dbPath)) return null;
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
+    const row = db.prepare('SELECT body FROM state WHERE id=1').get();
+    if (!row?.body) return null;
+    const s = JSON.parse(row.body);
+    if (s?.job !== jobId) return null;
+    const now = Date.now();
+    const stale = now - (Number(s.beat) || 0) >= 60000 || now < (Number(s.beat) || 0);
+    return {
+      monitor: s.owner ? (stale ? 'stale' : 'live') : 'offline',
+      watch_state: s.state || 'unknown',
+      revision: Number(s.rev) || 0,
+      format_ok: Number(s.ok) || 0,
+      files: Number(s.files) || 0,
+      receipts: Number(s.receipts) || 0,
+      failed: Number(s.failed) || 0,
+      intent: s.intent || null,
+      beat: Number(s.beat) || null,
+      progress_at: s.progress ?? null,
+      stop: Boolean(s.stop),
+      round: s.round || null,
+    };
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
+function computeWatchRound(meta) {
+  return sha256(JSON.stringify([
+    meta.fingerprint,
+    (meta.units || []).map((u) => [u.unit_id, u.attempt, u.token_hash, u.artifact]),
+  ]));
+}
+
+function rebindWatchRoundIfPresent(jobsDir, meta) {
+  const dbPath = join(resolve(jobsDir), `${meta.job_id}.watch.sqlite`);
+  if (!existsSync(dbPath)) return false;
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { timeout: 3000 });
+    db.exec('BEGIN IMMEDIATE');
+    const row = db.prepare('SELECT body FROM state WHERE id=1').get();
+    if (!row?.body) {
+      db.exec('COMMIT');
+      return false;
+    }
+    const s = JSON.parse(row.body);
+    if (s?.job !== meta.job_id) {
+      db.exec('ROLLBACK');
+      return false;
+    }
+    const newRound = computeWatchRound(meta);
+    if (s.round === newRound) {
+      db.exec('COMMIT');
+      return false;
+    }
+    const now = Date.now();
+    // 保留历史 events / outbox 记录与旧 ticket/intent 审计痕迹（移入 intent_history），不删除老票。
+    const intentHistory = Array.isArray(s.intent_history) ? [...s.intent_history] : [];
+    if (s.intent || s.ticket) {
+      intentHistory.push({ round: s.round, intent: s.intent || null, ticket: s.ticket || null, archivedAt: now });
+    }
+    const next = {
+      ...s,
+      round: newRound,
+      total: meta.units.length,
+      owner: null,
+      ok: meta.units.filter((u) => u.status === 'verified').length,
+      files: 0,
+      receipts: 0,
+      failed: 0,
+      marks: [],
+      writing: false,
+      valid: true,
+      onlyLast: false,
+      sentAt: null,
+      endAt: null,
+      continuedAt: null,
+      resumedFromSleepAt: null,
+      progress: null,
+      intent: null,
+      ticket: null,
+      intent_history: intentHistory,
+      state: 'await_trigger',
+      beat: now,
+      rev: (Number(s.rev) || 0) + 1,
+    };
+    db.prepare('INSERT OR REPLACE INTO state VALUES(1,?)').run(JSON.stringify(next));
+    db.prepare('INSERT INTO events VALUES(?,?,?,?)').run(next.rev, now, 'round_rebound', next.ok);
+    db.exec('COMMIT');
+    return true;
+  } catch {
+    try { db?.exec('ROLLBACK'); } catch {}
+    return false;
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
+export function resolveShellExe() {
   return process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
 }
 
@@ -411,106 +580,123 @@ export function prepareDesktopRelayJob(spec = {}) {
     };
   });
 
-  const fingerprint = sha256(JSON.stringify(preparedUnits.map((u) => [
-    u.unit_id,
-    u.format,
-    u.prompt_sha256,
-    u.out_file.toLowerCase(),
-    u.min_chars,
-    u.required_sections,
-    u.required_sheets,
-    u.min_rows,
-    u.context_files.map((c) => c.sha256),
-  ])));
+  const accountHash = String(spec.accountHash || process.env.AGY_ACCOUNT_HASH || 'default').trim() || 'default';
+  const workdirKey = resolve(workdir).replaceAll('\\', '/').toLowerCase();
+  const workdirHash = sha256(workdirKey);
+  const fingerprint = sha256(JSON.stringify([
+    accountHash,
+    workdirHash,
+    preparedUnits.map((u) => [
+      u.unit_id,
+      u.format,
+      u.prompt_sha256,
+      u.out_file.toLowerCase(),
+      u.min_chars,
+      u.required_sections,
+      u.required_sheets,
+      u.min_rows,
+      u.context_files.map((c) => c.sha256),
+    ]),
+  ]));
 
-  if (!spec.forceNew && !spec.dryRun) {
-    const existing = findActiveJobByFingerprint(jobsDir, fingerprint);
-    if (existing) {
-      return {
-        ok: true,
-        reused: true,
-        status: existing.status,
-        job_id: existing.job_id,
-        backend: 'desktop',
-        mode: existing.mode,
-        unit_count: existing.units.length,
-        relay_dir: existing.relay_dir,
-        trigger_text: existing.trigger_text,
-        job: existing,
-      };
-    }
-  }
-
-  const jobId = makeRelayJobId();
-  const relayDirName = `relay-${jobId}`;
-  const relayDir = join(resolve(desktopRoot), relayDirName);
-  const mode = preparedUnits.length > 1 ? 'batch' : 'single';
-  const triggerText = buildDesktopTriggerText(relayDirName, 'brief.txt');
-  const nowIso = new Date().toISOString();
-
-  const meta = {
-    schema: 'agy.desktop.job.v2',
-    job_id: jobId,
-    backend: 'desktop',
-    mode,
-    status: spec.dryRun ? 'dry_run' : 'awaiting_user',
-    fingerprint,
-    desktop_root: resolve(desktopRoot),
-    relay_dir_name: relayDirName,
-    relay_dir: relayDir,
-    brief_file: 'brief.txt',
-    trigger_text: triggerText,
-    resume_round: 0,
-    resume_trigger_text: '',
-    cleanup_after_verify: spec.keepRelay !== true,
-    relay_cleaned: false,
-    foreground_policy: 'never',
-    created_at: nowIso,
-    updated_at: nowIso,
-    warnings: rootCheck.warnings,
-    units: preparedUnits.map(({ prompt, token, context_files, ...pub }) => ({
-      ...pub,
-      input_names: context_files.map((c) => c.safe_name),
-      // 不把真实 prompt 原文写入脱敏台账，只留哈希与字符数
-      prompt_chars: prompt.length,
-    })),
-  };
-
-  if (!spec.dryRun) {
-    mkdirSync(relayDir, { recursive: false });
-    writeFileSync(join(relayDir, 'brief.txt'), buildBriefContent(jobId, relayDirName, preparedUnits, 0), 'utf8');
-    for (const u of preparedUnits) {
-      const uDir = join(relayDir, 'units', u.unit_id);
-      mkdirSync(join(uDir, 'output'), { recursive: true });
-      if (u.context_files.length > 0) {
-        mkdirSync(join(uDir, 'input'), { recursive: true });
-        for (const cf of u.context_files) {
-          writeFileSync(join(uDir, 'input', cf.safe_name), cf.data, { flag: 'wx' });
-        }
+  const createOrReuse = () => {
+    if (!spec.forceNew && !spec.dryRun) {
+      const existing = findActiveJobByFingerprint(jobsDir, fingerprint);
+      if (existing) {
+        return {
+          ok: true,
+          reused: true,
+          status: existing.status,
+          job_id: existing.job_id,
+          backend: 'desktop',
+          mode: existing.mode,
+          unit_count: existing.units.length,
+          relay_dir: existing.relay_dir,
+          trigger_text: existing.trigger_text,
+          job: existing,
+        };
       }
-      writeFileSync(
-        join(uDir, 'request.txt'),
-        buildUnitRequestContent(jobId, u, u.token, u.context_files.map((c) => c.safe_name)),
-        { encoding: 'utf8', flag: 'wx' }
-      );
     }
-    writeJsonAtomic(join(jobsDir, `${jobId}.json`), meta);
-  }
 
-  return {
-    ok: true,
-    dry_run: Boolean(spec.dryRun),
-    reused: false,
-    status: meta.status,
-    job_id: jobId,
-    backend: 'desktop',
-    mode,
-    unit_count: meta.units.length,
-    relay_dir: relayDir,
-    trigger_text: triggerText,
-    warnings: rootCheck.warnings,
-    job: meta,
+    const jobId = makeRelayJobId();
+    const relayDirName = `relay-${jobId}`;
+    const relayDir = join(resolve(desktopRoot), relayDirName);
+    const mode = preparedUnits.length > 1 ? 'batch' : 'single';
+    const triggerText = buildDesktopTriggerText(relayDirName, 'brief.txt');
+    const nowIso = new Date().toISOString();
+
+    const meta = {
+      schema: 'agy.desktop.job.v2',
+      job_id: jobId,
+      backend: 'desktop',
+      mode,
+      status: spec.dryRun ? 'dry_run' : 'awaiting_user',
+      fingerprint,
+      account_hash: accountHash,
+      workdir_hash: workdirHash,
+      desktop_root: resolve(desktopRoot),
+      relay_dir_name: relayDirName,
+      relay_dir: relayDir,
+      brief_file: 'brief.txt',
+      trigger_text: triggerText,
+      resume_round: 0,
+      resume_trigger_text: '',
+      cleanup_after_verify: spec.keepRelay !== true,
+      relay_cleaned: false,
+      foreground_policy: 'never',
+      created_at: nowIso,
+      updated_at: nowIso,
+      warnings: rootCheck.warnings,
+      units: preparedUnits.map(({ prompt, token, context_files, ...pub }) => ({
+        ...pub,
+        input_names: context_files.map((c) => c.safe_name),
+        inputs_manifest: context_files.map((c) => ({ safe_name: c.safe_name, sha256: c.sha256, bytes: c.size })),
+        result_digest: '',
+        pending_promote: null,
+        // 不把真实 prompt 原文写入脱敏台账，只留哈希与字符数
+        prompt_chars: prompt.length,
+      })),
+    };
+
+    if (!spec.dryRun) {
+      mkdirSync(relayDir, { recursive: false });
+      writeFileSync(join(relayDir, 'brief.txt'), buildBriefContent(jobId, relayDirName, preparedUnits, 0), 'utf8');
+      for (const u of preparedUnits) {
+        const uDir = join(relayDir, 'units', u.unit_id);
+        mkdirSync(join(uDir, 'output'), { recursive: true });
+        if (u.context_files.length > 0) {
+          mkdirSync(join(uDir, 'input'), { recursive: true });
+          for (const cf of u.context_files) {
+            writeFileSync(join(uDir, 'input', cf.safe_name), cf.data, { flag: 'wx' });
+          }
+        }
+        const reqContent = buildUnitRequestContent(jobId, u, u.token, u.context_files.map((c) => c.safe_name));
+        writeFileSync(join(uDir, 'request.txt'), reqContent, { encoding: 'utf8', flag: 'wx' });
+        // 备份原始需求，供重试轮次完整保留要求
+        writeFileSync(join(uDir, 'request.orig.txt'), u.prompt + '\n', { encoding: 'utf8', flag: 'wx' });
+      }
+      writeJsonAtomic(join(jobsDir, `${jobId}.json`), meta);
+    }
+
+    return {
+      ok: true,
+      dry_run: Boolean(spec.dryRun),
+      reused: false,
+      status: meta.status,
+      job_id: jobId,
+      backend: 'desktop',
+      mode,
+      unit_count: meta.units.length,
+      relay_dir: relayDir,
+      trigger_text: triggerText,
+      warnings: rootCheck.warnings,
+      job: meta,
+    };
   };
+
+  if (spec.dryRun) return createOrReuse();
+  mkdirSync(jobsDir, { recursive: true });
+  return withFileLock(join(jobsDir, '.submit.lock'), createOrReuse, { timeoutMs: 15000, staleMs: 30000 });
 }
 
 function defaultVerifyOffice(filePath, { requiredSections = [], requiredSheets = [] } = {}) {
@@ -668,33 +854,77 @@ export function verifyAndPromoteUnit(jobMeta, unit, {
     }
   }
 
-  // 若指定了工作区 out_file，跨卷安全原子回写（保留 .bak 备份、拒绝覆盖已被用户修改的文件）
+  // 若指定了工作区 out_file，先检查崩溃恢复意图，再跨卷安全原子回写（保留 .bak、拒绝覆盖用户改稿）
   let promotedPath = '';
   let backupPath = '';
+  let resultDigest = stab.sha256;
+  const metaPathForIntent = jobsDir ? join(resolve(jobsDir), `${jobMeta.job_id}.json`) : '';
   if (unit.out_file) {
-    try {
-      const prom = atomicPromoteFile(artifactPath, unit.out_file, {
-        expectedDestSha256: unit.dest_sha256,
-        keepCandidate: true,
-      });
-      promotedPath = prom.final_path;
-      backupPath = prom.backup_path;
-    } catch (err) {
-      const code = err?.code || String(err?.message || 'promote_failed');
-      return { ready: false, status: 'needs_review', reason: code };
+    if (unit.pending_promote && unit.pending_promote.dest_path === unit.out_file && existsSync(unit.out_file)) {
+      const curDestSha = sha256(readFileSync(unit.out_file));
+      if (curDestSha === unit.pending_promote.expected_sha256) {
+        // 崩溃发生在替换成功后、登记 verified 前：确认一致，不再二次覆盖
+        promotedPath = unit.out_file;
+        resultDigest = curDestSha;
+        unit.pending_promote = null;
+      } else if (curDestSha !== (unit.dest_sha256 || '')) {
+        // 目标已被用户手动改稿：保留候选并阻断
+        return { ready: false, status: 'needs_review', reason: 'destination_modified_conflict' };
+      }
+    }
+    if (!promotedPath) {
+      // 写前持久化预期摘要（崩溃可回放）
+      unit.pending_promote = {
+        expected_sha256: stab.sha256,
+        dest_path: unit.out_file,
+        at: new Date().toISOString(),
+      };
+      if (metaPathForIntent && existsSync(metaPathForIntent)) {
+        jobMeta.updated_at = new Date().toISOString();
+        writeJsonAtomic(metaPathForIntent, jobMeta);
+      }
+      try {
+        const prom = atomicPromoteFile(artifactPath, unit.out_file, {
+          expectedDestSha256: unit.dest_sha256,
+          keepCandidate: true,
+        });
+        promotedPath = prom.final_path;
+        backupPath = prom.backup_path;
+        const postSha = sha256(readFileSync(promotedPath));
+        if (postSha !== stab.sha256) {
+          return { ready: false, status: 'needs_review', reason: 'promote_digest_mismatch' };
+        }
+        resultDigest = postSha;
+      } catch (err) {
+        const code = err?.code || String(err?.message || 'promote_failed');
+        if (code !== 'destination_modified_conflict') {
+          unit.pending_promote = null;
+        }
+        return { ready: false, status: 'needs_review', reason: code };
+      }
     }
   }
 
+  unit.pending_promote = null;
   unit.status = 'verified';
   unit.sha256 = stab.sha256;
+  unit.result_digest = resultDigest;
   unit.bytes = stab.size;
   unit.promoted_path = promotedPath;
   unit.backup_path = backupPath;
   unit.last_reason = '';
-  return { ready: true, status: 'verified', sha256: stab.sha256, bytes: stab.size, promoted_path: promotedPath, backup_path: backupPath };
+  return {
+    ready: true,
+    status: 'verified',
+    sha256: stab.sha256,
+    result_digest: resultDigest,
+    bytes: stab.size,
+    promoted_path: promotedPath,
+    backup_path: backupPath,
+  };
 }
 
-function maybeBuildResumeBrief(jobMeta) {
+function maybeBuildResumeBrief(jobMeta, jobsDir = '') {
   const failedUnits = jobMeta.units.filter((u) => u.status === 'needs_review');
   if (failedUnits.length === 0 || !existsSync(jobMeta.relay_dir)) return '';
   const round = (Number(jobMeta.resume_round) || 0) + 1;
@@ -702,19 +932,44 @@ function maybeBuildResumeBrief(jobMeta) {
   const briefPath = join(jobMeta.relay_dir, briefName);
   const lines = [];
   for (const u of failedUnits) {
-    u.attempt = (Number(u.attempt) || 1) + 1;
+    const oldAttempt = Number(u.attempt) || 1;
+    const prevReason = u.last_reason || 'unknown';
+    u.attempt = oldAttempt + 1;
     const token = `tok_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
     u.token_hash = sha256(token);
     u.status = 'awaiting_user';
+    u.last_reason = '';
     const uDir = join(jobMeta.relay_dir, 'units', u.unit_id);
-    // 清理旧的失败 DONE.json 避免立即重读，保留产物不盲删（覆盖写新 request.txt）
-    const donePath = join(uDir, 'output', 'DONE.json');
+    const outDir = join(uDir, 'output');
+    // 彻底隔离旧轮产物与旧 DONE，防止新轮误认领
+    const archiveDir = join(outDir, `archive-attempt-${oldAttempt}`);
+    mkdirSync(archiveDir, { recursive: true });
+    const donePath = join(outDir, 'DONE.json');
     if (existsSync(donePath)) {
-      try { renameSync(donePath, join(uDir, 'output', `DONE.attempt${u.attempt - 1}.bak.json`)); } catch {}
+      try { renameSync(donePath, join(archiveDir, 'DONE.json')); } catch {}
     }
+    const oldArtifact = join(outDir, u.artifact);
+    if (existsSync(oldArtifact)) {
+      try { renameSync(oldArtifact, join(archiveDir, u.artifact)); } catch {}
+    }
+    // 读取原始需求备份，完整保留原始要求及材料清单摘要
+    const origPath = join(uDir, 'request.orig.txt');
+    let origPrompt = '';
+    if (existsSync(origPath)) {
+      try { origPrompt = stripBom(readFileSync(origPath, 'utf8')).trim(); } catch {}
+    }
+    const manifestLines = Array.isArray(u.inputs_manifest) && u.inputs_manifest.length > 0
+      ? ['输入材料校验清单（必须基于原输入重做）：', ...u.inputs_manifest.map((m) => `- input/${m.safe_name} (sha256=${m.sha256})`), ''].join('\n')
+      : '';
+    const combinedPrompt = [
+      origPrompt || '请按本单元原始要求重新完成交付。',
+      '',
+      `【第 ${u.attempt} 次重试说明】上次验收未通过原因：${prevReason}。旧轮产物与旧 DONE 已归档失效，请重新生成完整交付并写新回执。`,
+      manifestLines,
+    ].filter(Boolean).join('\n');
     const reqTxt = buildUnitRequestContent(
       jobMeta.job_id,
-      { ...u, prompt: `请按本单元此前要求重新完成交付（上次验收未通过原因：${u.last_reason || 'unknown'}）。` },
+      { ...u, prompt: combinedPrompt },
       token,
       u.input_names || []
     );
@@ -724,14 +979,22 @@ function maybeBuildResumeBrief(jobMeta) {
   writeFileSync(briefPath, buildBriefContent(jobMeta.job_id, jobMeta.relay_dir_name, lines, round), 'utf8');
   jobMeta.resume_round = round;
   jobMeta.resume_trigger_text = buildDesktopTriggerText(jobMeta.relay_dir_name, briefName);
+  if (jobsDir) {
+    rebindWatchRoundIfPresent(jobsDir, jobMeta);
+  }
   return jobMeta.resume_trigger_text;
 }
 
-function tryCleanupRelayDir(jobMeta) {
+function tryCleanupRelayDir(jobMeta, jobsDir = '') {
   if (!jobMeta.cleanup_after_verify || jobMeta.relay_cleaned) return false;
   if (!jobMeta.units.every((u) => u.status === 'verified')) return false;
   // 防未读先删：若单元没有回写 out_file，要求用户已读（read_confirmed）后才清理接力目录
   if (!jobMeta.units.every((u) => Boolean(u.promoted_path) || Boolean(u.read_confirmed))) return false;
+  // 延迟清理：若存在活跃观察者（monitor === 'live'），暂不删除目录以免观察者报错
+  if (jobsDir) {
+    const ws = readWatchSnapshotReadOnly(jobsDir, jobMeta.job_id);
+    if (ws && ws.monitor === 'live') return false;
+  }
   try {
     if (existsSync(jobMeta.relay_dir)) {
       assertPlainPath(jobMeta.relay_dir);
@@ -746,105 +1009,129 @@ function tryCleanupRelayDir(jobMeta) {
   }
 }
 
-export function inspectDesktopRelayJob(jobId, jobsDir, {
+export function collectDesktopRelayJob(jobId, jobsDir, {
   stableWindowMs = null,
   stabilitySamples = 2,
   verifyOfficeRunner = null,
   autoPrepareResume = false,
+  confirmReadUnits = false,
 } = {}) {
-  const metaPath = join(resolve(jobsDir), `${jobId}.json`);
-  const meta = readJsonFile(metaPath);
-  if (meta?.schema !== 'agy.desktop.job.v2') {
-    throw new Error('not_desktop_v2_job');
-  }
-
-  let verifiedCount = 0;
-  let failedCount = 0;
-  let observingCount = 0;
-
-  for (const u of meta.units) {
-    if (u.status === 'verified') {
-      verifiedCount += 1;
-      continue;
+  const dir = resolve(jobsDir);
+  const metaPath = join(dir, `${jobId}.json`);
+  const lockPath = join(dir, `${jobId}.collect.lock`);
+  return withFileLock(lockPath, () => {
+    const meta = readJsonFile(metaPath);
+    if (meta?.schema !== 'agy.desktop.job.v2') {
+      throw new Error('not_desktop_v2_job');
     }
-    if (!existsSync(meta.relay_dir)) {
-      failedCount += 1;
-      u.status = 'needs_review';
-      u.last_reason = 'relay_dir_missing';
-      continue;
+
+    let verifiedCount = 0;
+    let failedCount = 0;
+    let observingCount = 0;
+
+    for (const u of meta.units) {
+      if (u.status === 'verified') {
+        if (confirmReadUnits === true || (Array.isArray(confirmReadUnits) && confirmReadUnits.includes(u.unit_id))) {
+          u.read_confirmed = true;
+          if (!u.result_digest) u.result_digest = u.sha256 || '';
+        }
+        verifiedCount += 1;
+        continue;
+      }
+      if (!existsSync(meta.relay_dir)) {
+        failedCount += 1;
+        u.status = 'needs_review';
+        u.last_reason = 'relay_dir_missing';
+        continue;
+      }
+      const vr = verifyAndPromoteUnit(meta, u, {
+        jobsDir: dir,
+        stableWindowMs,
+        stabilitySamples,
+        verifyOfficeRunner,
+      });
+      if (vr.status === 'verified') {
+        if (confirmReadUnits === true || (Array.isArray(confirmReadUnits) && confirmReadUnits.includes(u.unit_id))) {
+          u.read_confirmed = true;
+        }
+        verifiedCount += 1;
+      } else if (vr.status === 'observing') {
+        u.status = 'observing';
+        u.last_reason = vr.reason || '';
+        observingCount += 1;
+      } else if (vr.status === 'needs_review') {
+        u.status = 'needs_review';
+        u.last_reason = vr.reason || 'verify_failed';
+        failedCount += 1;
+      } else {
+        u.status = 'awaiting_user';
+      }
     }
-    const vr = verifyAndPromoteUnit(meta, u, {
-      jobsDir,
-      stableWindowMs,
-      stabilitySamples,
-      verifyOfficeRunner,
-    });
-    if (vr.status === 'verified') {
-      verifiedCount += 1;
-    } else if (vr.status === 'observing') {
-      u.status = 'observing';
-      u.last_reason = vr.reason || '';
-      observingCount += 1;
-    } else if (vr.status === 'needs_review') {
-      u.status = 'needs_review';
-      u.last_reason = vr.reason || 'verify_failed';
-      failedCount += 1;
+
+    const total = meta.units.length;
+    if (verifiedCount === total) {
+      meta.status = 'verified';
+      tryCleanupRelayDir(meta, dir);
+    } else if (verifiedCount > 0 && (failedCount > 0 || observingCount > 0)) {
+      meta.status = 'partial';
+    } else if (verifiedCount > 0) {
+      meta.status = 'partial';
+    } else if (failedCount > 0 && observingCount === 0) {
+      meta.status = 'needs_review';
+    } else if (observingCount > 0) {
+      meta.status = 'observing';
     } else {
-      u.status = 'awaiting_user';
+      meta.status = 'awaiting_user';
     }
-  }
 
-  const total = meta.units.length;
-  if (verifiedCount === total) {
-    meta.status = 'verified';
-    tryCleanupRelayDir(meta);
-  } else if (verifiedCount > 0 && (failedCount > 0 || observingCount > 0)) {
-    meta.status = 'partial';
-  } else if (verifiedCount > 0) {
-    meta.status = 'partial';
-  } else if (failedCount > 0 && observingCount === 0) {
-    meta.status = 'needs_review';
-  } else if (observingCount > 0) {
-    meta.status = 'observing';
-  } else {
-    meta.status = 'awaiting_user';
-  }
+    if (autoPrepareResume && failedCount > 0 && observingCount === 0) {
+      maybeBuildResumeBrief(meta, dir);
+    }
 
-  if (autoPrepareResume && failedCount > 0 && observingCount === 0) {
-    maybeBuildResumeBrief(meta);
-  }
+    meta.updated_at = new Date().toISOString();
+    writeJsonAtomic(metaPath, meta);
 
-  meta.updated_at = new Date().toISOString();
-  writeJsonAtomic(metaPath, meta);
+    const promotedCount = meta.units.filter((u) => Boolean(u.promoted_path)).length;
+    const retrievedCount = meta.units.filter((u) => Boolean(u.promoted_path) || Boolean(u.read_confirmed)).length;
 
-  return {
-    ok: meta.status !== 'needs_review',
-    ready: meta.status === 'verified',
-    job_id: meta.job_id,
-    backend: 'desktop',
-    mode: meta.mode,
-    status: meta.status,
-    total_units: total,
-    verified_units: verifiedCount,
-    failed_units: failedCount,
-    observing_units: observingCount,
-    relay_cleaned: Boolean(meta.relay_cleaned),
-    relay_dir: meta.relay_dir,
-    trigger_text: meta.trigger_text,
-    resume_trigger_text: meta.resume_trigger_text || '',
-    units: meta.units.map((u) => ({
-      unit_id: u.unit_id,
-      attempt: u.attempt,
-      format: u.format,
-      status: u.status,
-      bytes: u.bytes || 0,
-      sha256: u.sha256 || '',
-      promoted_path: u.promoted_path || '',
-      backup_path: u.backup_path || '',
-      last_reason: u.last_reason || '',
-      note: u.note || '',
-    })),
-  };
+    return {
+      ok: meta.status !== 'needs_review',
+      ready: meta.status === 'verified',
+      job_id: meta.job_id,
+      backend: 'desktop',
+      mode: meta.mode,
+      status: meta.status,
+      total_units: total,
+      verified_units: verifiedCount,
+      promoted_units: promotedCount,
+      retrieved_units: retrievedCount,
+      content_verified: false,
+      failed_units: failedCount,
+      observing_units: observingCount,
+      relay_cleaned: Boolean(meta.relay_cleaned),
+      relay_dir: meta.relay_dir,
+      trigger_text: meta.trigger_text,
+      resume_trigger_text: meta.resume_trigger_text || '',
+      units: meta.units.map((u) => ({
+        unit_id: u.unit_id,
+        attempt: u.attempt,
+        format: u.format,
+        status: u.status,
+        bytes: u.bytes || 0,
+        sha256: u.sha256 || '',
+        result_digest: u.result_digest || '',
+        promoted_path: u.promoted_path || '',
+        backup_path: u.backup_path || '',
+        read_confirmed: Boolean(u.read_confirmed),
+        last_reason: u.last_reason || '',
+        note: u.note || '',
+      })),
+    };
+  }, { timeoutMs: 30000, staleMs: 60000 });
+}
+
+export function inspectDesktopRelayJob(jobId, jobsDir, opts = {}) {
+  return collectDesktopRelayJob(jobId, jobsDir, opts);
 }
 
 /**
@@ -852,25 +1139,34 @@ export function inspectDesktopRelayJob(jobId, jobsDir, {
  * maybeBuildResumeBrief 或 writeJsonAtomic，绝不修改 meta.json、relay_dir 或 out_file。
  */
 export function peekDesktopRelayJob(jobId, jobsDir) {
-  const metaPath = join(resolve(jobsDir), `${jobId}.json`);
+  const dir = resolve(jobsDir);
+  const metaPath = join(dir, `${jobId}.json`);
   const meta = readJsonFile(metaPath);
   if (meta?.schema !== 'agy.desktop.job.v2') {
     throw new Error('not_desktop_v2_job');
   }
   const observedAt = new Date().toISOString();
   const relayDirExists = Boolean(meta.relay_dir && existsSync(meta.relay_dir));
+  const watchSnap = readWatchSnapshotReadOnly(dir, jobId);
   let verifiedUnits = 0;
   let failedUnits = 0;
   let observingUnits = 0;
   let awaitingUnits = 0;
+  let receivedUnits = 0;
+  let promotedUnits = 0;
+  let retrievedUnits = 0;
 
   const units = (Array.isArray(meta.units) ? meta.units : []).map((u) => {
     let status = u.status || 'awaiting_user';
     let observedBytes = u.bytes || 0;
     let outputExists = false;
+    let doneExists = false;
     let outputMtimeMs = null;
     if (relayDirExists && u.unit_id) {
+      const artifactName = u.artifact || `result.${u.format || 'md'}`;
+      const unitOutDir = join(meta.relay_dir, 'units', u.unit_id, 'output');
       const candidates = [
+        join(unitOutDir, artifactName),
         u.output_file ? join(meta.relay_dir, u.output_file) : null,
         join(meta.relay_dir, 'out', `${u.unit_id}.${u.format || 'md'}`),
         join(meta.relay_dir, `${u.unit_id}.${u.format || 'md'}`),
@@ -888,10 +1184,20 @@ export function peekDesktopRelayJob(jobId, jobsDir) {
           }
         } catch {}
       }
+      try {
+        const dp = join(unitOutDir, 'DONE.json');
+        if (within(meta.relay_dir, dp) && existsSync(dp)) doneExists = statSync(dp).isFile();
+      } catch {}
     }
+    const isPromoted = Boolean(u.promoted_path);
+    const isRetrieved = isPromoted || Boolean(u.read_confirmed);
+    if (isPromoted) promotedUnits += 1;
+    if (isRetrieved) retrievedUnits += 1;
+    if (outputExists || status === 'verified' || isPromoted) receivedUnits += 1;
+
     if (status === 'verified') verifiedUnits += 1;
     else if (status === 'needs_review') failedUnits += 1;
-    else if (status === 'observing' || (outputExists && status === 'awaiting_user')) {
+    else if (status === 'observing' || ((outputExists || doneExists) && status === 'awaiting_user')) {
       if (status === 'awaiting_user') status = 'observing';
       observingUnits += 1;
     } else awaitingUnits += 1;
@@ -903,13 +1209,18 @@ export function peekDesktopRelayJob(jobId, jobsDir) {
       status,
       bytes: observedBytes,
       output_exists: outputExists,
+      done_exists: doneExists,
       output_mtime_ms: outputMtimeMs,
       sha256: u.sha256 || '',
+      result_digest: u.result_digest || '',
+      promoted: isPromoted,
+      retrieved: isRetrieved,
       last_reason: u.last_reason || '',
     };
   });
 
   const totalUnits = units.length;
+  const formatOkUnits = watchSnap ? Math.max(verifiedUnits, watchSnap.format_ok) : verifiedUnits;
   let aggregateStatus = meta.status || 'awaiting_user';
   if (totalUnits > 0 && verifiedUnits === totalUnits) aggregateStatus = 'verified';
   else if (verifiedUnits > 0) aggregateStatus = 'partial';
@@ -919,25 +1230,48 @@ export function peekDesktopRelayJob(jobId, jobsDir) {
 
   return {
     ok: aggregateStatus !== 'needs_review',
+    ready: aggregateStatus === 'verified',
     readOnly: true,
     jobId: meta.job_id,
+    job_id: meta.job_id,
     backend: 'desktop',
     mode: meta.mode,
     status: aggregateStatus,
     observedAt,
     totalUnits,
+    total_units: totalUnits,
+    receivedUnits,
+    received_units: receivedUnits,
+    formatOkUnits,
+    format_ok_units: formatOkUnits,
     verifiedUnits,
+    verified_units: verifiedUnits,
+    promotedUnits,
+    promoted_units: promotedUnits,
+    retrievedUnits,
+    retrieved_units: retrievedUnits,
+    contentVerified: false,
+    content_verified: false,
     failedUnits,
+    failed_units: failedUnits,
     observingUnits,
+    observing_units: observingUnits,
     awaitingUnits,
+    awaiting_units: awaitingUnits,
+    monitor: watchSnap ? watchSnap.monitor : 'none',
+    watch_state: watchSnap ? watchSnap.watch_state : null,
+    watch_revision: watchSnap ? watchSnap.revision : null,
+    watch_intent: watchSnap ? watchSnap.intent : null,
     relayDirExists,
     relayCleaned: Boolean(meta.relay_cleaned),
+    relay_cleaned: Boolean(meta.relay_cleaned),
     units,
   };
 }
 
-export function readDesktopRelayUnit(jobId, jobsDir, { unitId = '', maxChars = 16000 } = {}) {
-  const metaPath = join(resolve(jobsDir), `${jobId}.json`);
+export function readDesktopRelayUnit(jobId, jobsDir, { unitId = '', maxChars = 16000, confirmRead = false } = {}) {
+  const dir = resolve(jobsDir);
+  const metaPath = join(dir, `${jobId}.json`);
   const meta = readJsonFile(metaPath);
   if (meta?.schema !== 'agy.desktop.job.v2') throw new Error('not_desktop_v2_job');
   const u = unitId ? meta.units.find((x) => x.unit_id === unitId) : meta.units[0];
@@ -946,35 +1280,49 @@ export function readDesktopRelayUnit(jobId, jobsDir, { unitId = '', maxChars = 1
   const targetPath = u.promoted_path || join(meta.relay_dir, 'units', u.unit_id, 'output', u.artifact);
   if (!existsSync(targetPath)) return { ok: false, status: 'artifact_missing' };
   const buf = readFileSync(targetPath);
-  u.read_confirmed = true;
-  tryCleanupRelayDir(meta);
-  meta.updated_at = new Date().toISOString();
-  writeJsonAtomic(metaPath, meta);
+  const digest = sha256(buf);
+  let relayCleaned = Boolean(meta.relay_cleaned);
+  if (confirmRead) {
+    withFileLock(join(dir, `${jobId}.collect.lock`), () => {
+      const fresh = readJsonFile(metaPath);
+      const fu = fresh.units.find((x) => x.unit_id === u.unit_id);
+      if (fu) {
+        fu.read_confirmed = true;
+        fu.result_digest = digest;
+        tryCleanupRelayDir(fresh, dir);
+        fresh.updated_at = new Date().toISOString();
+        writeJsonAtomic(metaPath, fresh);
+        relayCleaned = Boolean(fresh.relay_cleaned);
+      }
+    }, { timeoutMs: 10000, staleMs: 30000 });
+  }
   if (u.format === 'md') {
     const txt = buf.toString('utf8');
     const lim = Math.max(100, Number(maxChars) || 16000);
     return {
       ok: true,
+      readOnly: !confirmRead,
       job_id: jobId,
       unit_id: u.unit_id,
       status: 'verified',
       bytes: buf.length,
-      sha256: sha256(buf),
-      relay_cleaned: Boolean(meta.relay_cleaned),
+      sha256: digest,
+      relay_cleaned: relayCleaned,
       content: txt.slice(0, lim),
       truncated: txt.length > lim,
     };
   }
   return {
     ok: true,
+    readOnly: !confirmRead,
     job_id: jobId,
     unit_id: u.unit_id,
     status: 'verified',
     format: u.format,
     bytes: buf.length,
-    sha256: sha256(buf),
+    sha256: digest,
     promoted_path: u.promoted_path || targetPath,
-    relay_cleaned: Boolean(meta.relay_cleaned),
+    relay_cleaned: relayCleaned,
   };
 }
 

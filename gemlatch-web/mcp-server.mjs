@@ -8,7 +8,7 @@ import {
   resolveDefaultJobsDir,
   runDoctor,
 } from './handoff.mjs';
-import { prepareFromOptions, runDelegate } from './gemlatch-cli.mjs';
+import { formatShortReceipt, prepareFromOptions, runDelegate, startWatchForV2 } from './gemlatch-cli.mjs';
 
 const origStdoutWrite = process.stdout.write.bind(process.stdout);
 console.log = (...a) => console.error(...a);
@@ -65,6 +65,9 @@ export const TOOLS = [
         output_type: { type:'string', enum:['md','docx','xlsx'] },
         model: { type:'string', enum:['auto','Helium','氦','Neon','Carbon'] },
         local_only: { type:'boolean', description:'为真时禁止两种云端交接' },
+        watch: { type: 'boolean', description: '启用 desktop v2 独立后台观察进程（只观测不抢焦点不重派）' },
+        account_hash: { type: 'string', description: '可选账号隔离标识哈希（仅用于去重隔离）' },
+        short: { type: 'boolean', description: '启用短回执输出（常规 <= 1 KiB）' },
         mode: { type: 'string', enum: ['single', 'swarm'], description: 'single 或 swarm，默认 single' },
         prompt: { type: 'string', description: 'single 模式任务提示词' },
         context_files: { type: 'array', items: { type: 'string' }, description: '工作区内安全相对路径数组（最多 16 项）' },
@@ -90,6 +93,9 @@ export const TOOLS = [
         output_type: { type:'string', enum:['md','docx','xlsx'] },
         model: { type:'string', enum:['auto','Helium','氦','Neon','Carbon'] },
         local_only: { type:'boolean', description:'为真时禁止两种云端交接' },
+        watch: { type: 'boolean', description: '启用 desktop v2 独立后台观察进程（只观测不抢焦点不重派）' },
+        account_hash: { type: 'string', description: '可选账号隔离标识哈希（仅用于去重隔离）' },
+        short: { type: 'boolean', description: '启用短回执输出（常规 <= 1 KiB）' },
         mode: { type: 'string', enum: ['single', 'swarm'], description: 'single 或 swarm，默认 single' },
         prompt: { type: 'string', description: 'single 模式任务提示词' },
         context_files: { type: 'array', items: { type: 'string' }, description: '工作区内安全相对路径数组（最多 16 项）' },
@@ -162,10 +168,12 @@ async function executeTool(name, args = {}) {
     case 'gemlatch_doctor':
       return await runDoctor({ configPath: args.config_path || '' });
     case 'gemlatch_prepare_handoff': {
-      const { meta } = prepareFromOptions({
+      const { meta, v2Result } = prepareFromOptions({
         workdir: args.workdir,
         backend: args.backend, foregroundPolicy: args.foreground_policy, outputType: args.output_type,
         model: args.model, localOnly: args.local_only,
+        watch: Boolean(args.watch),
+        accountHash: args.account_hash || '',
         mode: args.mode,
         prompt: args.prompt || '',
         contextFiles: args.context_files || [],
@@ -176,13 +184,45 @@ async function executeTool(name, args = {}) {
         jobsDir,
         configPath: args.config_path || '',
       });
-      return { ok: true, job: meta };
+      const out = v2Result ? { ...v2Result, ok: true } : { ok: true, job: meta };
+      return args.short ? formatShortReceipt(out) : out;
     }
-    case 'gemlatch_delegate':
-      return runDelegate({
+    case 'gemlatch_delegate': {
+      if (args.watch && !args.dry_run) {
+        const prep = prepareFromOptions({
+          workdir: args.workdir,
+          backend: args.backend, foregroundPolicy: args.foreground_policy, outputType: args.output_type,
+          model: args.model, localOnly: args.local_only,
+          watch: true,
+          accountHash: args.account_hash || '',
+          mode: args.mode,
+          prompt: args.prompt || '',
+          contextFiles: args.context_files || [],
+          outFile: args.out_file || '',
+          template: args.template,
+          tasks: args.tasks || null,
+          maxParallel: args.max_parallel || 1,
+          minChars: args.min_chars,
+          requiredSection: args.required_section || [],
+          webModel: args.web_model || '',
+          keepChat: Boolean(args.keep_chat),
+          allowTextSentinel: Boolean(args.allow_text_sentinel),
+          noStopOnError: Boolean(args.no_stop_on_error),
+          dryRun: false,
+          jobsDir,
+          configPath: args.config_path || '',
+        });
+        if (prep.v2Result) {
+          const started = await startWatchForV2(prep.v2Result, prep.jobsDir);
+          return args.short ? formatShortReceipt(started) : started;
+        }
+      }
+      const res = runDelegate({
         workdir: args.workdir,
         backend: args.backend, foregroundPolicy: args.foreground_policy, outputType: args.output_type,
         model: args.model, localOnly: args.local_only,
+        watch: Boolean(args.watch),
+        accountHash: args.account_hash || '',
         mode: args.mode,
         prompt: args.prompt || '',
         contextFiles: args.context_files || [],
@@ -200,6 +240,8 @@ async function executeTool(name, args = {}) {
         jobsDir,
         configPath: args.config_path || '',
       });
+      return args.short ? formatShortReceipt(res) : res;
+    }
     case 'gemlatch_jobs':
       return { ok: true, jobs: listJobs(jobsDir, args.limit || 20) };
     case 'gemlatch_status':

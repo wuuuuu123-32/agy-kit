@@ -12,8 +12,40 @@ const SHA256_RE = /^[a-f0-9]{64}$/;
  * 确保安装到 ~/.gemini/config/scripts/work/ 或使用 -SkipGemlatch 时仍可安全加载）。
  * 绝不调用任何写入、推广、清理或恢复函数。
  */
+function readWatchSnapshotSelfContained(jobsDir, jobId) {
+  const dbPath = path.join(path.resolve(String(jobsDir)), `${jobId}.watch.sqlite`);
+  if (!fs.existsSync(dbPath)) return null;
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
+    const row = db.prepare('SELECT body FROM state WHERE id=1').get();
+    if (!row?.body) return null;
+    const s = JSON.parse(row.body);
+    if (s?.job !== jobId) return null;
+    const now = Date.now();
+    const stale = now - (Number(s.beat) || 0) >= 60000 || now < (Number(s.beat) || 0);
+    return {
+      monitor: s.owner ? (stale ? 'stale' : 'live') : 'offline',
+      watchState: s.state || 'unknown',
+      revision: Number(s.rev) || 0,
+      formatOk: Number(s.ok) || 0,
+      files: Number(s.files) || 0,
+      receipts: Number(s.receipts) || 0,
+      failed: Number(s.failed) || 0,
+      intent: s.intent || null,
+      beat: Number(s.beat) || null,
+      stop: Boolean(s.stop),
+    };
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
 function peekDesktopRelayMetaReadOnly(jobId, jobsDir) {
-  const metaPath = path.join(path.resolve(String(jobsDir)), `${jobId}.json`);
+  const dir = path.resolve(String(jobsDir));
+  const metaPath = path.join(dir, `${jobId}.json`);
   const raw = fs.readFileSync(metaPath, 'utf8').replace(/^\uFEFF/, '');
   const meta = JSON.parse(raw);
   if (meta?.schema !== 'agy.desktop.job.v2') {
@@ -21,18 +53,26 @@ function peekDesktopRelayMetaReadOnly(jobId, jobsDir) {
   }
   const observedAt = new Date().toISOString();
   const relayDirExists = Boolean(meta.relay_dir && fs.existsSync(meta.relay_dir));
+  const watchSnap = readWatchSnapshotSelfContained(dir, String(jobId));
   let verifiedUnits = 0;
   let failedUnits = 0;
   let observingUnits = 0;
   let awaitingUnits = 0;
+  let receivedUnits = 0;
+  let promotedUnits = 0;
+  let retrievedUnits = 0;
 
   const units = (Array.isArray(meta.units) ? meta.units : []).map((u) => {
     let status = u.status || 'awaiting_user';
     let observedBytes = u.bytes || 0;
     let outputExists = false;
+    let doneExists = false;
     let outputMtimeMs = null;
     if (relayDirExists && u.unit_id) {
+      const artifactName = u.artifact || `result.${u.format || 'md'}`;
+      const unitOutDir = path.join(meta.relay_dir, 'units', u.unit_id, 'output');
       const candidates = [
+        path.join(unitOutDir, artifactName),
         u.output_file ? path.join(meta.relay_dir, u.output_file) : null,
         path.join(meta.relay_dir, 'out', `${u.unit_id}.${u.format || 'md'}`),
         path.join(meta.relay_dir, `${u.unit_id}.${u.format || 'md'}`),
@@ -50,10 +90,20 @@ function peekDesktopRelayMetaReadOnly(jobId, jobsDir) {
           }
         } catch {}
       }
+      try {
+        const dp = path.join(unitOutDir, 'DONE.json');
+        if (insideSafe(meta.relay_dir, dp) && fs.existsSync(dp)) doneExists = fs.statSync(dp).isFile();
+      } catch {}
     }
+    const isPromoted = Boolean(u.promoted_path);
+    const isRetrieved = isPromoted || Boolean(u.read_confirmed);
+    if (isPromoted) promotedUnits += 1;
+    if (isRetrieved) retrievedUnits += 1;
+    if (outputExists || status === 'verified' || isPromoted) receivedUnits += 1;
+
     if (status === 'verified') verifiedUnits += 1;
     else if (status === 'needs_review') failedUnits += 1;
-    else if (status === 'observing' || (outputExists && status === 'awaiting_user')) {
+    else if (status === 'observing' || ((outputExists || doneExists) && status === 'awaiting_user')) {
       if (status === 'awaiting_user') status = 'observing';
       observingUnits += 1;
     } else awaitingUnits += 1;
@@ -65,13 +115,18 @@ function peekDesktopRelayMetaReadOnly(jobId, jobsDir) {
       status,
       bytes: observedBytes,
       output_exists: outputExists,
+      done_exists: doneExists,
       output_mtime_ms: outputMtimeMs,
       sha256: u.sha256 || '',
+      result_digest: u.result_digest || '',
+      promoted: isPromoted,
+      retrieved: isRetrieved,
       last_reason: u.last_reason || '',
     };
   });
 
   const totalUnits = units.length;
+  const formatOkUnits = watchSnap ? Math.max(verifiedUnits, watchSnap.formatOk) : verifiedUnits;
   let aggregateStatus = meta.status || 'awaiting_user';
   if (totalUnits > 0 && verifiedUnits === totalUnits) aggregateStatus = 'verified';
   else if (verifiedUnits > 0) aggregateStatus = 'partial';
@@ -88,10 +143,19 @@ function peekDesktopRelayMetaReadOnly(jobId, jobsDir) {
     status: aggregateStatus,
     observedAt,
     totalUnits,
+    receivedUnits,
+    formatOkUnits,
     verifiedUnits,
+    promotedUnits,
+    retrievedUnits,
+    contentVerified: false,
     failedUnits,
     observingUnits,
     awaitingUnits,
+    monitor: watchSnap ? watchSnap.monitor : 'none',
+    watchState: watchSnap ? watchSnap.watchState : null,
+    watchRevision: watchSnap ? watchSnap.revision : null,
+    watchIntent: watchSnap ? watchSnap.intent : null,
     relayDirExists,
     relayCleaned: Boolean(meta.relay_cleaned),
     units,
@@ -249,9 +313,8 @@ export function readDesktopRelayReceipt({ jobsDir, jobId } = {}) {
   try {
     const snap = peekDesktopRelayMetaReadOnly(String(jobId), String(jobsDir));
     const overallReady = snap.status === 'verified' && snap.failedUnits === 0 && snap.awaitingUnits === 0 && snap.totalUnits > 0;
-    const receivedUnits = snap.verifiedUnits + snap.observingUnits;
-    const pendingUnits = Math.max(0, snap.totalUnits - snap.verifiedUnits);
-    const summary = `${snap.totalUnits} 份中收到 ${receivedUnits} 份（已校验 ${snap.verifiedUnits}），${pendingUnits} 份未完成/待核对，未做内容验收`;
+    const monitorTag = snap.monitor && snap.monitor !== 'none' ? `，监控=${snap.monitor}${snap.watchState ? '/' + snap.watchState : ''}` : '';
+    const summary = `${snap.totalUnits} 份：收到 ${snap.receivedUnits} / 格式通过 ${snap.formatOkUnits} / 已回写 ${snap.promotedUnits} / 已取回 ${snap.retrievedUnits} / 内容未验收${monitorTag}`;
     return {
       status: 'observed',
       readOnly: true,
@@ -265,10 +328,18 @@ export function readDesktopRelayReceipt({ jobsDir, jobId } = {}) {
         contentVerified: false, // B 组内容验收完成前永不标 true
         autoFallbackToWeb: false,
         totalUnits: snap.totalUnits,
+        receivedUnits: snap.receivedUnits,
+        formatOkUnits: snap.formatOkUnits,
         verifiedUnits: snap.verifiedUnits,
+        promotedUnits: snap.promotedUnits,
+        retrievedUnits: snap.retrievedUnits,
         failedUnits: snap.failedUnits,
         observingUnits: snap.observingUnits,
         awaitingUnits: snap.awaitingUnits,
+        monitor: snap.monitor,
+        watchState: snap.watchState,
+        watchRevision: snap.watchRevision,
+        watchIntent: snap.watchIntent,
         units: snap.units,
         summary,
         observedAt: snap.observedAt,

@@ -9,8 +9,56 @@ const formats = ['md','docx','xlsx'];
 const digest = data => createHash('sha256').update(data).digest('hex');
 function check(ok, message) { if (!ok) throw Error(message); }
 
+export function resolveRelayRoute(o = {}) {
+  if (o.localOnly) return { ok: false, code: 'local_only_blocked', reason: 'local_only 禁止云端派单' };
+  const hasDesktopRoot = Boolean(process.env.AGY_DESKTOP_ROOT && String(process.env.AGY_DESKTOP_ROOT).trim());
+  const webOnly = Boolean(o.tasks || o.tasksFile || o.mode === 'swarm' || o.template === 'recon' || o.allowTextSentinel || o.webModel);
+  const policy = o.foregroundPolicy ?? 'never';
+  if (!['never', 'relay', 'isolated', 'active_only', 'idle_only', 'allow'].includes(policy)) {
+    return { ok: false, code: 'param_conflict', reason: '无效的前台策略' };
+  }
+  const backend = o.backend ?? 'desktop';
+  if (!['web', 'background', 'auto', 'desktop'].includes(backend)) {
+    return { ok: false, code: 'param_conflict', reason: '无效的后端' };
+  }
+  if (!formats.includes(o.outputType ?? 'md')) {
+    return { ok: false, code: 'param_conflict', reason: '不支持该交付类型' };
+  }
+  if (['desktop', 'auto'].includes(backend) && webOnly && !o.allowWebExplicit) {
+    return { ok: false, code: 'param_conflict', reason: 'desktop v2 不能混用网页专属参数，未授权 Web 回退' };
+  }
+  if (backend === 'web' || backend === 'background') {
+    if (!o.allowWebExplicit && (o.watch || o.preferDesktopV2)) {
+      return { ok: false, code: 'web_unauthorized', reason: '未授权使用 Web 通道' };
+    }
+    if (['docx', 'xlsx'].includes(o.outputType)) {
+      return { ok: false, code: 'param_conflict', reason: 'Office 格式仅支持 desktop 后端' };
+    }
+    return { ok: true, backend, mode: 'explicit_web' };
+  }
+  if (!hasDesktopRoot) {
+    return { ok: false, code: 'desktop_root_missing', reason: '未配置 AGY_DESKTOP_ROOT，禁止静默回退 Web' };
+  }
+  if (!['auto', 'Helium', '氦', 'Neon', 'Carbon'].includes(o.model ?? 'Neon')) {
+    return { ok: false, code: 'param_conflict', reason: '不支持该模型' };
+  }
+  if (o.maxParallel && o.maxParallel !== 1) {
+    return { ok: false, code: 'param_conflict', reason: 'desktop v2 仅支持单任务/独立批量接力' };
+  }
+  return { ok: true, backend: 'desktop', mode: 'desktop_v2' };
+}
+
 export function route(o) {
   check(!o.localOnly,'local_only 禁止云端派单');
+  if (o.watch || o.preferDesktopV2) {
+    const r = resolveRelayRoute(o);
+    if (!r.ok) {
+      const err = Error(`${r.code}: ${r.reason}`);
+      err.code = r.code;
+      throw err;
+    }
+    return r.backend;
+  }
   const hasDesktopRoot = Boolean(process.env.AGY_DESKTOP_ROOT && String(process.env.AGY_DESKTOP_ROOT).trim());
   const relayEnv = process.env.AGY_DESKTOP_UI==='relay' || o.foregroundPolicy==='relay';
   const backend = o.backend ?? (relayEnv?'desktop':'web');

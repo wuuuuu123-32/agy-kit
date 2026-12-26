@@ -2,10 +2,13 @@
 import { createBatchLedger, formatBatchStatusSummary, loadBatchLedger, saveBatchLedger } from './batch-ledger.mjs';
 import { packText } from './background-text.mjs';
 import { modelPlan,calibration } from './model-policy.mjs';
-import { relayControl, isolatedControl, inspectDesktop, waitDesktop, route, prepareDesktop, sendDesktop } from './desktop.mjs';
+import { relayControl, isolatedControl, inspectDesktop, waitDesktop, resolveRelayRoute, route, prepareDesktop, sendDesktop } from './desktop.mjs';
+import { main as relayWatchMain } from './relay-watch.mjs';
 import {
+  collectDesktopRelayJob,
   inspectDesktopRelayJob,
   observeDesktopRelayJob,
+  peekDesktopRelayJob,
   prepareDesktopRelayJob,
   readDesktopRelayUnit,
   runDesktopRelayDoctor,
@@ -227,8 +230,51 @@ function parseLastJsonLine(text) {
   return null;
 }
 
+export function formatShortReceipt(res) {
+  if (!res || typeof res !== 'object') return res;
+  const maxBytes = res.ok === false ? 4096 : 1024;
+  const base = {
+    ok: Boolean(res.ok),
+    job: res.job_id || res.job?.job_id || res.jobId || res.job || null,
+    status: res.status || res.state || null,
+    backend: res.backend || res.job?.backend || null,
+    mode: res.mode || res.job?.mode || null,
+    monitor: res.monitor || null,
+    watch_state: res.watch_state || null,
+    total: res.total_units ?? res.totalUnits ?? res.unit_count ?? res.total ?? null,
+    received: res.received_units ?? res.receivedUnits ?? null,
+    format_ok: res.format_ok_units ?? res.formatOkUnits ?? res.formatOk ?? null,
+    promoted: res.promoted_units ?? res.promotedUnits ?? null,
+    retrieved: res.retrieved_units ?? res.retrievedUnits ?? null,
+    failed: res.failed_units ?? res.failedUnits ?? res.failed ?? null,
+    content_verified: false,
+    reused: Boolean(res.reused || res.reusedJob),
+    relay_cleaned: res.relay_cleaned ?? res.relayCleaned ?? null,
+    error: res.error || res.reason || res.error_reason || null,
+    never_redispatch: Boolean(res.neverRedispatch || res.forbid_redispatch),
+    truncated: false,
+  };
+  if (res.trigger_text && !res.reused && !res.reusedJob) base.trigger = res.trigger_text;
+  if (res.resume_trigger_text) base.resume_trigger = res.resume_trigger_text;
+  let encoded = JSON.stringify(base);
+  if (Buffer.byteLength(encoded, 'utf8') <= maxBytes) return base;
+  base.truncated = true;
+  if (base.error) base.error = String(base.error).slice(0, 120);
+  if (base.trigger) delete base.trigger;
+  if (base.resume_trigger) delete base.resume_trigger;
+  encoded = JSON.stringify(base);
+  if (Buffer.byteLength(encoded, 'utf8') <= maxBytes) return base;
+  return {
+    ok: Boolean(res.ok),
+    job: base.job,
+    status: base.status,
+    error: base.error ? String(base.error).slice(0, 60) : null,
+    truncated: true,
+  };
+}
+
 export function prepareFromOptions(opts = {}) {
-  const backend=route(opts);
+  const backend = opts.watch ? route({ ...opts, preferDesktopV2: true }) : route(opts);
   let prompt = opts.prompt || '';
   if (!prompt && opts.promptFile) {
     prompt = stripBom(readFileSync(resolve(opts.promptFile), 'utf8'));
@@ -241,10 +287,10 @@ export function prepareFromOptions(opts = {}) {
   const jobsDir = opts.jobsDir
     ? resolve(opts.jobsDir)
     : resolveDefaultJobsDir(opts.configPath || '', opts.workdir || '.');
-  const selection=modelPlan({...opts,prompt,tasks,model:opts.model || opts.webModel},backend==='background'?'web':backend);
+  const selection = modelPlan({ ...opts, prompt, tasks, model: opts.model || opts.webModel }, backend === 'background' ? 'web' : backend);
 
-  if(backend==='desktop') {
-    const useV2 = Boolean(opts.v2 || opts.outFile || opts.minChars || (opts.requiredSection && opts.requiredSection.length > 0));
+  if (backend === 'desktop') {
+    const useV2 = Boolean(opts.watch || opts.v2 || opts.outFile || opts.minChars || (opts.requiredSection && opts.requiredSection.length > 0));
     if (useV2) {
       const resV2 = prepareDesktopRelayJob({
         workdir: opts.workdir || process.cwd(),
@@ -255,17 +301,18 @@ export function prepareFromOptions(opts = {}) {
         contextFiles: validateSafeRelativeFiles(opts.contextFiles),
         minChars: Number(opts.minChars) || 0,
         requiredSection: opts.requiredSection || [],
-        keepRelay: Boolean(opts.keepRelay),
+        accountHash: opts.accountHash || '',
+        keepRelay: Boolean(opts.keepRelay || opts.watch),
         dryRun: Boolean(opts.dryRun),
         forceNew: Boolean(opts.forceNew),
       });
       return { meta: resV2.job, jobsDir, v2Result: resV2 };
     }
-    const meta=prepareDesktop({...opts,prompt,selection},makeJobId(),jobsDir,validateSafeRelativeFiles(opts.contextFiles));
-    return {meta,jobsDir};
+    const meta = prepareDesktop({ ...opts, prompt, selection }, makeJobId(), jobsDir, validateSafeRelativeFiles(opts.contextFiles));
+    return { meta, jobsDir };
   }
-  if(backend==='background'){
-    prompt=packText(prompt,opts.workdir||'.',validateSafeRelativeFiles(opts.contextFiles));
+  if (backend === 'background') {
+    prompt = packText(prompt, opts.workdir || '.', validateSafeRelativeFiles(opts.contextFiles));
   }
   const meta = createHandoffJob({
     backend,
@@ -284,6 +331,61 @@ export function prepareFromOptions(opts = {}) {
   return { meta, jobsDir };
 }
 
+export async function startWatchForV2(v2Result, jobsDir) {
+  const root = String(v2Result?.job?.desktop_root || process.env.AGY_DESKTOP_ROOT || '').trim();
+  try {
+    const status = await relayWatchMain(['start', v2Result.job_id, resolve(jobsDir), resolve(root)]);
+    const ready = status?.monitor === 'live' || status?.state === 'format_ready';
+    if (!ready) {
+      return {
+        ok: false,
+        job_id: v2Result.job_id,
+        job: v2Result.job,
+        backend: 'desktop',
+        mode: v2Result.mode,
+        status: 'check_monitor',
+        state: 'check_monitor',
+        monitor: status?.monitor || 'offline',
+        neverRedispatch: true,
+        reused: Boolean(v2Result.reused),
+      };
+    }
+    return {
+      ok: true,
+      dry_run: false,
+      submitted: false,
+      status: status.state || v2Result.status,
+      watch_state: status.state,
+      monitor: status.monitor,
+      revision: status.revision,
+      backend: 'desktop',
+      mode: v2Result.mode,
+      unit_count: v2Result.unit_count,
+      relay_dir: v2Result.relay_dir,
+      trigger_text: (!v2Result.reused && status.state === 'await_trigger') ? v2Result.trigger_text : '',
+      warnings: v2Result.warnings || [],
+      reused: Boolean(v2Result.reused),
+      watch_reused: Boolean(status.reused),
+      content_verified: false,
+      promoted_by_monitor: false,
+      job: v2Result.job,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      job_id: v2Result.job_id,
+      job: v2Result.job,
+      backend: 'desktop',
+      mode: v2Result.mode,
+      status: 'check_monitor',
+      state: 'check_monitor',
+      reason: err?.message || 'watch_start_failed',
+      neverRedispatch: true,
+      reused: Boolean(v2Result.reused),
+    };
+  }
+}
+
 export function runDelegate(opts = {}) {
   const { meta, jobsDir, v2Result } = prepareFromOptions(opts);
   if (v2Result) {
@@ -296,7 +398,7 @@ export function runDelegate(opts = {}) {
       mode: v2Result.mode,
       unit_count: v2Result.unit_count,
       relay_dir: v2Result.relay_dir,
-      trigger_text: v2Result.trigger_text,
+      trigger_text: v2Result.reused ? '' : v2Result.trigger_text,
       warnings: v2Result.warnings || [],
       reused: Boolean(v2Result.reused),
       job: v2Result.job,
@@ -443,6 +545,11 @@ export function parseCliArgs(argv) {
       case 'model': opts.model=nextVal(); break;
       case 'local-only': opts.localOnly=true; break;
       case 'v2': opts.v2 = true; break;
+      case 'watch': opts.watch = true; break;
+      case 'short': opts.short = true; break;
+      case 'confirm-read': opts.confirmRead = true; break;
+      case 'policy': opts.policy = nextVal(); break;
+      case 'account-hash': opts.accountHash = nextVal(); break;
       case 'keep-relay': opts.keepRelay = true; break;
       case 'force-new': opts.forceNew = true; break;
       case 'job': opts.jobId = nextVal(); break;
@@ -691,28 +798,51 @@ function runBatchWrapper(opts) {
   };
 }
 
-function handleBatchCommand(action, opts, jobsDir) {
-  if (!action) throw new Error('用法: gemlatch-cli.mjs batch <plan|run|status|observe|pause|resume> [选项]');
-  const wantDesktop = opts.backend === 'desktop' || (
-    opts.backend === 'auto' && Boolean(process.env.AGY_DESKTOP_ROOT)
-  ) || Boolean(opts.jobId && String(opts.jobId).startsWith('dr_'));
+async function handleBatchCommand(action, opts, jobsDir) {
+  if (!action) throw new Error('用法: gemlatch-cli.mjs batch <plan|run|status|collect|observe|pause|resume> [选项]');
+  const isDesktopJobId = Boolean(opts.jobId && String(opts.jobId).startsWith('dr_'));
+  const hasWebLedger = Boolean(opts.ledgerFile);
+  const wantDesktop = isDesktopJobId || opts.backend === 'desktop' || Boolean(opts.watch) || (
+    !hasWebLedger && (!opts.backend || opts.backend === 'auto') && Boolean(process.env.AGY_DESKTOP_ROOT)
+  );
 
   if (wantDesktop) {
+    if (opts.localOnly) {
+      return { ok: false, status: 'local_only_blocked', error: 'local_only 禁止云端派单' };
+    }
     if (action === 'plan') {
-      if (!opts.specFile) throw new Error('用法: batch plan --backend desktop --spec <json> [--workdir <dir>] [--jobs-dir <dir>]');
+      if (!opts.specFile) throw new Error('用法: batch plan --spec <json> [--workdir <dir>] [--jobs-dir <dir>] [--watch]');
+      const routeCheck = resolveRelayRoute({ ...opts, backend: opts.backend || 'desktop' });
+      if (!routeCheck.ok) {
+        return { ok: false, status: routeCheck.code, error: routeCheck.reason };
+      }
       const spec = JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
-      return prepareDesktopRelayJob({
+      const resV2 = prepareDesktopRelayJob({
         workdir: opts.workdir || process.cwd(),
         jobsDir,
         units: Array.isArray(spec.units) ? spec.units : [],
-        keepRelay: Boolean(opts.keepRelay || spec.keep_relay),
+        accountHash: opts.accountHash || spec.account_hash || '',
+        keepRelay: Boolean(opts.keepRelay || spec.keep_relay || opts.watch),
         dryRun: Boolean(opts.dryRun),
         forceNew: Boolean(opts.forceNew),
       });
+      if (opts.watch && !opts.dryRun) {
+        return await startWatchForV2(resV2, jobsDir);
+      }
+      if (resV2.reused) return { ...resV2, trigger_text: '' };
+      return resV2;
     }
     if (action === 'status') {
-      if (!opts.jobId) throw new Error('用法: batch status --backend desktop --job <job_id>');
-      return inspectDesktopRelayJob(opts.jobId, jobsDir, { autoPrepareResume: Boolean(opts.forceNew) });
+      if (!opts.jobId) throw new Error('用法: batch status --job <job_id>');
+      // 严格纯只读：绝不调用 inspectDesktopRelayJob / verifyAndPromoteUnit / 清理
+      return peekDesktopRelayJob(opts.jobId, jobsDir);
+    }
+    if (action === 'collect') {
+      if (!opts.jobId) throw new Error('用法: batch collect --job <job_id>');
+      return collectDesktopRelayJob(opts.jobId, jobsDir, {
+        autoPrepareResume: Boolean(opts.forceNew),
+        confirmReadUnits: Boolean(opts.confirmRead),
+      });
     }
     if (action === 'run' || action === 'observe') {
       if (!opts.jobId) throw new Error('用法: batch run --backend desktop --job <job_id> [--wait-ms <ms>]');
@@ -720,7 +850,7 @@ function handleBatchCommand(action, opts, jobsDir) {
     }
     if (action === 'resume') {
       if (!opts.jobId) throw new Error('用法: batch resume --backend desktop --job <job_id>');
-      return inspectDesktopRelayJob(opts.jobId, jobsDir, { autoPrepareResume: true });
+      return collectDesktopRelayJob(opts.jobId, jobsDir, { autoPrepareResume: true });
     }
     throw new Error(`desktop batch 不支持动作: ${action}`);
   }
@@ -829,18 +959,32 @@ export async function runCli(argv) {
   const jobsDir = opts.jobsDir
     ? resolve(opts.jobsDir)
     : resolveDefaultJobsDir(opts.configPath || '', opts.workdir || '.');
+  const maybeShort = (res) => (opts.short ? formatShortReceipt(res) : res);
 
   switch (command) {
-    case 'batch': return handleBatchCommand(positional[0], opts, jobsDir);
+    case 'batch': return maybeShort(await handleBatchCommand(positional[0], opts, jobsDir));
     case 'relay': {
       const sub = positional[0];
       if (sub === 'doctor') {
         return runDesktopRelayDoctor({ jobsDir });
       }
+      if (sub === 'recover-watchers') {
+        const root = String(process.env.AGY_DESKTOP_ROOT || positional[1] || '').trim();
+        if (!root) return { ok: false, status: 'desktop_root_missing', error: '缺少 AGY_DESKTOP_ROOT' };
+        return await relayWatchMain(['recover-watchers', jobsDir, resolve(root)]);
+      }
+      if (sub === 'collect') {
+        const jid = opts.jobId || positional[1];
+        if (!jid) throw new Error('用法: relay collect --job <job_id>');
+        return maybeShort(collectDesktopRelayJob(jid, jobsDir, {
+          autoPrepareResume: Boolean(opts.forceNew),
+          confirmReadUnits: Boolean(opts.confirmRead),
+        }));
+      }
       if (sub === 'observe') {
         const jid = opts.jobId || positional[1];
         if (!jid) throw new Error('用法: relay observe --job <job_id> [--wait-ms <ms>]');
-        return observeDesktopRelayJob(jid, jobsDir, { waitMs: opts.waitMs ?? 600000 });
+        return maybeShort(await observeDesktopRelayJob(jid, jobsDir, { waitMs: opts.waitMs ?? 600000 }));
       }
       if (sub === 'copy') {
         const jid = opts.jobId || positional[1];
@@ -865,40 +1009,62 @@ export async function runCli(argv) {
       return await runDoctor({ configPath: opts.configPath || '' });
     case 'prepare': {
       const { meta, v2Result } = prepareFromOptions(opts);
-      return v2Result ? v2Result : { ok: true, job: meta };
+      return maybeShort(v2Result ? v2Result : { ok: true, job: meta });
     }
-    case 'delegate':
-      return runDelegate(opts);
+    case 'delegate': {
+      if (opts.watch && !opts.dryRun) {
+        const prep = prepareFromOptions(opts);
+        if (prep.v2Result) {
+          return maybeShort(await startWatchForV2(prep.v2Result, prep.jobsDir));
+        }
+      }
+      return maybeShort(runDelegate(opts));
+    }
     case 'jobs':
       return { ok: true, jobs: listJobs(jobsDir, opts.limit || 20) };
     case 'recover': return recover(positional[0],jobsDir,opts.waitMs??3000,opts.maxChars??16000,opts);
     case 'wait': {
       const m = loadJobMeta(positional[0], jobsDir);
       if (m?.schema === 'agy.desktop.job.v2') {
-        return observeDesktopRelayJob(positional[0], jobsDir, { waitMs: opts.waitMs ?? 600000 });
+        return maybeShort(await observeDesktopRelayJob(positional[0], jobsDir, { waitMs: opts.waitMs ?? 600000 }));
       }
       return waitDesktop(m, opts.waitMs ?? 600000);
+    }
+    case 'collect': {
+      const jobId = positional[0] || opts.jobId;
+      if (!jobId) throw new Error('用法: collect <job_id>');
+      const m = loadJobMeta(jobId, jobsDir);
+      if (m?.schema !== 'agy.desktop.job.v2') throw new Error('collect 仅支持 desktop v2 作业');
+      return maybeShort(collectDesktopRelayJob(jobId, jobsDir, {
+        autoPrepareResume: Boolean(opts.forceNew),
+        confirmReadUnits: Boolean(opts.confirmRead),
+      }));
     }
     case 'status': {
       const jobId = positional[0];
       if (!jobId) throw new Error('用法: status <job_id>');
       const m = loadJobMeta(jobId, jobsDir);
       if (m?.schema === 'agy.desktop.job.v2') {
-        return inspectDesktopRelayJob(jobId, jobsDir);
+        // 严格纯只读：绝不触发回写或清理
+        return maybeShort(peekDesktopRelayJob(jobId, jobsDir));
       }
-      return inspectJobStatus(jobId, jobsDir);
+      return maybeShort(inspectJobStatus(jobId, jobsDir));
     }
     case 'read': {
       const jobId = positional[0];
       if (!jobId) throw new Error('用法: read <job_id>');
       const m = loadJobMeta(jobId, jobsDir);
       if (m?.schema === 'agy.desktop.job.v2') {
-        return readDesktopRelayUnit(jobId, jobsDir, { unitId: opts.unitId || '', maxChars: opts.maxChars || 16000 });
+        return readDesktopRelayUnit(jobId, jobsDir, {
+          unitId: opts.unitId || '',
+          maxChars: opts.maxChars || 16000,
+          confirmRead: Boolean(opts.confirmRead),
+        });
       }
       return readJobResult(jobId, jobsDir, { maxChars: opts.maxChars || 16000 });
     }
     default:
-      throw new Error('用法: gemlatch-cli.mjs <relay|doctor|auth-open|calibrate|prepare|delegate|batch|jobs|status|wait|recover|read> [选项]');
+      throw new Error('用法: gemlatch-cli.mjs <relay|doctor|auth-open|calibrate|prepare|delegate|batch|jobs|status|collect|wait|recover|read> [选项]');
   }
 }
 

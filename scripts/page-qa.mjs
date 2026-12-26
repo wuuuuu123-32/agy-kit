@@ -89,6 +89,7 @@ if (cmd === 'reset') {
 let expectedCount = null;
 let rubric = null;
 let scanIdArg = '';
+let manifestPath = '';
 let allPending = false;
 const targets = [];
 
@@ -100,11 +101,35 @@ for (let i = 0; i < rest.length; i++) {
     rubric = String(rest[++i]);
   } else if (a === '--scan' && rest[i + 1]) {
     scanIdArg = String(rest[++i]);
+  } else if (a === '--manifest' && rest[i + 1]) {
+    manifestPath = String(rest[++i]);
   } else if (a === '--all-pending') {
     allPending = true;
   } else {
     targets.push(a);
   }
+}
+
+function loadManifest(file) {
+  if (!file) return null;
+  const obj = JSON.parse(fs.readFileSync(path.resolve(file), 'utf8').replace(/^\uFEFF/, ''));
+  if (!obj || typeof obj !== 'object' || !Array.isArray(obj.items)) {
+    throw new Error('invalid_manifest');
+  }
+  const expectedFiles = [];
+  const docStatus = [];
+  for (const item of obj.items) {
+    const pagesList = Array.isArray(item.pages) ? item.pages.map(String) : [];
+    for (const p of pagesList) expectedFiles.push(p);
+    docStatus.push({
+      id: String(item.id || ''),
+      expected_pages: pagesList.length,
+      format_ok: item.format_ok === true,
+      content_verified: item.content_verified === true,
+      retrieved: item.retrieved === true,
+    });
+  }
+  return { expectedFiles, docStatus, totalDocs: obj.items.length };
 }
 
 if (expectedCount !== null && (!Number.isSafeInteger(expectedCount) || expectedCount < 1)) {
@@ -142,12 +167,25 @@ names.forEach((name, idx) => {
 });
 
 if (cmd === 'scan') {
+  let manifestInfo = null;
+  try {
+    manifestInfo = loadManifest(manifestPath);
+  } catch {
+    console.log(JSON.stringify({ ok: false, reason: 'invalid_manifest' }));
+    process.exit(2);
+  }
   const scanId = randomUUID();
   const removed = Object.keys(previous.pages).filter((n) => !pages[n]);
   const pending = names
     .map((n, idx) => ({ page: idx + 1, file: n }))
     .filter((it) => !passed[it.file]);
-  const expectedMismatch = expectedCount !== null && Number.isFinite(expectedCount) && names.length !== expectedCount;
+  const missingPages = manifestInfo
+    ? manifestInfo.expectedFiles.filter((f) => !Object.hasOwn(pages, f))
+    : [];
+  const effectiveExpected = expectedCount ?? (manifestInfo ? manifestInfo.expectedFiles.length : null);
+  const expectedMismatch = (effectiveExpected !== null && Number.isFinite(effectiveExpected) && names.length !== effectiveExpected) || missingPages.length > 0;
+  const visualPassedCount = Object.keys(passed).length;
+  const visualQaPassed = !expectedMismatch && pending.length === 0 && suspectBlank.length === 0;
 
   writeCacheAtomic(cacheFile, {
     valid: !expectedMismatch,
@@ -164,11 +202,18 @@ if (cmd === 'scan') {
     rubric: activeRubric,
     cache: cacheFile,
     count: names.length,
-    expected: expectedCount,
+    expected: effectiveExpected,
     expected_mismatch: expectedMismatch,
+    missing_pages: missingPages,
     removed,
     suspect_blank: suspectBlank,
     pending,
+    format_ok: manifestInfo ? manifestInfo.docStatus.every((d) => d.format_ok) : null,
+    visual_qa_passed: visualQaPassed,
+    visual_passed_count: visualPassedCount,
+    content_verified: manifestInfo ? manifestInfo.docStatus.every((d) => d.content_verified) : false,
+    retrieved: manifestInfo ? manifestInfo.docStatus.every((d) => d.retrieved) : false,
+    ...(manifestInfo ? { docs: manifestInfo.docStatus } : {}),
   };
   console.log(JSON.stringify(out));
   process.exit(expectedMismatch ? 2 : 0);

@@ -37,14 +37,33 @@ function describeTask(db, row, workspaceRoot, externalReceipts = null) {
   message.push(...attention);
   if (status.active.length) message.push('上次记录有 ' + status.active.length + ' 单在途');
   if (status.retrieved.length) message.push('已取回 ' + status.retrieved.length + ' 单');
+  const jobDetails = status.jobs.map((j, i) => {
+    const extKey = `desktop:${jobRefs[i].jobId}`;
+    const ext = externalReceipts && jobRefs[i].backend === 'desktop' ? externalReceipts[extKey] : null;
+    if (ext && (ext.monitor === 'stale' || ext.watchState === 'observer_error')) {
+      attention.push(`监控异常(${ext.monitor}/${ext.watchState || 'unknown'})`);
+    }
+    return {
+      backend: short(j.backend),
+      state: j.state,
+      observedAt: jobRefs[i].updatedAt,
+      ...(ext ? {
+        receivedUnits: ext.receivedUnits ?? null,
+        formatOkUnits: ext.formatOkUnits ?? null,
+        promotedUnits: ext.promotedUnits ?? null,
+        retrievedUnits: ext.retrievedUnits ?? null,
+        contentVerified: Boolean(ext.contentVerified),
+        monitor: ext.monitor || 'none',
+        watchState: ext.watchState || null,
+      } : {}),
+    };
+  });
   if (row.state === 'blocked' && !attention.length) attention.push('等待核实');
   if (next && !attention.length && !['done','cancelled'].includes(row.state)) message.push('下一步 ' + next);
   return {
     taskId: short(id), title, state: row.state, next, revision: row.revision, updatedAt: row.updated_at,
     attention, summary: message.join(' · '),
-    jobs: status.jobs.map((j, i) => ({
-      backend: short(j.backend), state: j.state, observedAt: jobRefs[i].updatedAt,
-    })),
+    jobs: jobDetails,
     checks: Object.fromEntries(['reuse','recheck','missing','unknown'].map(k => [k, status[k].length])),
   };
 }

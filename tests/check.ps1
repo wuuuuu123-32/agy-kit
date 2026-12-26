@@ -7,7 +7,7 @@ function Assert-True($v, $why) { if (-not $v) { throw $why } }
 # 1) Install core & full (including scripts/ and integrity verification)
 foreach ($p in 'core', 'full') {
     & ./install.ps1 -TargetRoot "$d/$p" -Profile $p -InstallGlobalRuleTemplate 6>$null
-    foreach ($f in 'run-gemlatch.ps1', 'run-background-batch.ps1', 'run-swarm.ps1', 'plan-swarm.mjs', 'web-auth.mjs', 'web-circuit.mjs', 'recover-chat.mjs', 'batch-ledger.mjs', 'batch-runner.mjs', 'extract-core.mjs', 'progress-state.mjs', 'desktop-relay.mjs', 'diagnose-ttft.mjs', 'handoff.mjs', 'gemlatch-cli.mjs', 'mcp-server.mjs', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
+    foreach ($f in 'run-gemlatch.ps1', 'run-background-batch.ps1', 'run-swarm.ps1', 'plan-swarm.mjs', 'web-auth.mjs', 'web-circuit.mjs', 'recover-chat.mjs', 'batch-ledger.mjs', 'batch-runner.mjs', 'extract-core.mjs', 'progress-state.mjs', 'desktop-relay.mjs', 'relay-journal.mjs', 'relay-policy.mjs', 'relay-scan.mjs', 'relay-watch.mjs', 'relay-brief.mjs', 'relay-ui.mjs', 'relay-t3.mjs', 'diagnose-ttft.mjs', 'handoff.mjs', 'gemlatch-cli.mjs', 'mcp-server.mjs', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
         Assert-True (Test-Path "$d/$p/skills/gemlatch-web/scripts/$f") "missing gemlatch $f in $p"
     }
     foreach ($sf in 'diagnose.ps1', 'agy-energy.ps1', 'agy-resume.mjs', 'agy-work.mjs', 'agy-brief.mjs', 'agy-run.ps1', 'agy-map.mjs', 'agy-read.mjs', 'agy-health.mjs', 'page-qa.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
@@ -76,6 +76,8 @@ node --test tests/v1932-thinking-and-timeline.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v1932 thinking and timeline tests failed'
 node --test tests/v194-desktop-relay.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v194 desktop relay tests failed'
+node --test tests/relay-watch.mjs tests/relay-m1.mjs tests/relay-m2.mjs tests/relay-m3.mjs tests/relay-m4.mjs
+Assert-True ($LASTEXITCODE -eq 0) 'relay watch failed'
 'PASS install core/full + scripts + selected'
 
 # 2) token-guard v2: 68KB tail, dedup, phase reset (280->55 and 220->135), 1M cache, overwrite head-hash, 4MB+ cold start, RTK strict flags
