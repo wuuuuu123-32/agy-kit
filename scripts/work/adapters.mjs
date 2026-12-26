@@ -158,6 +158,10 @@ export function readDesktopRelayReceipt({ jobsDir, jobId } = {}) {
   }
   try {
     const snap = peekDesktopRelayJob(String(jobId), String(jobsDir));
+    const overallReady = snap.status === 'verified' && snap.failedUnits === 0 && snap.awaitingUnits === 0 && snap.totalUnits > 0;
+    const receivedUnits = snap.verifiedUnits + snap.observingUnits;
+    const pendingUnits = Math.max(0, snap.totalUnits - snap.verifiedUnits);
+    const summary = `${snap.totalUnits} 份中收到 ${receivedUnits} 份（已校验 ${snap.verifiedUnits}），${pendingUnits} 份未完成/待核对，未做内容验收`;
     return {
       status: 'observed',
       readOnly: true,
@@ -167,11 +171,16 @@ export function readDesktopRelayReceipt({ jobsDir, jobId } = {}) {
         jobId: snap.jobId,
         state: mapRelayStatus(snap.status),
         rawStatus: snap.status,
+        overallReady,
+        contentVerified: false, // B 组内容验收完成前永不标 true
+        autoFallbackToWeb: false,
         totalUnits: snap.totalUnits,
         verifiedUnits: snap.verifiedUnits,
         failedUnits: snap.failedUnits,
         observingUnits: snap.observingUnits,
         awaitingUnits: snap.awaitingUnits,
+        units: snap.units,
+        summary,
         observedAt: snap.observedAt,
       },
     };

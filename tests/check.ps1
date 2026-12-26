@@ -290,3 +290,6 @@ if ($LASTEXITCODE) { throw 'codex-bridge tests failed' }
 
 node --test tests/seven-upgrades.mjs tests/work-foundation.mjs
 if ($LASTEXITCODE) { throw 'seven-upgrades tests failed' }
+
+node --test tests/memory-and-quota.mjs
+if ($LASTEXITCODE) { throw 'memory-and-quota tests failed' }

@@ -26,6 +26,9 @@ description: AGY-Codex 官方桥接与跨模型协作。当用户说「让 Codex
 | 这次用中等，问完恢复 | `codex_consult(..., effort="medium")`，不改偏好 |
 | 以后默认用中等 / 这个项目默认中等 | `codex_preferences(action="set", scope="user"/"project", effort="medium")` |
 | 进度呢 / 停止这次咨询 / 给我看原文 | `codex_job(action="status"/"cancel"/"result", jobId=...)`，均不得重发模型请求 |
+| 查一下 Codex 额度 / 现在是不是满了 | 仅在用户显式询问时调 `codex_status(scope="quota")`，按组与真实时长展示（300m=5h、10080m=7d，不相加、不按顺序猜）；刷新失败标旧快照/未知，不推算恢复 100%；常规重置时间不保证临时活动 |
+| 刚才是不是用的高强度 | 核对 `requested` vs `serverReported`；无实测值时必须写“要求为高，实际未确认” |
+| 八千字讲义只改一句错别字 | 本地直接修改指定段落，禁止按原文总字数派长稿 |
 | 先别问 Codex / 帮我写一句发给它的提示 | 不调任何咨询工具；后者只输出草稿 |
 
 ## 三、正式咨询按议题复用与自动命名
@@ -42,7 +45,7 @@ description: AGY-Codex 官方桥接与跨模型协作。当用户说「让 Codex
 5. 遇 `uncertain` / 断线 / 超时，禁止自动重派；先调用 `codex_job(action="result")` 做只读对账。
 
 ## 五、5 个核心工具
-- `codex_status(scope="local"|"probe")`
+- `codex_status(scope="local"|"probe"|"quota")`
 - `codex_threads(action="list"|"bind"|"unbind"|"topics"|"rename", workspace, ...)`
 - `codex_consult(requestId, workspace, intent, route, handoff, topicTitle?, ...)`
 - `codex_job(action="status"|"wait"|"result"|"cancel", jobId, ...)`

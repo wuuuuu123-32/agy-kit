@@ -182,6 +182,39 @@ rl.on('line', (line) => {
     return;
   }
 
+  if (method === 'account/rateLimits/read') {
+    if (scenario.quotaError) {
+      sendError(id, -32010, String(scenario.quotaError));
+      return;
+    }
+    if (scenario.quotaPayload) {
+      sendResult(id, scenario.quotaPayload);
+      return;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    sendResult(id, {
+      rateLimitsByLimitId: {
+        codex_default: {
+          limitId: 'codex_default',
+          limitName: 'Codex 默认组',
+          // 刻意把 7d(10080) 放在 5h(300) 前面，验证解析不靠数组顺序
+          windows: [
+            { windowDurationMins: 10080, usedPercent: 40, resetsAt: nowSec + 86400 * 5 },
+            { windowDurationMins: 300, usedPercent: 25, resetsAt: nowSec + 7200 },
+          ],
+        },
+        codex_extra: {
+          limitId: 'codex_extra',
+          limitName: '额外未知时长组',
+          windows: [
+            { usedPercent: 10, resetsAt: null },
+          ],
+        },
+      },
+    });
+    return;
+  }
+
   if (method === 'thread/list') {
     const rows = [...state.threads.values()];
     if (scenario.duplicateThreadIds && rows.length > 0 && !params?.cursor) {

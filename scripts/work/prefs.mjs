@@ -473,6 +473,7 @@ export function explainPreference(input = {}, opts = {}) {
         temporaryOverride: Boolean(isTemporary),
         expiresAt: winner.expiresAt,
         endEvent: winner.endEvent,
+        delegatedTo: (key === 'codex.model' || key === 'codex.effort') ? 'codex_preferences' : null,
         overridden: matched.slice(1),
         foregroundActions: 0,
         newSubmits: 0,

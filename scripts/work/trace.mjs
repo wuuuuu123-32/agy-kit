@@ -142,6 +142,9 @@ export function replayTurnEvents(input = {}) {
 
   let planned = 0;
   let accepted = 0;
+  let queries = 0;
+  let deduplicatedEvents = 0;
+  const seenEventKeys = new Set();
   let skipReason = null;
   let firstProgressSec = null;
   let firstAnswerSec = null;
@@ -149,11 +152,24 @@ export function replayTurnEvents(input = {}) {
 
   for (const ev of events) {
     if (!ev) continue;
+    const evDedupKey = ev.eventId
+      ? `id:${ev.eventId}`
+      : (ev.eventType && ev.threadId && ev.turnId && ev.atUtc
+        ? `sig:${ev.eventType}:${ev.backend || 'codex'}:${ev.threadId}:${ev.turnId}:${ev.atUtc}`
+        : null);
+    if (evDedupKey) {
+      if (seenEventKeys.has(evDedupKey)) {
+        deduplicatedEvents += 1;
+        continue;
+      }
+      seenEventKeys.add(evDedupKey);
+    }
     const genKey = ev.threadId && ev.turnId
       ? `${ev.backend || 'codex'}:${ev.threadId}:${ev.turnId}`
       : (ev.jobId ? `${ev.backend || 'local'}:${ev.jobId}` : null);
     if (ev.eventType === 'route_decided') planned += 1;
     if (ev.eventType === 'accepted') accepted += 1;
+    if (['status', 'wait', 'result', 'query'].includes(ev.eventType)) queries += 1;
     if (ev.eventType === 'route_skipped' && ev.reasonCode) skipReason = ev.reasonCode;
     if (ev.eventType === 'generation' && genKey && !ev.inherited) {
       uniqueThreads.add(`${ev.backend || 'codex'}:${ev.threadId || ev.jobId}`);
@@ -206,6 +222,8 @@ export function replayTurnEvents(input = {}) {
       production,
       completed,
       retrievals,
+      queries,
+      deduplicatedEvents,
       planned,
       accepted,
       reason: skipReason,

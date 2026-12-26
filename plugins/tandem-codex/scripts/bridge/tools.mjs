@@ -53,6 +53,7 @@ import {
   submitConsult,
   waitForJob,
 } from './jobs.mjs';
+import { queryCodexQuota } from './quota.mjs';
 
 const EPHEMERAL_SESSION_KEY = randomToken('sess', 8);
 
@@ -80,14 +81,15 @@ function rejectUnknownKeys(args, allowed) {
 export const CODEX_TOOL_DEFINITIONS = [
   {
     name: 'codex_status',
-    description: '检查官方 Codex ChatGPT 桥接状态、版本、只读隔离策略、偏好与阻断项。scope=local 不启动 Codex。',
+    description: '检查官方 Codex ChatGPT 桥接状态、版本、只读隔离策略、偏好与阻断项。scope=local 不启动 Codex；scope=quota 仅在显式要求时只读查询额度（零 thread/turn）。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        scope: { type: 'string', enum: ['local', 'probe'], description: 'local 仅查本地元数据，probe 启动隔离实例探测能力' },
+        scope: { type: 'string', enum: ['local', 'probe', 'quota'], description: 'local 仅查本地元数据，probe 启动隔离实例探测能力，quota 显式只读查询额度' },
         workspace: { type: 'string', description: '可选授权工作区路径' },
         topicId: { type: 'string', description: '可选议题 ID' },
+        useCache: { type: 'boolean', description: 'quota 模式是否允许使用 60 秒内且未过重置时刻的同账号进程内缓存' },
       },
     },
   },
@@ -218,10 +220,21 @@ function resolveCachedAccountHash() {
 export async function executeCodexBridgeTool(name, args = {}) {
   try {
     if (name === 'codex_status') {
-      rejectUnknownKeys(args, new Set(['scope', 'workspace', 'topicId']));
+      rejectUnknownKeys(args, new Set(['scope', 'workspace', 'topicId', 'useCache']));
       const scope = args.scope || 'local';
-      if (scope !== 'local' && scope !== 'probe') {
-        throw new BridgeError(CODES.INVALID_INPUT, 'scope 必须是 local 或 probe');
+      if (scope !== 'local' && scope !== 'probe' && scope !== 'quota') {
+        throw new BridgeError(CODES.INVALID_INPUT, 'scope 必须是 local、probe 或 quota');
+      }
+      if (scope === 'quota') {
+        const quota = await queryCodexQuota({
+          workspace: args.workspace || null,
+          useCache: args.useCache !== false,
+        });
+        return ok(CODES.OK, {
+          bridgeVersion: BRIDGE_VERSION,
+          scope: 'quota',
+          ...quota,
+        });
       }
       const ws = args.workspace ? canonicalizeWorkspace(args.workspace) : null;
       const db = openStore();
