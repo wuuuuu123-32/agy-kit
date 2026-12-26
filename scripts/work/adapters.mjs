@@ -3,10 +3,100 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { peekDesktopRelayJob } from '../../gemlatch-web/desktop-relay.mjs';
 import { runRecordedCheck } from './evidence.mjs';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
+
+/**
+ * 自包含只读桌面接力元数据观察（不跨目录依赖 gemlatch-web/desktop-relay.mjs，
+ * 确保安装到 ~/.gemini/config/scripts/work/ 或使用 -SkipGemlatch 时仍可安全加载）。
+ * 绝不调用任何写入、推广、清理或恢复函数。
+ */
+function peekDesktopRelayMetaReadOnly(jobId, jobsDir) {
+  const metaPath = path.join(path.resolve(String(jobsDir)), `${jobId}.json`);
+  const raw = fs.readFileSync(metaPath, 'utf8').replace(/^\uFEFF/, '');
+  const meta = JSON.parse(raw);
+  if (meta?.schema !== 'agy.desktop.job.v2') {
+    throw new Error('not_desktop_v2_job');
+  }
+  const observedAt = new Date().toISOString();
+  const relayDirExists = Boolean(meta.relay_dir && fs.existsSync(meta.relay_dir));
+  let verifiedUnits = 0;
+  let failedUnits = 0;
+  let observingUnits = 0;
+  let awaitingUnits = 0;
+
+  const units = (Array.isArray(meta.units) ? meta.units : []).map((u) => {
+    let status = u.status || 'awaiting_user';
+    let observedBytes = u.bytes || 0;
+    let outputExists = false;
+    let outputMtimeMs = null;
+    if (relayDirExists && u.unit_id) {
+      const candidates = [
+        u.output_file ? path.join(meta.relay_dir, u.output_file) : null,
+        path.join(meta.relay_dir, 'out', `${u.unit_id}.${u.format || 'md'}`),
+        path.join(meta.relay_dir, `${u.unit_id}.${u.format || 'md'}`),
+      ].filter(Boolean);
+      for (const cp of candidates) {
+        try {
+          if (insideSafe(meta.relay_dir, cp) && fs.existsSync(cp)) {
+            const st = fs.statSync(cp);
+            if (st.isFile()) {
+              outputExists = true;
+              observedBytes = st.size;
+              outputMtimeMs = st.mtimeMs;
+              break;
+            }
+          }
+        } catch {}
+      }
+    }
+    if (status === 'verified') verifiedUnits += 1;
+    else if (status === 'needs_review') failedUnits += 1;
+    else if (status === 'observing' || (outputExists && status === 'awaiting_user')) {
+      if (status === 'awaiting_user') status = 'observing';
+      observingUnits += 1;
+    } else awaitingUnits += 1;
+
+    return {
+      unit_id: u.unit_id,
+      attempt: u.attempt,
+      format: u.format,
+      status,
+      bytes: observedBytes,
+      output_exists: outputExists,
+      output_mtime_ms: outputMtimeMs,
+      sha256: u.sha256 || '',
+      last_reason: u.last_reason || '',
+    };
+  });
+
+  const totalUnits = units.length;
+  let aggregateStatus = meta.status || 'awaiting_user';
+  if (totalUnits > 0 && verifiedUnits === totalUnits) aggregateStatus = 'verified';
+  else if (verifiedUnits > 0) aggregateStatus = 'partial';
+  else if (failedUnits > 0 && observingUnits === 0) aggregateStatus = 'needs_review';
+  else if (observingUnits > 0) aggregateStatus = 'observing';
+  else aggregateStatus = 'awaiting_user';
+
+  return {
+    ok: aggregateStatus !== 'needs_review',
+    readOnly: true,
+    jobId: meta.job_id,
+    backend: 'desktop',
+    mode: meta.mode,
+    status: aggregateStatus,
+    observedAt,
+    totalUnits,
+    verifiedUnits,
+    failedUnits,
+    observingUnits,
+    awaitingUnits,
+    relayDirExists,
+    relayCleaned: Boolean(meta.relay_cleaned),
+    units,
+  };
+}
 
 function insideSafe(root, target) {
   const rel = path.relative(root, target);
@@ -157,7 +247,7 @@ export function readDesktopRelayReceipt({ jobsDir, jobId } = {}) {
     return { status: 'absent', readOnly: true, observedAt, receipt: null };
   }
   try {
-    const snap = peekDesktopRelayJob(String(jobId), String(jobsDir));
+    const snap = peekDesktopRelayMetaReadOnly(String(jobId), String(jobsDir));
     const overallReady = snap.status === 'verified' && snap.failedUnits === 0 && snap.awaitingUnits === 0 && snap.totalUnits > 0;
     const receivedUnits = snap.verifiedUnits + snap.observingUnits;
     const pendingUnits = Math.max(0, snap.totalUnits - snap.verifiedUnits);
