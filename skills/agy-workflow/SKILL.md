@@ -13,11 +13,12 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 
 | 用户说 | 执行命令 |
 |---|---|
-| “现在有哪些事等我 / 查看本项目进度” | `node ~/.gemini/config/scripts/agy-work.mjs snapshot show --workspace "<授权工作目录>"`；只展示 data.summary，注明上次记录时间。无记录不代表外部没运行。 |
+| “现在有哪些事等我 / 查看本项目进度” | `node ~/.gemini/config/scripts/agy-work.mjs snapshot control-center --workspace "<授权工作目录>"`（或 `snapshot show`）；只展示优先级文字摘要，注明上次记录时间，绝不自动查额度或写库。无记录不代表外部没运行。 |
 | “先看能不能继续，不要切换” | `task preview --stdin` 传 workspace、taskId。reconcile.unknown/missing/recheck 有值先补查，不自动覆盖。 |
 | “记录进度 / 开始追踪这个任务” | `$json \| node ~/.gemini/config/scripts/agy-work.mjs task start --stdin` |
-| “先暂停这个，帮我看另一个问题” | 先 `task update` 记当前位置，再 `task branch --stdin` 建子任务并保留原任务（后台已提交作业可能仍在跑） |
-| “处理完了，继续原来的任务” | `task finish --stdin`（仅回传简短结论，不灌回调试日志）→ 再按文件摘要与在途作业对账恢复 |
+| “先暂停这个，帮我看另一个问题” | 优先 `task pause-branch --stdin` 单事务原子保存父任务位置/证据并创建子任务（支持跨项目插曲不复制父任务私有文件）且切换单会话焦点；后台已提交作业不会因暂停自动取消 |
+| “处理完了，继续原来的任务” | `task finish --stdin`（仅回传简短结论，不灌回调试日志）→ 再按文件摘要与在途作业对账恢复；旧 `blocked` 必须显式传 `unblockConfirmed: true` 方可解锁 |
+| “以后更新说明带上我怎么用” | 先 `proposal classify --stdin` 判意图（纯解释/临时偏好/单次待复测/规则提案），确需长期变更时 `proposal create --stdin` 生成最小差异提案等待确认（拒绝后不再重复打扰；手改过基线拒绝覆盖） |
 | “新对话接着干” | `task handoff --taskId <id>` 或 `task resume --stdin`（无唯一匹配时返回 `NEEDS_SELECTION` 让你选，绝不乱猜） |
 | “这个窗口用上新功能了吗？为什么没用上？” | `node ~/.gemini/config/scripts/agy-health.mjs --explain-task <id> --pretty`（只读、零生成；拿不到原连接必答 `unknown`） |
 | “这次别弹窗 / 今晚别抢前台 / 这个项目以后都…” | `prefs set --stdin`（只接收用户可信输入；临时要求用 `scope: "turn"/"task"/"session"` 并设过期时间） |

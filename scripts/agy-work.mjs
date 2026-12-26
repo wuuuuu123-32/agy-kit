@@ -58,7 +58,7 @@ async function dispatch(argv) {
     return envelope({
       ok: false,
       code: 'INVALID_INPUT',
-      data: { usage: 'agy-work <task|review|verify|study|prefs|case|trace|snapshot> <action> [--stdin] [--db <path>]' },
+      data: { usage: 'agy-work <task|review|verify|study|prefs|case|trace|snapshot|proposal> <action> [--stdin] [--db <path>]' },
     });
   }
 
@@ -84,6 +84,14 @@ async function dispatch(argv) {
   if (group === 'snapshot' && action === 'show') {
     const { showSnapshot } = await import('./work/snapshot.mjs');
     return showSnapshot(payload, opts);
+  }
+  if (group === 'snapshot' && action === 'control-center') {
+    const { buildControlCenterSnapshot } = await import('./work/control-center.mjs');
+    return buildControlCenterSnapshot(payload, opts);
+  }
+  if (group === 'proposal') {
+    const { handleProposalCommand } = await import('./work/proposals.mjs');
+    return handleProposalCommand(action, payload, opts);
   }
   if (group === 'task') return handleTaskCommand(action, payload, opts);
   if (group === 'prefs') return handlePrefsCommand(action, payload, opts);
