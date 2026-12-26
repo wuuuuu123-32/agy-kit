@@ -1,8 +1,8 @@
 import {spawnSync} from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {latestRequest} from '../gemlatch-web/relay-cost.mjs';
-import {readFileSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {latestRequest,auditDelivery} from '../gemlatch-web/relay-cost.mjs';
+import {mkdirSync,readFileSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
@@ -160,4 +160,56 @@ function Get-WindowSnapshot {return @{minimized=[RelayUiaNative]::mini}}
   assert.equal(run('return_minimized','401').mode,0);
   assert.equal(run('return_minimized','400','900:11').mode,0);
   assert.equal(run('return_minimized','400','900:10','5678').mode,0);
+});
+test('交付边界按主会话、压缩、子会话、迟到回调分栏，不回显参数和身份',async t=>{
+  const home=mkdtempSync(join(tmpdir(),'relay-delivery-'));
+  t.after(()=>rmSync(home,{recursive:true,force:true}));
+  const root=join(home,'.gemini','antigravity');
+  const parent='11111111-1111-1111-1111-111111111111',id='22222222-2222-2222-2222-222222222222';
+  function log(session,rows){
+    const dir=join(root,'brain',session,'.system_generated','logs');
+    mkdirSync(dir,{recursive:true});
+    const file=join(dir,'transcript_full.jsonl');
+    writeFileSync(file,rows.map(x=>JSON.stringify(x)).join('\n'));
+    return file;
+  }
+  const turn=(i,n,model='alpha',tool_calls=[])=>({type:'PLANNER_RESPONSE',step_index:i,input_tokens:n,cache_read_tokens:0,output_tokens:1,model,tool_calls});
+  const file=log(parent,[
+    {step_index:1,type:'USER_INPUT'},turn(2,10,'alpha',[{name:'exit_plan_mode'}]),
+    {step_index:3,type:'SYSTEM_MESSAGE',content:'this turn runs on the execution model'},
+    turn(4,20,'beta',[{name:'invoke_subagent',args:{Prompt:'private-sample'}}]),
+    {step_index:5,type:'GENERIC',content:'Created the following subagent:\n{"conversationId": "'+id+'"}'},
+    {...turn(6,8),type:'CHECKPOINT'},turn(7,4,'beta'),
+    {step_index:8,type:'SYSTEM_MESSAGE',content:'[Message] timestamp=0 sender='+parent+'/task-6 priority=HIGH'},
+    turn(9,90,'beta'),{step_index:10,type:'USER_INPUT'},turn(11,999),
+  ]);
+  log(id,[turn(1,60)]);
+  const run=()=>{
+    const r=spawnSync(process.execPath,['gemlatch-web/relay-cost.mjs',file,'--delivery','2','1','7','--children'],
+      {encoding:'utf8',windowsHide:true,env:{...process.env,HOME:home,USERPROFILE:home}});
+    assert.equal(r.status,0,r.stdout+r.stderr);
+    assert.ok(![id,parent,'private-sample',home].some(k=>r.stdout.includes(k)));
+    return JSON.parse(r.stdout);
+  };
+  const db=new DatabaseSync(join(root,'conversation_summaries.db'));
+  db.exec('CREATE TABLE conversation_summaries(conversation_id TEXT,parent_conversation_id TEXT)');
+  try{
+    const denied=run();
+    assert.equal(denied.incomplete,true);assert.equal(denied.observedPerUnit,null);
+    assert.equal(denied.child.input,0);
+    db.prepare('INSERT INTO conversation_summaries VALUES (?,?)').run(id,parent);
+    const r=run();
+    assert.equal(r.incomplete,false);
+    assert.deepEqual([r.main.input,r.compact.input,r.child.input,r.tail.input,r.observedInput],[34,8,60,90,192]);
+    assert.equal(r.notices.tailInput,90);assert.equal(r.coverage.endedByUser,true);
+    assert.equal(r.routing.inputAfterHandoff,20);assert.equal(r.routing.changes,1);
+    assert.equal(r.observedPerUnit,96);assert.equal(r.quotaSaved,null);
+  }finally{db.close();}
+  assert.equal((await auditDelivery(file,2,1,7)).incomplete,true);
+  await assert.rejects(auditDelivery(file,2,7,1));
+  await assert.rejects(auditDelivery(file,2,1,15));
+  log(parent,[turn(1,undefined)]);
+  assert.equal((await auditDelivery(file,1,1,1)).observedPerUnit,null);
+  log(parent,[turn(1,90),turn(1,91)]);
+  await assert.rejects(auditDelivery(file,1,1,1));
 });
