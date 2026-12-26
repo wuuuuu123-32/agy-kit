@@ -7,6 +7,7 @@ import { main as relayWatchMain } from './relay-watch.mjs';
 import { compile as compileBrief } from './relay-brief.mjs';
 import { resolveTrustedAccountHash } from './relay-account.mjs';
 import { submitAndWait as oneshotSubmitAndWait } from './relay-oneshot.mjs';
+import { createLocalGeminiUiAdapter, probeLiveGeminiWindow } from './relay-win-ui.mjs';
 import { executeRestrictedContinue, readTrustedPreferences } from './relay-ui.mjs';
 import { journal as openRelayJournal } from './relay-journal.mjs';
 import { locations as relayLocations } from './relay-scan.mjs';
@@ -575,6 +576,8 @@ export function parseCliArgs(argv) {
       case 'dedupe-key': opts.dedupeKey = nextVal(); break;
       case 'max-age-ms': opts.maxAgeMs = Number(nextVal()); break;
       case 'start': opts.start = true; break;
+      case 'live-ui': opts.liveUi = true; break;
+      case 'live-probe': opts.liveProbe = true; break;
       case 'note': opts.note = nextVal(); break;
       case 'short': opts.short = true; break;
       case 'confirm-read': opts.confirmRead = true; break;
@@ -998,20 +1001,59 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
         if (!g.ok) return g;
         return clampHostReceipt(await hostPlan(sc, spec, g.planOpts));
       }
+      case 'probe': {
+        const prefs = readTrustedPreferences({ workDbPath: process.env.AGY_WORK_DB || '' });
+        const { raw, evidence } = probeLiveGeminiWindow({ accountHash: sc.account, prefs });
+        return clampHostReceipt({
+          ok: Boolean(raw?.ok),
+          reason: raw?.reason || (raw?.ok ? 'ok' : 'probe_failed'),
+          windowCount: raw?.windowCount ?? 0,
+          windowId: raw?.windowId || null,
+          minimized: Boolean(raw?.minimized),
+          unlocked: Boolean(raw?.unlocked),
+          idleMs: raw?.idleMs ?? null,
+          editFound: Boolean(raw?.editFound),
+          hasValuePattern: Boolean(raw?.hasValuePattern),
+          draftEmpty: Boolean(raw?.draftEmpty),
+          isGenerating: Boolean(raw?.isGenerating),
+          hasSendButton: Boolean(raw?.hasSendButton),
+          hasNewChatButton: Boolean(raw?.hasNewChatButton),
+          hasTaskButton: Boolean(raw?.hasTaskButton),
+          hasFolderButton: Boolean(raw?.hasFolderButton),
+          hasPendingPermission: Boolean(raw?.hasPendingPermission),
+          mountedFolders: raw?.mountedFolders || [],
+          explicitDisconnect: Boolean(evidence?.explicitDisconnect),
+          uiTouched: false,
+        });
+      }
       case 'oneshot': {
-        if (!opts.specFile) throw new Error('用法: host oneshot --spec <json> --workdir <dir> [--dry-run]');
+        if (!opts.specFile) throw new Error('用法: host oneshot --spec <json> --workdir <dir> [--dry-run] [--live-ui]');
         const spec = preSpec || JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
         const g = guardHostedPlan({ ...opts, hosted: true }, spec);
         if (!g.ok) return g;
         if (g.planOpts.dryRun) {
           return clampHostReceipt(await hostPlan(sc, spec, g.planOpts));
         }
-        // CLI 入口硬锁 liveUiAllowed: false，不触碰真实窗口
+        const liveUi = Boolean(opts.liveUi);
+        const ms = opts.waitMs ?? opts.timeoutMs ?? 1800000;
+        if (!Number.isSafeInteger(ms) || ms < 100 || ms > 14400000) throw new Error('invalid_timeout');
         const res = await oneshotSubmitAndWait({
           host: { plan: hostPlan, status: hostStatus, control: hostControl, waitResult: hostWaitResult },
           sc,
           spec,
-          liveUiAllowed: false,
+          timeout: ms,
+          liveUiAllowed: liveUi,
+          ui: liveUi ? createLocalGeminiUiAdapter({ allowRestore: true }) : null,
+          policy: liveUi ? (() => {
+            const prefs = readTrustedPreferences({ workDbPath: process.env.AGY_WORK_DB || '', overrides: { autoAllowed: true } });
+            return {
+              automatic: prefs.autoAllowed === true && !prefs.quietOn && !prefs.noFocus && !prefs.noPopup,
+              quiet: prefs.quietOn === true,
+              noFocus: prefs.noFocus === true,
+              noPopup: prefs.noPopup === true,
+              stop: false,
+            };
+          }) : null,
         });
         return clampHostReceipt(res);
       }
@@ -1049,9 +1091,19 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
       case 'outbox-ack':
         if (!id || !opts.dedupeKey) throw new Error('用法: host outbox-ack --job <id> --dedupe-key <hex>');
         return clampHostReceipt(hostAckOutbox(sc, id, opts.dedupeKey));
-      case 'check-continue':
+      case 'check-continue': {
         if (!id) throw new Error('missing_job_id');
+        if (opts.liveProbe) {
+          const prefs = readTrustedPreferences({ workDbPath: process.env.AGY_WORK_DB || '' });
+          const res = await hostCheckContinue(sc, id, {
+            probe: ({ job, round, binding }) => probeLiveGeminiWindow({
+              job, round, binding, accountHash: sc.account, prefs,
+            }).evidence,
+          });
+          return clampHostReceipt({ ...res, probeMode: 'live_readonly_shadow' });
+        }
         return clampHostReceipt(await hostCheckContinue(sc, id));
+      }
       case 'sent':
       case 'ended':
       case 'stop':

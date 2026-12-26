@@ -30,6 +30,7 @@ import { journal } from '../gemlatch-web/relay-journal.mjs';
 import { locations, load } from '../gemlatch-web/relay-scan.mjs';
 import { submitAndWait, checkFirstSendIntent, createDryRunAdapter } from '../gemlatch-web/relay-oneshot.mjs';
 import { executeRestrictedContinue, createSerialGate, parseBoundSessionEvidence } from '../gemlatch-web/relay-ui.mjs';
+import { isAllowedRelayTrigger } from '../gemlatch-web/relay-win-ui.mjs';
 import { resolveTrustedAccountHash } from '../gemlatch-web/relay-account.mjs';
 import {
   buildJobQaManifest,
@@ -781,4 +782,12 @@ test('R3-04) host follow 非法超时不改状态、revise 保留 raw_digest、p
     assert.ok(checkDb.prepare('SELECT 1 FROM jobs WHERE job=?').get(p2.job));
   } finally { checkDb.close(); }
   assert.ok(fs.existsSync(locations(p2.job, jobs, root).dir));
+});
+
+test('R4-01) isAllowedRelayTrigger 严格限定标准接力触发句', () => {
+  assert.equal(isAllowedRelayTrigger('请读取已连接文件夹中的 relay-dr_20261226_194019_451c46/brief.txt，按其中要求完成。'), true);
+  assert.equal(isAllowedRelayTrigger('请读取 relay-dr_20261226_194019_451c46/brief-resume-a2.txt'), true);
+  assert.equal(isAllowedRelayTrigger('随便打一段话'), false);
+  assert.equal(isAllowedRelayTrigger(''), false);
+  assert.equal(isAllowedRelayTrigger('relay-dr_20261226_194019_451c46/brief.txt ' + 'x'.repeat(400)), false);
 });
