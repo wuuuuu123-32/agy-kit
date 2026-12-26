@@ -5,6 +5,11 @@ import { modelPlan,calibration } from './model-policy.mjs';
 import { relayControl, isolatedControl, inspectDesktop, waitDesktop, resolveRelayRoute, route, prepareDesktop, sendDesktop } from './desktop.mjs';
 import { main as relayWatchMain } from './relay-watch.mjs';
 import { compile as compileBrief } from './relay-brief.mjs';
+import { resolveTrustedAccountHash } from './relay-account.mjs';
+import { submitAndWait as oneshotSubmitAndWait } from './relay-oneshot.mjs';
+import { executeRestrictedContinue, readTrustedPreferences } from './relay-ui.mjs';
+import { journal as openRelayJournal } from './relay-journal.mjs';
+import { locations as relayLocations } from './relay-scan.mjs';
 import {
   scope as hostScope,
   status as hostStatus,
@@ -21,12 +26,14 @@ import {
   checkContinue as hostCheckContinue,
 } from './relay-host.mjs';
 import {
+  buildJobQaManifest,
   collectDesktopRelayJob,
   inspectDesktopRelayJob,
   observeDesktopRelayJob,
   peekDesktopRelayJob,
   prepareDesktopRelayJob,
   readDesktopRelayUnit,
+  recordDesktopRelayRevision,
   runDesktopRelayDoctor,
 } from './desktop-relay.mjs';
 import { loadJobMeta, makeJobId, validateSafeRelativeFiles } from './handoff.mjs';
@@ -567,6 +574,8 @@ export function parseCliArgs(argv) {
       case 'timeout-ms': opts.timeoutMs = Number(nextVal()); break;
       case 'dedupe-key': opts.dedupeKey = nextVal(); break;
       case 'max-age-ms': opts.maxAgeMs = Number(nextVal()); break;
+      case 'start': opts.start = true; break;
+      case 'note': opts.note = nextVal(); break;
       case 'short': opts.short = true; break;
       case 'confirm-read': opts.confirmRead = true; break;
       case 'policy': opts.policy = nextVal(); break;
@@ -819,21 +828,51 @@ function runBatchWrapper(opts) {
   };
 }
 
-function resolveHostedScope(opts, jobsDir, specAccountHash = '') {
+export function resolveHostedContext(opts, jobsDir, specAccountHash = '') {
   const root = String(process.env.AGY_DESKTOP_ROOT || '').trim();
   if (!root) {
     const err = Error('desktop_root_missing');
     err.code = 'desktop_root_missing';
     throw err;
   }
-  const account = String(opts.accountHash || specAccountHash || process.env.AGY_ACCOUNT_HASH || '').trim();
-  if (!/^[a-f0-9]{64}$/i.test(account)) {
-    const err = Error('account_hash_required');
-    err.code = 'account_hash_required';
-    throw err;
-  }
+  const { accountHash, source } = resolveTrustedAccountHash({
+    explicit: opts.accountHash || '',
+    specAccount: specAccountHash || '',
+  });
   const work = resolve(opts.workdir || process.cwd());
-  return hostScope(resolve(jobsDir), resolve(root), work, account);
+  const jobsAbs = resolve(jobsDir);
+  const rootAbs = resolve(root);
+  const sc = hostScope(jobsAbs, rootAbs, work, accountHash);
+  return { sc, accountSource: source, jobsDir: jobsAbs, root: rootAbs, workdir: work };
+}
+
+function resolveHostedScope(opts, jobsDir, specAccountHash = '') {
+  return resolveHostedContext(opts, jobsDir, specAccountHash).sc;
+}
+
+function guardHostedPlan(opts, spec = null) {
+  if (opts.hosted && opts.watch) {
+    return { ok: false, status: 'param_conflict', reason: 'param_conflict', error: 'hosted 与 watch 不能同时启用', neverRedispatch: true };
+  }
+  if (opts.localOnly || spec?.localOnly || spec?.local_only) {
+    return { ok: false, status: 'local_only_blocked', reason: 'local_only_blocked', error: 'local_only 禁止写入接力目录或云端派单', neverRedispatch: true };
+  }
+  const routeCheck = resolveRelayRoute({ ...opts, backend: opts.backend || 'desktop', hosted: true });
+  if (!routeCheck.ok) {
+    return { ok: false, status: routeCheck.code, reason: routeCheck.code, error: routeCheck.reason, neverRedispatch: true };
+  }
+  return {
+    ok: true,
+    planOpts: {
+      dryRun: Boolean(opts.dryRun || spec?.dryRun || spec?.dry_run),
+      localOnly: false,
+    },
+  };
+}
+
+function buildDaemonCommand(jobsAbs, rootAbs, workAbs) {
+  const hostScript = join(__dirname, 'relay-host.mjs');
+  return `node "${hostScript}" serve "${jobsAbs}" "${rootAbs}" "${workAbs}"`;
 }
 
 function clampHostReceipt(res) {
@@ -843,20 +882,109 @@ function clampHostReceipt(res) {
 }
 
 async function handleHostCommand(action, positional, opts, jobsDir) {
-  if (!action) throw new Error('用法: gemlatch-cli.mjs host <health|plan|attach|status|sent|ended|follow|await|collect|stop|rebind|prune|outbox|outbox-ack|check-continue|events> [选项]');
+  if (!action) throw new Error('用法: gemlatch-cli.mjs host <info|ensure|health|plan|oneshot|continue|attach|status|sent|ended|follow|await|collect|stop|rebind|prune|outbox|outbox-ack|check-continue|events> [选项]');
   if (opts.watch) {
     return { ok: false, status: 'param_conflict', reason: 'param_conflict', error: 'hosted 与 watch 不能同时启用', neverRedispatch: true };
   }
-  let sc;
+  let ctx;
+  let preSpec = null;
+  if ((action === 'plan' || action === 'oneshot') && opts.specFile) {
+    preSpec = JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
+    const g = guardHostedPlan({ ...opts, hosted: true }, preSpec);
+    if (!g.ok) return g;
+  }
   try {
-    sc = resolveHostedScope(opts, jobsDir);
+    ctx = resolveHostedContext(opts, jobsDir, preSpec?.account_hash || '');
   } catch (err) {
     const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'scope_invalid';
     return { ok: false, status: code, reason: code, neverRedispatch: true };
   }
+  const { sc, accountSource, jobsDir: jobsAbs, root: rootAbs, workdir: workAbs } = ctx;
   const id = opts.jobId || positional[1] || '';
+  const daemonCommand = buildDaemonCommand(jobsAbs, rootAbs, workAbs);
+  const supervisorScript = join(__dirname, 'serve-host.ps1');
   try {
     switch (action) {
+      case 'info': {
+        let h = { ok: false, host: 'offline', pid: null, lastBeat: null };
+        try { h = hostStatus(sc); } catch {}
+        return clampHostReceipt({
+          ok: true,
+          host: h.host,
+          pid: h.pid ?? null,
+          lastBeat: h.lastBeat ?? null,
+          accountSource,
+          jobsDir: jobsAbs,
+          root: rootAbs,
+          workdir: workAbs,
+          supervisorScript,
+          daemonCommand,
+        });
+      }
+      case 'ensure': {
+        let h = { ok: false, host: 'offline', pid: null, lastBeat: null };
+        try { h = hostStatus(sc); } catch {}
+        if (h.host === 'live') {
+          return clampHostReceipt({
+            ok: true,
+            host: 'live',
+            reused: true,
+            pid: h.pid ?? null,
+            lastBeat: h.lastBeat ?? null,
+            accountSource,
+          });
+        }
+        if (!opts.start) {
+          return clampHostReceipt({
+            ok: false,
+            host: 'offline',
+            action: 'start_daemon_required',
+            accountSource,
+            daemonCommand,
+            supervisorScript,
+            neverRedispatch: true,
+          });
+        }
+        const hostScript = join(__dirname, 'relay-host.mjs');
+        const child = spawn(process.execPath, [hostScript, 'serve', jobsAbs, rootAbs, workAbs], {
+          cwd: workAbs,
+          detached: true,
+          windowsHide: true,
+          stdio: 'ignore',
+          env: { ...process.env, AGY_ACCOUNT_HASH: sc.account },
+        });
+        let spawnFailed = false;
+        child.once('error', () => { spawnFailed = true; });
+        child.unref();
+        await new Promise((r) => setTimeout(r, 400));
+        if (spawnFailed) {
+          return { ok: false, host: 'offline', reason: 'spawn_failed', neverRedispatch: true };
+        }
+        let firstBeat = null;
+        let lastPid = null;
+        const deadline = Date.now() + 14000;
+        while (Date.now() < deadline) {
+          try {
+            const cur = hostStatus(sc);
+            if (cur.host === 'live') {
+              lastPid = cur.pid;
+              if (firstBeat === null) firstBeat = cur.lastBeat;
+              else if (cur.lastBeat > firstBeat) {
+                return clampHostReceipt({
+                  ok: true,
+                  host: 'live',
+                  reused: false,
+                  pid: lastPid,
+                  lastBeat: cur.lastBeat,
+                  accountSource,
+                });
+              }
+            }
+          } catch {}
+          await new Promise((r) => setTimeout(r, 700));
+        }
+        return { ok: false, host: 'offline', reason: 'host_died_after_spawn', neverRedispatch: true };
+      }
       case 'health':
         return clampHostReceipt(hostStatus(sc));
       case 'events':
@@ -865,8 +993,46 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
         return clampHostReceipt(hostPrune(sc, opts.maxAgeMs !== undefined ? { maxAgeMs: Number(opts.maxAgeMs) } : {}));
       case 'plan': {
         if (!opts.specFile) throw new Error('用法: host plan --spec <json> --workdir <dir>');
-        const spec = JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
-        return clampHostReceipt(await hostPlan(sc, spec));
+        const spec = preSpec || JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
+        const g = guardHostedPlan({ ...opts, hosted: true }, spec);
+        if (!g.ok) return g;
+        return clampHostReceipt(await hostPlan(sc, spec, g.planOpts));
+      }
+      case 'oneshot': {
+        if (!opts.specFile) throw new Error('用法: host oneshot --spec <json> --workdir <dir> [--dry-run]');
+        const spec = preSpec || JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
+        const g = guardHostedPlan({ ...opts, hosted: true }, spec);
+        if (!g.ok) return g;
+        if (g.planOpts.dryRun) {
+          return clampHostReceipt(await hostPlan(sc, spec, g.planOpts));
+        }
+        // CLI 入口硬锁 liveUiAllowed: false，不触碰真实窗口
+        const res = await oneshotSubmitAndWait({
+          host: { plan: hostPlan, status: hostStatus, control: hostControl, waitResult: hostWaitResult },
+          sc,
+          spec,
+          liveUiAllowed: false,
+        });
+        return clampHostReceipt(res);
+      }
+      case 'continue': {
+        if (!id) throw new Error('missing_job_id');
+        const loc = relayLocations(id, sc.jobs, sc.root);
+        if (!existsSync(loc.db)) throw new Error('unknown_monitor');
+        const jr = openRelayJournal(loc.db, id, { readOnly: true });
+        try {
+          const snap = jr.read();
+          const prefs = readTrustedPreferences({ workDbPath: process.env.AGY_WORK_DB || '' });
+          const res = await executeRestrictedContinue({
+            journal: jr,
+            owner: snap?.owner || '',
+            trustedHost: { prefs, binding: snap?.binding || null },
+            liveUiAllowed: false,
+          });
+          return clampHostReceipt({ ok: true, job: id, ...res });
+        } finally {
+          jr.close();
+        }
       }
       case 'attach':
         if (!id) throw new Error('missing_job_id');
@@ -894,14 +1060,19 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
       case 'collect':
         if (!id) throw new Error('missing_job_id');
         return clampHostReceipt(await hostCollect(sc, id));
-      case 'await':
+      case 'await': {
         if (!id) throw new Error('missing_job_id');
-        return clampHostReceipt(await hostWaitResult(sc, id, opts.waitMs ?? opts.timeoutMs ?? 1800000));
+        const ms = opts.waitMs ?? opts.timeoutMs ?? 1800000;
+        if (!Number.isSafeInteger(ms) || ms < 100 || ms > 14400000) throw new Error('invalid_timeout');
+        return clampHostReceipt(await hostWaitResult(sc, id, ms));
+      }
       case 'follow': {
         if (!id) throw new Error('missing_job_id');
+        const ms = opts.waitMs ?? opts.timeoutMs ?? 1800000;
+        if (!Number.isSafeInteger(ms) || ms < 100 || ms > 14400000) throw new Error('invalid_timeout');
         const b = opts.binding || positional[2];
         hostControl(sc, id, 'sent', b === '-' ? undefined : b);
-        return clampHostReceipt(await hostWaitResult(sc, id, opts.waitMs ?? opts.timeoutMs ?? 1800000));
+        return clampHostReceipt(await hostWaitResult(sc, id, ms));
       }
       default:
         throw new Error(`未知 host 动作: ${action}`);
@@ -935,9 +1106,11 @@ async function handleBatchCommand(action, opts, jobsDir) {
       if (action === 'plan') {
         if (!opts.specFile) throw new Error('用法: batch plan --hosted --spec <json> [--workdir <dir>] [--jobs-dir <dir>]');
         const spec = JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
+        const g = guardHostedPlan(opts, spec);
+        if (!g.ok) return g;
         try {
           const sc = resolveHostedScope(opts, jobsDir, spec.account_hash || '');
-          return clampHostReceipt(await hostPlan(sc, spec));
+          return clampHostReceipt(await hostPlan(sc, spec, g.planOpts));
         } catch (err) {
           const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
           return { ok: false, status: code, reason: code, neverRedispatch: true };
@@ -1143,6 +1316,18 @@ export async function runCli(argv) {
         if (!jid) throw new Error('用法: relay observe --job <job_id> [--wait-ms <ms>]');
         return maybeShort(await observeDesktopRelayJob(jid, jobsDir, { waitMs: opts.waitMs ?? 600000 }));
       }
+      if (sub === 'revise') {
+        const jid = opts.jobId || positional[1];
+        if (!jid || !opts.unitId) throw new Error('用法: relay revise --job <job_id> --unit <unit_id> [--note <str>]');
+        return maybeShort(recordDesktopRelayRevision(jid, jobsDir, { unitId: opts.unitId, note: opts.note || '' }));
+      }
+      if (sub === 'manifest') {
+        const jid = opts.jobId || positional[1];
+        if (!jid || !opts.outFile) throw new Error('用法: relay manifest --job <job_id> --out <path>');
+        const manifest = buildJobQaManifest(jid, jobsDir);
+        writeFileSync(resolve(opts.outFile), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+        return { ok: true, job_id: jid, out_file: resolve(opts.outFile), items: manifest.items.length };
+      }
       if (sub === 'copy') {
         const jid = opts.jobId || positional[1];
         if (!jid) throw new Error('用法: relay copy --job <job_id>');
@@ -1166,16 +1351,16 @@ export async function runCli(argv) {
       return await runDoctor({ configPath: opts.configPath || '' });
     case 'prepare': {
       if (opts.hosted) {
-        const routeCheck = resolveRelayRoute({ ...opts, hosted: true });
-        if (!routeCheck.ok) return { ok: false, status: routeCheck.code, reason: routeCheck.code, error: routeCheck.reason, neverRedispatch: true };
         let prompt = opts.prompt || '';
         if (!prompt && opts.promptFile) prompt = stripBom(readFileSync(resolve(opts.promptFile), 'utf8'));
         const spec = opts.specFile ? JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8'))) : {
           units: [{ unit_id: 'u1', prompt, format: opts.outputType || 'md', out_file: opts.outFile || 'output.md', min_chars: Number(opts.minChars) || 0, required_sections: opts.requiredSection || [], context_files: validateSafeRelativeFiles(opts.contextFiles) }],
         };
+        const g = guardHostedPlan(opts, spec);
+        if (!g.ok) return g;
         try {
           const sc = resolveHostedScope(opts, jobsDir, spec.account_hash || '');
-          return clampHostReceipt(await hostPlan(sc, spec));
+          return clampHostReceipt(await hostPlan(sc, spec, g.planOpts));
         } catch (err) {
           const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
           return { ok: false, status: code, reason: code, neverRedispatch: true };
@@ -1186,16 +1371,16 @@ export async function runCli(argv) {
     }
     case 'delegate': {
       if (opts.hosted) {
-        const routeCheck = resolveRelayRoute({ ...opts, hosted: true });
-        if (!routeCheck.ok) return { ok: false, status: routeCheck.code, reason: routeCheck.code, error: routeCheck.reason, neverRedispatch: true };
         let prompt = opts.prompt || '';
         if (!prompt && opts.promptFile) prompt = stripBom(readFileSync(resolve(opts.promptFile), 'utf8'));
         const spec = opts.specFile ? JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8'))) : {
           units: [{ unit_id: 'u1', prompt, format: opts.outputType || 'md', out_file: opts.outFile || 'output.md', min_chars: Number(opts.minChars) || 0, required_sections: opts.requiredSection || [], context_files: validateSafeRelativeFiles(opts.contextFiles) }],
         };
+        const g = guardHostedPlan(opts, spec);
+        if (!g.ok) return g;
         try {
           const sc = resolveHostedScope(opts, jobsDir, spec.account_hash || '');
-          return clampHostReceipt(await hostPlan(sc, spec));
+          return clampHostReceipt(await hostPlan(sc, spec, g.planOpts));
         } catch (err) {
           const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
           return { ok: false, status: code, reason: code, neverRedispatch: true };

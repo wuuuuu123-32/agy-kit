@@ -29,8 +29,14 @@ import {
 import { journal } from '../gemlatch-web/relay-journal.mjs';
 import { locations, load } from '../gemlatch-web/relay-scan.mjs';
 import { submitAndWait, checkFirstSendIntent, createDryRunAdapter } from '../gemlatch-web/relay-oneshot.mjs';
-import { executeRestrictedContinue, createSerialGate } from '../gemlatch-web/relay-ui.mjs';
-import { collectDesktopRelayJob, peekDesktopRelayJob } from '../gemlatch-web/desktop-relay.mjs';
+import { executeRestrictedContinue, createSerialGate, parseBoundSessionEvidence } from '../gemlatch-web/relay-ui.mjs';
+import { resolveTrustedAccountHash } from '../gemlatch-web/relay-account.mjs';
+import {
+  buildJobQaManifest,
+  collectDesktopRelayJob,
+  peekDesktopRelayJob,
+  recordDesktopRelayRevision,
+} from '../gemlatch-web/desktop-relay.mjs';
 import { readDesktopRelayReceipt } from '../scripts/work/adapters.mjs';
 import { showSnapshot } from '../scripts/work/snapshot.mjs';
 import { openWorkDb } from '../scripts/work/db.mjs';
@@ -538,4 +544,241 @@ test('P1-05) page-qa.mjs --manifest 纳入计划页与长稿页并校验 raw/fin
   const j2 = JSON.parse(r2.stdout);
   assert.equal(j2.version_mismatch, true);
   assert.equal(j2.version_mismatches[0].id, 'lesson');
+});
+
+function treeSnapshot(baseDir) {
+  if (!fs.existsSync(baseDir)) return [];
+  const out = [];
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = join(dir, ent.name);
+      const rel = full.slice(baseDir.length).replaceAll('\\', '/');
+      if (ent.isDirectory()) {
+        out.push(`D:${rel}`);
+        walk(full);
+      } else {
+        out.push(`F:${rel}:${sha256(fs.readFileSync(full))}`);
+      }
+    }
+  };
+  walk(baseDir);
+  return out;
+}
+
+function hostJobsCount(sc) {
+  if (!fs.existsSync(sc.file)) return 0;
+  const db = new DatabaseSync(sc.file, { readOnly: true });
+  try {
+    return Number(db.prepare('SELECT COUNT(*) AS c FROM jobs').get().c) || 0;
+  } finally { db.close(); }
+}
+
+test('R3-01) dry-run 与 local-only 全入口矩阵防绕过（校验文件树与数据库记录不变）', async (t) => {
+  const { dir, jobs, root, work, sc, startHost } = makeEnv(t);
+  await startHost();
+
+  const makeSpec = (tag, extra = {}) => {
+    const p = join(dir, `spec-${tag}.json`);
+    fs.writeFileSync(p, JSON.stringify({
+      units: [{ unit_id: 'u1', format: 'md', out_file: `${tag}.md`, prompt: `matrix-${tag}`, min_chars: 10 }],
+      ...extra,
+    }), 'utf8');
+    return p;
+  };
+
+  const beforeRoot = treeSnapshot(root);
+  const beforeJobs = hostJobsCount(sc);
+  const beforeMetaFiles = fs.readdirSync(jobs).filter((n) => n.endsWith('.json')).sort();
+
+  // dry-run 矩阵：batch/host/prepare/delegate/MCP 均零写盘、零登记、无触发句
+  for (const [name, fn] of [
+    ['batch-dry', () => runCli(['batch', 'plan', '--hosted', '--dry-run', '--spec', makeSpec('b-dry'), '--workdir', work, '--jobs-dir', jobs])],
+    ['host-dry', () => runCli(['host', 'plan', '--dry-run', '--spec', makeSpec('h-dry'), '--workdir', work, '--jobs-dir', jobs])],
+    ['prep-dry', () => runCli(['prepare', '--hosted', '--dry-run', '--spec', makeSpec('p-dry'), '--workdir', work, '--jobs-dir', jobs])],
+    ['del-dry', () => runCli(['delegate', '--hosted', '--dry-run', '--spec', makeSpec('d-dry'), '--workdir', work, '--jobs-dir', jobs])],
+    ['mcp-prep-dry', async () => JSON.parse((await handleRequest({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'gemlatch_prepare_handoff', arguments: { workdir: work, jobs_dir: jobs, hosted: true, dry_run: true, prompt: 'mp-dry', out_file: 'mp-dry.md', account_hash: ACCT } } })).result.content[0].text)],
+    ['mcp-del-dry', async () => JSON.parse((await handleRequest({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'gemlatch_delegate', arguments: { workdir: work, jobs_dir: jobs, hosted: true, dry_run: true, prompt: 'md-dry', out_file: 'md-dry.md', account_hash: ACCT } } })).result.content[0].text)],
+    ['spec-dry', () => runCli(['host', 'plan', '--spec', makeSpec('s-dry', { dry_run: true }), '--workdir', work, '--jobs-dir', jobs])],
+  ]) {
+    const r = await fn();
+    assert.equal(r.ok, true, `${name}: ${JSON.stringify(r)}`);
+    assert.equal(r.dryRun, true, name);
+    assert.equal(r.registered, false, name);
+    assert.equal(r.trigger, undefined, name);
+  }
+
+  // local-only 矩阵：所有入口（含 spec.local_only）均返回 local_only_blocked
+  for (const [name, fn] of [
+    ['batch-local', () => runCli(['batch', 'plan', '--hosted', '--local-only', '--spec', makeSpec('b-loc'), '--workdir', work, '--jobs-dir', jobs])],
+    ['host-local', () => runCli(['host', 'plan', '--local-only', '--spec', makeSpec('h-loc'), '--workdir', work, '--jobs-dir', jobs])],
+    ['prep-local', () => runCli(['prepare', '--hosted', '--local-only', '--spec', makeSpec('p-loc'), '--workdir', work, '--jobs-dir', jobs])],
+    ['del-local', () => runCli(['delegate', '--hosted', '--local-only', '--spec', makeSpec('d-loc'), '--workdir', work, '--jobs-dir', jobs])],
+    ['spec-local', () => runCli(['host', 'plan', '--spec', makeSpec('s-loc', { local_only: true }), '--workdir', work, '--jobs-dir', jobs])],
+    ['mcp-prep-local', async () => JSON.parse((await handleRequest({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'gemlatch_prepare_handoff', arguments: { workdir: work, jobs_dir: jobs, hosted: true, local_only: true, prompt: 'mp-loc', out_file: 'mp-loc.md', account_hash: ACCT } } })).result.content[0].text)],
+    ['mcp-del-local', async () => JSON.parse((await handleRequest({ jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'gemlatch_delegate', arguments: { workdir: work, jobs_dir: jobs, hosted: true, local_only: true, prompt: 'md-loc', out_file: 'md-loc.md', account_hash: ACCT } } })).result.content[0].text)],
+  ]) {
+    const r = await fn();
+    assert.equal(r.ok, false, `${name}: ${JSON.stringify(r)}`);
+    assert.equal(r.status, 'local_only_blocked', name);
+    assert.equal(r.trigger, undefined, name);
+  }
+
+  assert.deepEqual(treeSnapshot(root), beforeRoot);
+  assert.equal(hostJobsCount(sc), beforeJobs);
+  assert.deepEqual(fs.readdirSync(jobs).filter((n) => n.endsWith('.json')).sort(), beforeMetaFiles);
+});
+
+test('R3-02) 自动可信账号解析（SID+唯一profile、多账号/空/非法值阻断）与 host info/ensure', async (t) => {
+  const { dir, jobs, work, startHost } = makeEnv(t);
+  const fakeAppData = join(dir, 'fake-appdata');
+  const dataDir = join(fakeAppData, 'Google', 'Gemini', 'Config', 'Data');
+  fs.mkdirSync(join(dataDir, 'p0001'), { recursive: true });
+  const fakeSid = () => 'S-1-5-21-123456789-1000-2000-1001';
+
+  const r1 = resolveTrustedAccountHash({ env: {}, localAppData: fakeAppData, sidProvider: fakeSid });
+  const r2 = resolveTrustedAccountHash({ env: {}, localAppData: fakeAppData, sidProvider: fakeSid });
+  assert.match(r1.accountHash, /^[a-f0-9]{64}$/);
+  assert.equal(r1.accountHash, r2.accountHash);
+  assert.equal(r1.source, 'win_sid+gemini_profile');
+
+  // 多账号 -> account_ambiguous
+  fs.mkdirSync(join(dataDir, 'p0002'), { recursive: true });
+  assert.throws(() => resolveTrustedAccountHash({ env: {}, localAppData: fakeAppData, sidProvider: fakeSid }), /account_ambiguous/);
+
+  // 0 个 profile -> account_profile_missing
+  fs.rmSync(join(dataDir, 'p0001'), { recursive: true, force: true });
+  fs.rmSync(join(dataDir, 'p0002'), { recursive: true, force: true });
+  assert.throws(() => resolveTrustedAccountHash({ env: {}, localAppData: fakeAppData, sidProvider: fakeSid }), /account_profile_missing/);
+
+  // 显式非法值仍 fail-closed，不回落自动解析
+  assert.throws(() => resolveTrustedAccountHash({ explicit: 'default', env: {}, localAppData: fakeAppData, sidProvider: fakeSid }), /account_hash_required/);
+
+  // host ensure：离线返回 start_daemon_required（绝不静默回退），在线直接复用
+  const off = await runCli(['host', 'ensure', '--workdir', work, '--jobs-dir', jobs]);
+  assert.equal(off.ok, false);
+  assert.equal(off.action, 'start_daemon_required');
+  assert.ok(off.daemonCommand && off.daemonCommand.includes('relay-host.mjs'));
+  assert.equal(off.neverRedispatch, true);
+
+  await startHost();
+  const on = await runCli(['host', 'ensure', '--workdir', work, '--jobs-dir', jobs]);
+  assert.equal(on.ok, true);
+  assert.equal(on.reused, true);
+  assert.equal(on.host, 'live');
+});
+
+test('R3-03) parseBoundSessionEvidence 解耦权限与观测 + host oneshot/continue 入口默认零 UI', async (t) => {
+  const { dir, jobs, work, sc, startHost } = makeEnv(t);
+  // 权限全开但未提供窗口/会话观测 -> 所有身份门控必须为 false
+  const evEmpty = parseBoundSessionEvidence(null, {
+    job: 'j1', round: 'r1', binding: BINDING,
+    prefs: { quietOn: false, noFocus: false, noPopup: false, autoAllowed: true },
+    expectedAccount: 'acc1', expectedWindow: 'w1', expectedConversation: 'c1',
+    observerHealthy: true, remainingConfirmed: true,
+  });
+  assert.equal(evEmpty.auto, true);
+  assert.equal(evEmpty.sameAccount, false);
+  assert.equal(evEmpty.sameWindow, false);
+  assert.equal(evEmpty.sameConversation, false);
+  assert.equal(evEmpty.explicitDisconnect, false);
+  assert.equal(evEmpty.draftEmpty, false);
+
+  const evOk = parseBoundSessionEvidence({
+    accountId: 'acc1', windowId: 'w1', conversationId: 'c1',
+    lastMessageText: '连接已中断，请稍后重试。', draftText: '',
+    isGenerating: false, newMessagesAfterDisconnect: false, unlocked: true, idleMs: 9000,
+  }, {
+    job: 'j1', round: 'r1', binding: BINDING,
+    prefs: { quietOn: false, noFocus: false, noPopup: false, autoAllowed: true },
+    expectedAccount: 'acc1', expectedWindow: 'w1', expectedConversation: 'c1',
+    observerHealthy: true, remainingConfirmed: true,
+  });
+  assert.equal(evOk.sameAccount, true);
+  assert.equal(evOk.sameWindow, true);
+  assert.equal(evOk.sameConversation, true);
+  assert.equal(evOk.explicitDisconnect, true);
+  assert.ok(evOk.messageDigest);
+
+  await startHost();
+  const specFile = join(dir, 'os-spec.json');
+  fs.writeFileSync(specFile, JSON.stringify({
+    units: [{ unit_id: 'u1', format: 'md', out_file: 'os.md', prompt: 'oneshot test', min_chars: 10 }],
+  }), 'utf8');
+  const osRes = await runCli(['host', 'oneshot', '--spec', specFile, '--workdir', work, '--jobs-dir', jobs]);
+  assert.equal(osRes.state, 'manual');
+  assert.equal(osRes.uiTouched, false);
+
+  const contRes = await runCli(['host', 'continue', '--job', osRes.job, '--workdir', work, '--jobs-dir', jobs]);
+  assert.equal(contRes.ok, true);
+  assert.equal(contRes.sent, false);
+  assert.equal(contRes.uiTouched, false);
+  assert.equal(contRes.result, 'shadow_only');
+});
+
+test('R3-04) host follow 非法超时不改状态、revise 保留 raw_digest、prune 不删未取回单', async (t) => {
+  const { dir, jobs, root, work, sc, startHost, writeUnitOutput } = makeEnv(t);
+  await startHost();
+  const p = await hostPlan(sc, {
+    units: [{ unit_id: 'u1', format: 'md', out_file: 'doc.md', prompt: 'revise test', min_chars: 10 }],
+  });
+  const id = p.job;
+
+  // 非法超时参数 -> 必须在写 sent 之前拦截
+  for (const badMs of ['50', '-1', '99999999']) {
+    const r = await runCli(['host', 'follow', '--job', id, '--binding', BINDING, '--timeout-ms', badMs, '--workdir', work, '--jobs-dir', jobs]);
+    assert.equal(r.ok, false);
+    assert.equal(r.status, 'invalid_timeout');
+    assert.equal(hostStatus(sc, id).sent, false);
+  }
+
+  // 收取 -> 修改工作区 -> revise 保留 raw_digest 并更新 final_revision_digest -> buildJobQaManifest
+  writeUnitOutput(id, 'u1', { text: '# Raw Version\n\nInitial valid content for revision tracking.' });
+  const collected = collectDesktopRelayJob(id, jobs, { stableWindowMs: 20 });
+  assert.equal(collected.verified_units, 1);
+  const rawDigest = collected.units[0].sha256;
+  const docPath = join(work, 'doc.md');
+  fs.writeFileSync(docPath, '# Revised Version\n\nUpdated content after human review.', 'utf8');
+  const rev = recordDesktopRelayRevision(id, jobs, { unitId: 'u1', note: '修复公式' });
+  assert.equal(rev.ok, true);
+  assert.equal(rev.raw_digest, rawDigest);
+  assert.notEqual(rev.final_revision_digest, rawDigest);
+  assert.equal(rev.revised, true);
+
+  const qaDir = join(dir, 'qa3');
+  fs.mkdirSync(qaDir, { recursive: true });
+  fs.writeFileSync(join(qaDir, 'u1_p1.png'), Buffer.alloc(6000, 3));
+  fs.writeFileSync(join(qaDir, 'plan_p1.png'), Buffer.alloc(6000, 5));
+  const manifest = buildJobQaManifest(id, jobs, {
+    pageMap: { u1: ['u1_p1.png'] },
+    extraDocs: [{ id: 'plan', pages: ['plan_p1.png'], format_ok: true, content_verified: true, retrieved: true }],
+  });
+  const mPath = join(dir, 'qa-manifest.json');
+  fs.writeFileSync(mPath, JSON.stringify(manifest), 'utf8');
+  const scanOk = spawnSync(process.execPath, [pageQaScript, qaDir, 'scan', '--manifest', mPath], { encoding: 'utf8', windowsHide: true });
+  assert.equal(scanOk.status, 0, scanOk.stdout + scanOk.stderr);
+  assert.equal(JSON.parse(scanOk.stdout).docs.length, 2);
+
+  // 未确认取回（无 promoted_path 且无 read_confirmed）的终态任务禁止被 prune 清理
+  const p2 = await hostPlan(sc, {
+    units: [{ unit_id: 'u1', format: 'md', prompt: 'no out_file unit', min_chars: 10 }],
+  });
+  const meta2Path = join(jobs, `${p2.job}.json`);
+  const meta2 = JSON.parse(fs.readFileSync(meta2Path, 'utf8'));
+  meta2.status = 'verified';
+  meta2.units[0].status = 'verified';
+  meta2.units[0].promoted_path = '';
+  meta2.units[0].read_confirmed = false;
+  fs.writeFileSync(meta2Path, JSON.stringify(meta2), 'utf8');
+  const regDb = new DatabaseSync(sc.file);
+  try {
+    regDb.prepare("UPDATE jobs SET phase='collected', last_ok=0 WHERE job=?").run(p2.job);
+  } finally { regDb.close(); }
+  const pr = hostPrune(sc, { maxAgeMs: 0 });
+  assert.ok(pr.skipped >= 1, JSON.stringify(pr));
+  // 验证 p2 仍然保留在 jobs 表且接力目录未被删除
+  const checkDb = new DatabaseSync(sc.file, { readOnly: true });
+  try {
+    assert.ok(checkDb.prepare('SELECT 1 FROM jobs WHERE job=?').get(p2.job));
+  } finally { checkDb.close(); }
+  assert.ok(fs.existsSync(locations(p2.job, jobs, root).dir));
 });

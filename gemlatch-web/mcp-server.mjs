@@ -11,6 +11,7 @@ import {
 import { formatShortReceipt, prepareFromOptions, runDelegate, startWatchForV2 } from './gemlatch-cli.mjs';
 import { resolveRelayRoute } from './desktop.mjs';
 import { scope as hostScope, plan as hostPlan, status as hostStatus } from './relay-host.mjs';
+import { resolveTrustedAccountHash } from './relay-account.mjs';
 
 const origStdoutWrite = process.stdout.write.bind(process.stdout);
 console.log = (...a) => console.error(...a);
@@ -69,6 +70,7 @@ export const TOOLS = [
         local_only: { type:'boolean', description:'为真时禁止两种云端交接' },
         watch: { type: 'boolean', description: '启用 desktop v2 独立后台观察进程（只观测不抢焦点不重派）' },
         hosted: { type: 'boolean', description: '启用独立托管宿主路径（禁止与 watch 同用）' },
+        dry_run: { type: 'boolean', description: '仅演练校验参数，不建目录不登记不触发' },
         account_hash: { type: 'string', description: '可选账号隔离标识哈希（仅用于去重隔离）' },
         short: { type: 'boolean', description: '启用短回执输出（常规 <= 1 KiB）' },
         mode: { type: 'string', enum: ['single', 'swarm'], description: 'single 或 swarm，默认 single' },
@@ -98,6 +100,7 @@ export const TOOLS = [
         local_only: { type:'boolean', description:'为真时禁止两种云端交接' },
         watch: { type: 'boolean', description: '启用 desktop v2 独立后台观察进程（只观测不抢焦点不重派）' },
         hosted: { type: 'boolean', description: '启用独立托管宿主路径（禁止与 watch 同用）' },
+        dry_run: { type: 'boolean', description: '仅演练校验参数，不建目录不登记不触发' },
         account_hash: { type: 'string', description: '可选账号隔离标识哈希（仅用于去重隔离）' },
         short: { type: 'boolean', description: '启用短回执输出（常规 <= 1 KiB）' },
         mode: { type: 'string', enum: ['single', 'swarm'], description: 'single 或 swarm，默认 single' },
@@ -178,6 +181,9 @@ async function executeTool(name, args = {}) {
         return { ok: false, status: 'param_conflict', reason: 'param_conflict', error: 'hosted 与 watch 不能同时启用', neverRedispatch: true };
       }
       if (args.hosted) {
+        if (args.local_only) {
+          return { ok: false, status: 'local_only_blocked', reason: 'local_only_blocked', error: 'local_only 禁止写入接力目录或云端派单', neverRedispatch: true };
+        }
         const routeCheck = resolveRelayRoute({
           backend: args.backend, foregroundPolicy: args.foreground_policy, outputType: args.output_type,
           model: args.model, localOnly: args.local_only, watch: Boolean(args.watch), hosted: true,
@@ -185,11 +191,12 @@ async function executeTool(name, args = {}) {
         if (!routeCheck.ok) return { ok: false, status: routeCheck.code, reason: routeCheck.code, error: routeCheck.reason, neverRedispatch: true };
         try {
           const root = String(process.env.AGY_DESKTOP_ROOT || '').trim();
-          const sc = hostScope(jobsDir, resolve(root), resolve(args.workdir), args.account_hash || process.env.AGY_ACCOUNT_HASH);
+          const { accountHash } = resolveTrustedAccountHash({ explicit: args.account_hash || '' });
+          const sc = hostScope(jobsDir, resolve(root), resolve(args.workdir), accountHash);
           const spec = {
             units: [{ unit_id: 'u1', prompt: args.prompt || '', format: args.output_type || 'md', out_file: args.out_file || 'output.md', context_files: args.context_files || [] }],
           };
-          return await hostPlan(sc, spec);
+          return await hostPlan(sc, spec, { dryRun: Boolean(args.dry_run), localOnly: Boolean(args.local_only) });
         } catch (err) {
           const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
           return { ok: false, status: code, reason: code, neverRedispatch: true };
@@ -219,6 +226,9 @@ async function executeTool(name, args = {}) {
         return { ok: false, status: 'param_conflict', reason: 'param_conflict', error: 'hosted 与 watch 不能同时启用', neverRedispatch: true };
       }
       if (args.hosted) {
+        if (args.local_only) {
+          return { ok: false, status: 'local_only_blocked', reason: 'local_only_blocked', error: 'local_only 禁止写入接力目录或云端派单', neverRedispatch: true };
+        }
         const routeCheck = resolveRelayRoute({
           backend: args.backend, foregroundPolicy: args.foreground_policy, outputType: args.output_type,
           model: args.model, localOnly: args.local_only, watch: Boolean(args.watch), hosted: true,
@@ -226,11 +236,12 @@ async function executeTool(name, args = {}) {
         if (!routeCheck.ok) return { ok: false, status: routeCheck.code, reason: routeCheck.code, error: routeCheck.reason, neverRedispatch: true };
         try {
           const root = String(process.env.AGY_DESKTOP_ROOT || '').trim();
-          const sc = hostScope(jobsDir, resolve(root), resolve(args.workdir), args.account_hash || process.env.AGY_ACCOUNT_HASH);
+          const { accountHash } = resolveTrustedAccountHash({ explicit: args.account_hash || '' });
+          const sc = hostScope(jobsDir, resolve(root), resolve(args.workdir), accountHash);
           const spec = {
             units: [{ unit_id: 'u1', prompt: args.prompt || '', format: args.output_type || 'md', out_file: args.out_file || 'output.md', min_chars: Number(args.min_chars) || 0, required_sections: args.required_section || [], context_files: args.context_files || [] }],
           };
-          return await hostPlan(sc, spec);
+          return await hostPlan(sc, spec, { dryRun: Boolean(args.dry_run), localOnly: Boolean(args.local_only) });
         } catch (err) {
           const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
           return { ok: false, status: code, reason: code, neverRedispatch: true };
@@ -296,7 +307,8 @@ async function executeTool(name, args = {}) {
       if (args.hosted) {
         try {
           const root = String(process.env.AGY_DESKTOP_ROOT || '').trim();
-          const sc = hostScope(jobsDir, resolve(root), resolve(args.workdir || '.'), args.account_hash || process.env.AGY_ACCOUNT_HASH);
+          const { accountHash } = resolveTrustedAccountHash({ explicit: args.account_hash || '' });
+          const sc = hostScope(jobsDir, resolve(root), resolve(args.workdir || '.'), accountHash);
           return hostStatus(sc, args.job_id);
         } catch (err) {
           const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';

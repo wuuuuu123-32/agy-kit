@@ -1172,6 +1172,78 @@ export function collectDesktopRelayJob(jobId, jobsDir, {
   }, { timeoutMs: 30000, staleMs: 60000 });
 }
 
+export function recordDesktopRelayRevision(jobId, jobsDir, { unitId, note = '' } = {}) {
+  const dir = resolve(jobsDir);
+  const metaPath = join(dir, `${jobId}.json`);
+  const lockPath = join(dir, `${jobId}.collect.lock`);
+  return withFileLock(lockPath, () => {
+    const meta = readJsonFile(metaPath);
+    if (meta?.schema !== 'agy.desktop.job.v2') throw new Error('not_desktop_v2_job');
+    const u = meta.units.find((x) => x.unit_id === unitId);
+    if (!u) throw new Error('unit_not_found');
+    if (!u.promoted_path || !existsSync(u.promoted_path)) throw new Error('promoted_file_missing');
+    const buf = readFileSync(u.promoted_path);
+    const newDigest = sha256(buf);
+    if (!u.raw_digest) u.raw_digest = u.sha256 || newDigest;
+    const prevDigest = u.final_revision_digest || u.raw_digest;
+    u.final_revision_digest = newDigest;
+    u.revised = newDigest !== u.raw_digest;
+    const at = new Date().toISOString();
+    u.revised_at = at;
+    if (!Array.isArray(u.revision_history)) u.revision_history = [];
+    u.revision_history.push({ at, prev_digest: prevDigest, final_digest: newDigest, bytes: buf.length, note: String(note || '').slice(0, 120) });
+    meta.updated_at = at;
+    writeJsonAtomic(metaPath, meta);
+    return {
+      ok: true,
+      job_id: jobId,
+      unit_id: unitId,
+      raw_digest: u.raw_digest,
+      final_revision_digest: u.final_revision_digest,
+      revised: Boolean(u.revised),
+      bytes: buf.length,
+    };
+  }, { timeoutMs: 10000, staleMs: 30000 });
+}
+
+export function buildJobQaManifest(jobId, jobsDir, { pageMap = {}, extraDocs = [] } = {}) {
+  const dir = resolve(jobsDir);
+  const metaPath = join(dir, `${jobId}.json`);
+  const meta = readJsonFile(metaPath);
+  if (meta?.schema !== 'agy.desktop.job.v2') throw new Error('not_desktop_v2_job');
+  const items = meta.units.map((u) => {
+    const pages = Array.isArray(pageMap[u.unit_id]) ? pageMap[u.unit_id].map(String) : [];
+    const rawDigest = u.raw_digest || u.sha256 || null;
+    const finalDigest = u.final_revision_digest || rawDigest;
+    return {
+      id: u.unit_id,
+      doc_path: u.promoted_path || '',
+      raw_digest: rawDigest,
+      final_digest: finalDigest,
+      revised: Boolean(u.revised || (rawDigest && finalDigest && rawDigest !== finalDigest)),
+      pages,
+      format_ok: u.status === 'verified',
+      content_verified: false,
+      retrieved: Boolean(u.promoted_path || u.read_confirmed),
+    };
+  });
+  for (const extra of Array.isArray(extraDocs) ? extraDocs : []) {
+    if (!extra || typeof extra !== 'object' || !extra.id) continue;
+    items.push({
+      id: String(extra.id),
+      doc_path: String(extra.doc_path || ''),
+      raw_digest: extra.raw_digest || null,
+      final_digest: extra.final_digest || extra.raw_digest || null,
+      revised: Boolean(extra.revised),
+      pages: Array.isArray(extra.pages) ? extra.pages.map(String) : [],
+      format_ok: extra.format_ok === true,
+      content_verified: extra.content_verified === true,
+      retrieved: extra.retrieved !== false,
+    });
+  }
+  return { schema: 'agy.qa.manifest.v1', job_id: jobId, items };
+}
+
 export function inspectDesktopRelayJob(jobId, jobsDir, opts = {}) {
   return collectDesktopRelayJob(jobId, jobsDir, opts);
 }

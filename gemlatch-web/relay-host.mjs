@@ -11,6 +11,7 @@ import {journal,summary} from './relay-journal.mjs';
 import {compile} from './relay-brief.mjs';
 import {prepareDesktopRelayJob,collectDesktopRelayJob} from './desktop-relay.mjs';
 import {readTrustedPreferences,evaluateShadowContinue} from './relay-ui.mjs';
+import {resolveTrustedAccountHash} from './relay-account.mjs';
 
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const norm=p=>path.resolve(p).replaceAll('\\','/').toLowerCase();
@@ -22,8 +23,10 @@ const dbFile=(file)=>{
     check(!s||(s.isFile()&&s.nlink===1&&!s.isSymbolicLink()),'unsafe_db');
   }
 };
-export function scope(jobs,root,work,account=process.env.AGY_ACCOUNT_HASH){
-  check(/^[a-f0-9]{64}$/i.test(account||''),'account_hash_required');
+export function scope(jobs,root,work,account){
+  const resolvedAccount=account===undefined?resolveTrustedAccountHash().accountHash:account;
+  check(/^[a-f0-9]{64}$/i.test(resolvedAccount||''),'account_hash_required');
+  const normAccount=resolvedAccount.toLowerCase();
   for(const d of [jobs,root,work]){
     check(path.isAbsolute(d)&&fs.lstatSync(d).isDirectory()&&
       path.relative(fs.realpathSync.native(d),path.resolve(d))==='','unsafe_dir');
@@ -31,10 +34,10 @@ export function scope(jobs,root,work,account=process.env.AGY_ACCOUNT_HASH){
   locations('dr_20000101_000000_000000',jobs,root);
   for(const rel of [path.relative(root,work),path.relative(work,root)])
     check(path.isAbsolute(rel)||rel.startsWith('..'+path.sep)||rel==='..','work_overlap');
-  const key=hash(JSON.stringify([account,norm(work),norm(root)]));
+  const key=hash(JSON.stringify([normAccount,norm(work),norm(root)]));
   const file=path.join(jobs,'relay-host-'+key+'.sqlite');
   dbFile(file);
-  return {file,jobs,root,work,account,key,workHash:hash(norm(work))};
+  return {file,jobs,root,work,account:normAccount,key,workHash:hash(norm(work))};
 }
 function scopedJob(sc,id,expected){
   const loc=locations(id,sc.jobs,sc.root);
@@ -239,12 +242,19 @@ export async function attach(sc,id){
   return {ok:false,job:id,state:'host_unconfirmed',neverRedispatch:true};
 }
 
-export async function plan(sc,spec) {
-  check(status(sc).host==='live','host_offline');
-  check(spec&&typeof spec==='object'&&!spec.localOnly&&!spec.local_only,'blocked_spec');
-  check(!spec.account_hash||spec.account_hash===sc.account,'scope_mismatch');
+export async function plan(sc,spec,opts={}) {
+  // 前置拦截：在任何宿主检查、文件写入或数据库操作之前执行
+  check(spec&&typeof spec==='object','empty_spec');
+  if(opts?.localOnly||spec.localOnly||spec.local_only)throw Error('local_only_blocked');
+  check(!spec.account_hash||String(spec.account_hash).toLowerCase()===sc.account,'scope_mismatch');
   const units=spec.groups?compile(spec).units:spec.units;
   check(Array.isArray(units)&&units.length>0,'empty_spec');
+  if(opts?.dryRun||spec.dryRun||spec.dry_run){
+    let hostState='offline';
+    try{hostState=status(sc).host;}catch{hostState='offline';}
+    return {ok:true,dryRun:true,state:'dry_run',host:hostState,units:units.length,registered:false,neverRedispatch:true};
+  }
+  check(status(sc).host==='live','host_offline');
   const r=prepareDesktopRelayJob({workdir:sc.work,jobsDir:sc.jobs,desktopRoot:sc.root,
     accountHash:sc.account,units,keepRelay:true});
   try{
@@ -359,7 +369,10 @@ export function prune(sc,{maxAgeMs=86400000}={}){
         const loc=locations(r.job,sc.jobs,sc.root);
         if(fs.existsSync(loc.meta)){
           const {m}=load(loc);
-          if(r.phase!=='stopped'&&m.status!=='verified')canPrune=false;
+          if(r.phase!=='stopped'){
+            if(m.status!=='verified')canPrune=false;
+            else if(!Array.isArray(m.units)||!m.units.every(u=>Boolean(u.promoted_path)||Boolean(u.read_confirmed)))canPrune=false;
+          }
         }
         if(canPrune&&fs.existsSync(loc.db)){
           const jr=journal(loc.db,r.job,{readOnly:true});
@@ -419,7 +432,7 @@ export async function checkContinue(sc,id,{workDbPath='',trustedHost=null,probe=
     const prefs=readTrustedPreferences({workDbPath:workDbPath||process.env.AGY_WORK_DB||''});
     const hostCtx={prefs,binding:snap?.binding||null,...(trustedHost&&typeof trustedHost==='object'?trustedHost:{})};
     const res=await evaluateShadowContinue({journal:jr,trustedHost:hostCtx,probe,...(delay?{delay}:{})});
-    return {ok:true,job:id,decision:res.decision,mode:res.mode,uiTouched:false,probeCalls:res.probeCalls,failedGates:(res.failedGates||[]).slice(0,8)};
+    return {ok:true,job:id,decision:res.decision,mode:res.mode,probeMode:'readonly_shadow',uiTouched:false,probeCalls:res.probeCalls,failedGates:(res.failedGates||[]).slice(0,8)};
   }finally{jr.close();}
 }
 

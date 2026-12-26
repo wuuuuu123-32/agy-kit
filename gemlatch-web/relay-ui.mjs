@@ -2,11 +2,72 @@
 // 默认只判不发（影子模式）；仅在显式 liveUiAllowed === true 且全部安全门控通过时，
 // 通过 relay-policy.mjs continueOnce 发送固定字面量 "继续"。
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { spawnSync } from 'node:child_process';
 import { continueOnce, eligible } from './relay-policy.mjs';
 
 const ALLOWED_LITERAL = '继续';
+const EXPLICIT_DISCONNECT_RE = /(?:连接已中断|网络已断开|生成已中断|请求超时|连接失败|Something went wrong|Connection lost|Network error|Request timed out|Interrupted)/i;
+
+/**
+ * 纯只读会话观测解析器：严格把「权限开关」与「真实窗口/会话观测」解耦。
+ * 任何未观测字段一律 fail-closed 为 false，绝不把权限允许当作窗口已识别。
+ */
+export function parseBoundSessionEvidence(rawSnapshot, {
+  job = '',
+  round = '',
+  binding = '',
+  prefs = null,
+  expectedAccount = '',
+  expectedWindow = '',
+  expectedConversation = '',
+  observerHealthy = false,
+  remainingConfirmed = false,
+  idleThresholdMs = 5000,
+  now = Date.now(),
+} = {}) {
+  const snap = rawSnapshot && typeof rawSnapshot === 'object' ? rawSnapshot : null;
+  const lastMsg = typeof snap?.lastMessageText === 'string' ? snap.lastMessageText.trim() : '';
+  const explicitDisconnect = Boolean(lastMsg && EXPLICIT_DISCONNECT_RE.test(lastMsg));
+  const messageDigest = explicitDisconnect
+    ? createHash('sha256').update(JSON.stringify([snap?.conversationId || '', lastMsg])).digest('hex')
+    : '';
+  const sameAccount = Boolean(expectedAccount && snap?.accountId && String(snap.accountId) === String(expectedAccount));
+  const sameWindow = Boolean(expectedWindow && snap?.windowId && String(snap.windowId) === String(expectedWindow));
+  const sameConversation = Boolean(expectedConversation && snap?.conversationId && String(snap.conversationId) === String(expectedConversation));
+  const draftEmpty = snap?.draftText !== undefined ? String(snap.draftText).trim() === '' : false;
+  const notGenerating = snap?.isGenerating === false;
+  const noNewMessages = snap?.newMessagesAfterDisconnect === false;
+  const unlocked = snap?.unlocked === true;
+  const userIdle = Number.isFinite(snap?.idleMs) && snap.idleMs >= idleThresholdMs;
+  const quietOff = Boolean(prefs && prefs.quietOn === false && prefs.noFocus === false && prefs.noPopup === false);
+  const auto = Boolean(prefs && prefs.autoAllowed === true);
+  const focusAllowed = Boolean(prefs && prefs.noFocus === false && prefs.noPopup === false);
+
+  return {
+    job,
+    round,
+    binding,
+    at: now,
+    messageDigest,
+    foregroundHwnd: Number(snap?.foregroundHwnd) || 0,
+    auto,
+    focusAllowed,
+    unlocked,
+    userIdle,
+    sameAccount,
+    sameWindow,
+    sameConversation,
+    explicitDisconnect,
+    draftEmpty,
+    noNewMessages,
+    notGenerating,
+    remainingConfirmed: Boolean(remainingConfirmed),
+    quietOff,
+    observerHealthy: Boolean(observerHealthy),
+  };
+}
 
 const ELIGIBLE_FLAGS = Object.freeze([
   'auto',
@@ -122,11 +183,18 @@ export function bindTrustedContext(state, trustedHost = {}) {
  * 默认只读 Windows 窗口/锁屏/空闲探测（绝不调用 BringToFront 或 SetForegroundWindow）。
  * 可通过 probeImpl 注入离线模拟实现。
  */
-export async function probeBoundSession(binding, { probeImpl = null, job = '', round = '', idleThresholdMs = 5000 } = {}) {
+export async function probeBoundSession(binding, { probeImpl = null, snapshotReader = null, job = '', round = '', idleThresholdMs = 5000, prefs = null, expectedAccount = '', expectedWindow = '', expectedConversation = '', observerHealthy = false, remainingConfirmed = false } = {}) {
   if (typeof probeImpl === 'function') {
     return await probeImpl({ binding, job, round });
   }
   const now = Date.now();
+  if (typeof snapshotReader === 'function') {
+    const raw = await snapshotReader({ binding, job, round });
+    return parseBoundSessionEvidence(raw, {
+      job, round, binding, prefs, expectedAccount, expectedWindow, expectedConversation,
+      observerHealthy, remainingConfirmed, idleThresholdMs, now,
+    });
+  }
   // 真实 Windows 只读探测：检查锁屏（OpenInputDesktop）、空闲时长（GetLastInputInfo）、前台 HWND
   const ps = `
     $ErrorActionPreference = 'Stop'
