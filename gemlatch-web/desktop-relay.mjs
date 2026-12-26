@@ -177,6 +177,44 @@ function readWatchSnapshotReadOnly(jobsDir, jobId) {
   }
 }
 
+function readHostRegistrySnapshotReadOnly(jobsDir, meta) {
+  const account = String(meta?.account_hash || '').trim();
+  const root = String(meta?.desktop_root || '').trim();
+  const workHash = String(meta?.workdir_hash || '').trim();
+  if (!/^[a-f0-9]{64}$/i.test(account) || !root || !workHash) return null;
+  const dir = resolve(jobsDir);
+  let files;
+  try {
+    files = readdirSync(dir).filter((n) => /^relay-host-[a-f0-9]{64}\.sqlite$/i.test(n));
+  } catch {
+    return null;
+  }
+  for (const name of files) {
+    const dbPath = join(dir, name);
+    let db = null;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+      const row = db.prepare('SELECT job, round, until_ms, phase, owner, last_ok, error FROM jobs WHERE job=?').get(meta.job_id);
+      if (!row) continue;
+      const h = db.prepare('SELECT owner, pid, born, beat FROM host WHERE id=1').get();
+      const now = Date.now();
+      const hostLive = Boolean(h?.owner && now >= h.beat && now - h.beat < 15000);
+      return {
+        host_status: hostLive ? 'live' : 'offline',
+        host_managed: Boolean(hostLive && row.phase === 'observing' && row.owner === h.owner),
+        host_phase: row.phase || null,
+        host_pid: h?.pid ?? null,
+        host_error: row.error || null,
+      };
+    } catch {
+      continue;
+    } finally {
+      try { db?.close(); } catch {}
+    }
+  }
+  return null;
+}
+
 function computeWatchRound(meta) {
   return sha256(JSON.stringify([
     meta.fingerprint,
@@ -908,6 +946,8 @@ export function verifyAndPromoteUnit(jobMeta, unit, {
   unit.pending_promote = null;
   unit.status = 'verified';
   unit.sha256 = stab.sha256;
+  unit.raw_digest = stab.sha256;
+  unit.final_revision_digest = stab.sha256;
   unit.result_digest = resultDigest;
   unit.bytes = stab.size;
   unit.promoted_path = promotedPath;
@@ -917,6 +957,8 @@ export function verifyAndPromoteUnit(jobMeta, unit, {
     ready: true,
     status: 'verified',
     sha256: stab.sha256,
+    raw_digest: stab.sha256,
+    final_revision_digest: stab.sha256,
     result_digest: resultDigest,
     bytes: stab.size,
     promoted_path: promotedPath,
@@ -1148,6 +1190,7 @@ export function peekDesktopRelayJob(jobId, jobsDir) {
   const observedAt = new Date().toISOString();
   const relayDirExists = Boolean(meta.relay_dir && existsSync(meta.relay_dir));
   const watchSnap = readWatchSnapshotReadOnly(dir, jobId);
+  const hostSnap = readHostRegistrySnapshotReadOnly(dir, meta);
   let verifiedUnits = 0;
   let failedUnits = 0;
   let observingUnits = 0;
@@ -1262,6 +1305,9 @@ export function peekDesktopRelayJob(jobId, jobsDir) {
     watch_state: watchSnap ? watchSnap.watch_state : null,
     watch_revision: watchSnap ? watchSnap.revision : null,
     watch_intent: watchSnap ? watchSnap.intent : null,
+    host_status: hostSnap ? hostSnap.host_status : null,
+    host_managed: hostSnap ? hostSnap.host_managed : false,
+    host_phase: hostSnap ? hostSnap.host_phase : null,
     relayDirExists,
     relayCleaned: Boolean(meta.relay_cleaned),
     relay_cleaned: Boolean(meta.relay_cleaned),

@@ -112,7 +112,9 @@ for (let i = 0; i < rest.length; i++) {
 
 function loadManifest(file) {
   if (!file) return null;
-  const obj = JSON.parse(fs.readFileSync(path.resolve(file), 'utf8').replace(/^\uFEFF/, ''));
+  const manifestAbs = path.resolve(file);
+  const manifestDir = path.dirname(manifestAbs);
+  const obj = JSON.parse(fs.readFileSync(manifestAbs, 'utf8').replace(/^\uFEFF/, ''));
   if (!obj || typeof obj !== 'object' || !Array.isArray(obj.items)) {
     throw new Error('invalid_manifest');
   }
@@ -121,12 +123,42 @@ function loadManifest(file) {
   for (const item of obj.items) {
     const pagesList = Array.isArray(item.pages) ? item.pages.map(String) : [];
     for (const p of pagesList) expectedFiles.push(p);
+    let versionOk = true;
+    let currentDigest = null;
+    let versionReason = '';
+    const hasVersionCheck = Boolean(item.doc_path && (item.final_digest || item.raw_digest));
+    if (hasVersionCheck) {
+      const targetDigest = String(item.final_digest || item.raw_digest).trim().toLowerCase();
+      const docAbs = path.isAbsolute(item.doc_path) ? item.doc_path : path.resolve(manifestDir, item.doc_path);
+      if (!fs.existsSync(docAbs)) {
+        versionOk = false;
+        versionReason = 'doc_missing';
+      } else {
+        try {
+          currentDigest = createHash('sha256').update(fs.readFileSync(docAbs)).digest('hex');
+          if (currentDigest !== targetDigest) {
+            versionOk = false;
+            versionReason = 'version_mismatch';
+          }
+        } catch {
+          versionOk = false;
+          versionReason = 'doc_read_failed';
+        }
+      }
+    }
     docStatus.push({
       id: String(item.id || ''),
       expected_pages: pagesList.length,
+      expected_file_list: pagesList,
       format_ok: item.format_ok === true,
       content_verified: item.content_verified === true,
       retrieved: item.retrieved === true,
+      revised: Boolean(item.revised || (item.raw_digest && item.final_digest && String(item.raw_digest).toLowerCase() !== String(item.final_digest).toLowerCase())),
+      raw_digest: item.raw_digest ? String(item.raw_digest).toLowerCase() : null,
+      final_digest: item.final_digest ? String(item.final_digest).toLowerCase() : null,
+      current_digest: currentDigest,
+      version_ok: versionOk,
+      version_reason: versionReason,
     });
   }
   return { expectedFiles, docStatus, totalDocs: obj.items.length };
@@ -182,13 +214,25 @@ if (cmd === 'scan') {
   const missingPages = manifestInfo
     ? manifestInfo.expectedFiles.filter((f) => !Object.hasOwn(pages, f))
     : [];
+  const versionMismatchDocs = manifestInfo
+    ? manifestInfo.docStatus.filter((d) => !d.version_ok).map((d) => ({ id: d.id, reason: d.version_reason }))
+    : [];
   const effectiveExpected = expectedCount ?? (manifestInfo ? manifestInfo.expectedFiles.length : null);
   const expectedMismatch = (effectiveExpected !== null && Number.isFinite(effectiveExpected) && names.length !== effectiveExpected) || missingPages.length > 0;
+  const hasHardFail = expectedMismatch || versionMismatchDocs.length > 0;
+  const docsWithPages = manifestInfo
+    ? manifestInfo.docStatus.map(({ expected_file_list, ...pub }) => ({
+        ...pub,
+        matched_pages: expected_file_list.filter((f) => Object.hasOwn(pages, f)).length,
+        missing_pages: expected_file_list.filter((f) => !Object.hasOwn(pages, f)),
+        visual_qa_passed: expected_file_list.length > 0 && expected_file_list.every((f) => Boolean(passed[f])),
+      }))
+    : null;
   const visualPassedCount = Object.keys(passed).length;
-  const visualQaPassed = !expectedMismatch && pending.length === 0 && suspectBlank.length === 0;
+  const visualQaPassed = !hasHardFail && pending.length === 0 && suspectBlank.length === 0;
 
   writeCacheAtomic(cacheFile, {
-    valid: !expectedMismatch,
+    valid: !hasHardFail,
     scan_id: scanId,
     rubric: activeRubric,
     pages,
@@ -197,13 +241,15 @@ if (cmd === 'scan') {
   });
 
   const out = {
-    ok: !expectedMismatch,
+    ok: !hasHardFail,
     scan_id: scanId,
     rubric: activeRubric,
     cache: cacheFile,
     count: names.length,
     expected: effectiveExpected,
     expected_mismatch: expectedMismatch,
+    version_mismatch: versionMismatchDocs.length > 0,
+    version_mismatches: versionMismatchDocs,
     missing_pages: missingPages,
     removed,
     suspect_blank: suspectBlank,
@@ -213,10 +259,10 @@ if (cmd === 'scan') {
     visual_passed_count: visualPassedCount,
     content_verified: manifestInfo ? manifestInfo.docStatus.every((d) => d.content_verified) : false,
     retrieved: manifestInfo ? manifestInfo.docStatus.every((d) => d.retrieved) : false,
-    ...(manifestInfo ? { docs: manifestInfo.docStatus } : {}),
+    ...(docsWithPages ? { docs: docsWithPages } : {}),
   };
   console.log(JSON.stringify(out));
-  process.exit(expectedMismatch ? 2 : 0);
+  process.exit(hasHardFail ? 2 : 0);
 }
 
 // cmd === 'approve'

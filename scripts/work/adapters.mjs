@@ -2,10 +2,13 @@
 // 原则：缺库绝不建库；只读查询绝不改状态；completed 绝不自动标 retrieved；跨账号/跨工作区绝不泄露。
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { runRecordedCheck } from './evidence.mjs';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const normPathKey = (p) => path.resolve(p).replaceAll('\\', '/').toLowerCase();
+const sha256Hex = (s) => createHash('sha256').update(s).digest('hex');
 
 /**
  * 自包含只读桌面接力元数据观察（不跨目录依赖 gemlatch-web/desktop-relay.mjs，
@@ -24,6 +27,17 @@ function readWatchSnapshotSelfContained(jobsDir, jobId) {
     if (s?.job !== jobId) return null;
     const now = Date.now();
     const stale = now - (Number(s.beat) || 0) >= 60000 || now < (Number(s.beat) || 0);
+    let pendingOutboxCount = 0;
+    let latestNoticeKind = null;
+    try {
+      const hasOutbox = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='outbox'").get();
+      if (hasOutbox) {
+        const cnt = db.prepare('SELECT COUNT(*) AS c FROM outbox WHERE acked_at IS NULL').get();
+        pendingOutboxCount = Number(cnt?.c) || 0;
+        const latest = db.prepare('SELECT kind FROM outbox WHERE acked_at IS NULL ORDER BY id DESC LIMIT 1').get();
+        latestNoticeKind = latest?.kind || null;
+      }
+    } catch {}
     return {
       monitor: s.owner ? (stale ? 'stale' : 'live') : 'offline',
       watchState: s.state || 'unknown',
@@ -35,6 +49,8 @@ function readWatchSnapshotSelfContained(jobsDir, jobId) {
       intent: s.intent || null,
       beat: Number(s.beat) || null,
       stop: Boolean(s.stop),
+      pendingOutboxCount,
+      latestNoticeKind,
     };
   } catch {
     return null;
@@ -43,7 +59,44 @@ function readWatchSnapshotSelfContained(jobsDir, jobId) {
   }
 }
 
-function peekDesktopRelayMetaReadOnly(jobId, jobsDir) {
+function readHostRegistrySnapshotSelfContained(jobsDir, meta, workspaceRoot = '') {
+  const account = String(meta?.account_hash || '').trim();
+  const root = String(meta?.desktop_root || '').trim();
+  if (!SHA256_RE.test(account) || !root) return null;
+  const dir = path.resolve(String(jobsDir));
+  const candidateFiles = [];
+  if (workspaceRoot) {
+    const key = sha256Hex(JSON.stringify([account, normPathKey(workspaceRoot), normPathKey(root)]));
+    const exact = path.join(dir, `relay-host-${key}.sqlite`);
+    if (fs.existsSync(exact)) candidateFiles.push(exact);
+  }
+  if (candidateFiles.length === 0) return null;
+  for (const dbPath of candidateFiles) {
+    let db = null;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+      const row = db.prepare('SELECT job, round, phase, owner, last_ok, error FROM jobs WHERE job=?').get(meta.job_id);
+      if (!row) continue;
+      const h = db.prepare('SELECT owner, pid, born, beat FROM host WHERE id=1').get();
+      const now = Date.now();
+      const hostLive = Boolean(h?.owner && now >= h.beat && now - h.beat < 15000);
+      return {
+        hostStatus: hostLive ? 'live' : 'offline',
+        hostManaged: Boolean(hostLive && row.phase === 'observing' && row.owner === h.owner),
+        hostPhase: row.phase || null,
+        hostPid: h?.pid ?? null,
+        hostError: row.error || null,
+      };
+    } catch {
+      continue;
+    } finally {
+      try { db?.close(); } catch {}
+    }
+  }
+  return null;
+}
+
+function peekDesktopRelayMetaReadOnly(jobId, jobsDir, { accountHash = null, workspaceRoot = '' } = {}) {
   const dir = path.resolve(String(jobsDir));
   const metaPath = path.join(dir, `${jobId}.json`);
   const raw = fs.readFileSync(metaPath, 'utf8').replace(/^\uFEFF/, '');
@@ -51,9 +104,15 @@ function peekDesktopRelayMetaReadOnly(jobId, jobsDir) {
   if (meta?.schema !== 'agy.desktop.job.v2') {
     throw new Error('not_desktop_v2_job');
   }
+  if (accountHash && meta.account_hash && String(meta.account_hash) !== String(accountHash)) {
+    const err = new Error('ACCOUNT_MISMATCH');
+    err.code = 'ACCOUNT_MISMATCH';
+    throw err;
+  }
   const observedAt = new Date().toISOString();
   const relayDirExists = Boolean(meta.relay_dir && fs.existsSync(meta.relay_dir));
   const watchSnap = readWatchSnapshotSelfContained(dir, String(jobId));
+  const hostSnap = readHostRegistrySnapshotSelfContained(dir, meta, workspaceRoot);
   let verifiedUnits = 0;
   let failedUnits = 0;
   let observingUnits = 0;
@@ -156,6 +215,12 @@ function peekDesktopRelayMetaReadOnly(jobId, jobsDir) {
     watchState: watchSnap ? watchSnap.watchState : null,
     watchRevision: watchSnap ? watchSnap.revision : null,
     watchIntent: watchSnap ? watchSnap.intent : null,
+    pendingOutboxCount: watchSnap ? watchSnap.pendingOutboxCount : 0,
+    latestNoticeKind: watchSnap ? watchSnap.latestNoticeKind : null,
+    hostStatus: hostSnap ? hostSnap.hostStatus : null,
+    hostManaged: hostSnap ? hostSnap.hostManaged : false,
+    hostPhase: hostSnap ? hostSnap.hostPhase : null,
+    hostPid: hostSnap ? hostSnap.hostPid : null,
     relayDirExists,
     relayCleaned: Boolean(meta.relay_cleaned),
     units,
@@ -301,7 +366,7 @@ function mapRelayStatus(rawStatus) {
   return 'uncertain';
 }
 
-export function readDesktopRelayReceipt({ jobsDir, jobId } = {}) {
+export function readDesktopRelayReceipt({ jobsDir, jobId, accountHash = null, workspaceRoot = '' } = {}) {
   const observedAt = new Date().toISOString();
   if (!jobsDir || !jobId) {
     return { status: 'invalid_input', readOnly: true, observedAt, receipt: null };
@@ -311,10 +376,12 @@ export function readDesktopRelayReceipt({ jobsDir, jobId } = {}) {
     return { status: 'absent', readOnly: true, observedAt, receipt: null };
   }
   try {
-    const snap = peekDesktopRelayMetaReadOnly(String(jobId), String(jobsDir));
+    const snap = peekDesktopRelayMetaReadOnly(String(jobId), String(jobsDir), { accountHash, workspaceRoot });
     const overallReady = snap.status === 'verified' && snap.failedUnits === 0 && snap.awaitingUnits === 0 && snap.totalUnits > 0;
     const monitorTag = snap.monitor && snap.monitor !== 'none' ? `，监控=${snap.monitor}${snap.watchState ? '/' + snap.watchState : ''}` : '';
-    const summary = `${snap.totalUnits} 份：收到 ${snap.receivedUnits} / 格式通过 ${snap.formatOkUnits} / 已回写 ${snap.promotedUnits} / 已取回 ${snap.retrievedUnits} / 内容未验收${monitorTag}`;
+    const hostTag = snap.hostStatus ? `，宿主=${snap.hostStatus}${snap.hostManaged ? '/托管中' : ''}` : '';
+    const outboxTag = snap.pendingOutboxCount > 0 ? `，待读通知=${snap.pendingOutboxCount}` : '';
+    const summary = `${snap.totalUnits} 份：收到 ${snap.receivedUnits} / 格式通过 ${snap.formatOkUnits} / 已回写 ${snap.promotedUnits} / 已取回 ${snap.retrievedUnits} / 内容未验收${monitorTag}${hostTag}${outboxTag}`;
     return {
       status: 'observed',
       readOnly: true,
@@ -340,12 +407,32 @@ export function readDesktopRelayReceipt({ jobsDir, jobId } = {}) {
         watchState: snap.watchState,
         watchRevision: snap.watchRevision,
         watchIntent: snap.watchIntent,
+        pendingOutboxCount: snap.pendingOutboxCount,
+        latestNoticeKind: snap.latestNoticeKind,
+        hostStatus: snap.hostStatus,
+        hostManaged: snap.hostManaged,
+        hostPhase: snap.hostPhase,
+        hostPid: snap.hostPid,
         units: snap.units,
         summary,
         observedAt: snap.observedAt,
       },
     };
   } catch (err) {
+    if (err?.code === 'ACCOUNT_MISMATCH') {
+      return {
+        status: 'account_mismatch',
+        readOnly: true,
+        observedAt,
+        receipt: {
+          backend: 'desktop',
+          jobId: String(jobId),
+          state: 'uncertain',
+          reason: 'ACCOUNT_MISMATCH',
+          observedAt,
+        },
+      };
+    }
     return {
       status: 'degraded',
       readOnly: true,

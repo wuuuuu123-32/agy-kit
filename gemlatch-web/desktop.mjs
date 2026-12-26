@@ -11,6 +11,9 @@ function check(ok, message) { if (!ok) throw Error(message); }
 
 export function resolveRelayRoute(o = {}) {
   if (o.localOnly) return { ok: false, code: 'local_only_blocked', reason: 'local_only 禁止云端派单' };
+  if (o.hosted && o.watch) {
+    return { ok: false, code: 'param_conflict', reason: 'hosted 与 watch 不能同时启用' };
+  }
   const hasDesktopRoot = Boolean(process.env.AGY_DESKTOP_ROOT && String(process.env.AGY_DESKTOP_ROOT).trim());
   const webOnly = Boolean(o.tasks || o.tasksFile || o.mode === 'swarm' || o.template === 'recon' || o.allowTextSentinel || o.webModel);
   const policy = o.foregroundPolicy ?? 'never';
@@ -23,6 +26,9 @@ export function resolveRelayRoute(o = {}) {
   }
   if (!formats.includes(o.outputType ?? 'md')) {
     return { ok: false, code: 'param_conflict', reason: '不支持该交付类型' };
+  }
+  if (o.hosted && (backend === 'web' || backend === 'background')) {
+    return { ok: false, code: 'param_conflict', reason: 'hosted 仅支持 desktop 后端' };
   }
   if (['desktop', 'auto'].includes(backend) && webOnly && !o.allowWebExplicit) {
     return { ok: false, code: 'param_conflict', reason: 'desktop v2 不能混用网页专属参数，未授权 Web 回退' };
@@ -45,7 +51,7 @@ export function resolveRelayRoute(o = {}) {
   if (o.maxParallel && o.maxParallel !== 1) {
     return { ok: false, code: 'param_conflict', reason: 'desktop v2 仅支持单任务/独立批量接力' };
   }
-  return { ok: true, backend: 'desktop', mode: 'desktop_v2' };
+  return { ok: true, backend: 'desktop', mode: o.hosted ? 'desktop_hosted' : 'desktop_v2' };
 }
 
 export function route(o) {

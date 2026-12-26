@@ -4,6 +4,22 @@ import { packText } from './background-text.mjs';
 import { modelPlan,calibration } from './model-policy.mjs';
 import { relayControl, isolatedControl, inspectDesktop, waitDesktop, resolveRelayRoute, route, prepareDesktop, sendDesktop } from './desktop.mjs';
 import { main as relayWatchMain } from './relay-watch.mjs';
+import { compile as compileBrief } from './relay-brief.mjs';
+import {
+  scope as hostScope,
+  status as hostStatus,
+  attach as hostAttach,
+  plan as hostPlan,
+  control as hostControl,
+  waitResult as hostWaitResult,
+  collect as hostCollect,
+  rebind as hostRebind,
+  prune as hostPrune,
+  hostEvents as hostGetEvents,
+  outbox as hostOutbox,
+  ackOutbox as hostAckOutbox,
+  checkContinue as hostCheckContinue,
+} from './relay-host.mjs';
 import {
   collectDesktopRelayJob,
   inspectDesktopRelayJob,
@@ -546,6 +562,11 @@ export function parseCliArgs(argv) {
       case 'local-only': opts.localOnly=true; break;
       case 'v2': opts.v2 = true; break;
       case 'watch': opts.watch = true; break;
+      case 'hosted': opts.hosted = true; break;
+      case 'binding': opts.binding = nextVal(); break;
+      case 'timeout-ms': opts.timeoutMs = Number(nextVal()); break;
+      case 'dedupe-key': opts.dedupeKey = nextVal(); break;
+      case 'max-age-ms': opts.maxAgeMs = Number(nextVal()); break;
       case 'short': opts.short = true; break;
       case 'confirm-read': opts.confirmRead = true; break;
       case 'policy': opts.policy = nextVal(); break;
@@ -798,17 +819,151 @@ function runBatchWrapper(opts) {
   };
 }
 
+function resolveHostedScope(opts, jobsDir, specAccountHash = '') {
+  const root = String(process.env.AGY_DESKTOP_ROOT || '').trim();
+  if (!root) {
+    const err = Error('desktop_root_missing');
+    err.code = 'desktop_root_missing';
+    throw err;
+  }
+  const account = String(opts.accountHash || specAccountHash || process.env.AGY_ACCOUNT_HASH || '').trim();
+  if (!/^[a-f0-9]{64}$/i.test(account)) {
+    const err = Error('account_hash_required');
+    err.code = 'account_hash_required';
+    throw err;
+  }
+  const work = resolve(opts.workdir || process.cwd());
+  return hostScope(resolve(jobsDir), resolve(root), work, account);
+}
+
+function clampHostReceipt(res) {
+  const line = JSON.stringify(res);
+  if (Buffer.byteLength(line, 'utf8') <= 1024) return res;
+  return formatShortReceipt(res);
+}
+
+async function handleHostCommand(action, positional, opts, jobsDir) {
+  if (!action) throw new Error('用法: gemlatch-cli.mjs host <health|plan|attach|status|sent|ended|follow|await|collect|stop|rebind|prune|outbox|outbox-ack|check-continue|events> [选项]');
+  if (opts.watch) {
+    return { ok: false, status: 'param_conflict', reason: 'param_conflict', error: 'hosted 与 watch 不能同时启用', neverRedispatch: true };
+  }
+  let sc;
+  try {
+    sc = resolveHostedScope(opts, jobsDir);
+  } catch (err) {
+    const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'scope_invalid';
+    return { ok: false, status: code, reason: code, neverRedispatch: true };
+  }
+  const id = opts.jobId || positional[1] || '';
+  try {
+    switch (action) {
+      case 'health':
+        return clampHostReceipt(hostStatus(sc));
+      case 'events':
+        return clampHostReceipt(hostGetEvents(sc, opts.limit ?? 5));
+      case 'prune':
+        return clampHostReceipt(hostPrune(sc, opts.maxAgeMs !== undefined ? { maxAgeMs: Number(opts.maxAgeMs) } : {}));
+      case 'plan': {
+        if (!opts.specFile) throw new Error('用法: host plan --spec <json> --workdir <dir>');
+        const spec = JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
+        return clampHostReceipt(await hostPlan(sc, spec));
+      }
+      case 'attach':
+        if (!id) throw new Error('missing_job_id');
+        return clampHostReceipt(await hostAttach(sc, id));
+      case 'rebind':
+        if (!id) throw new Error('missing_job_id');
+        return clampHostReceipt(await hostRebind(sc, id));
+      case 'status':
+        if (!id) throw new Error('missing_job_id');
+        return clampHostReceipt(hostStatus(sc, id));
+      case 'outbox':
+        if (!id) throw new Error('missing_job_id');
+        return clampHostReceipt(hostOutbox(sc, id, { limit: opts.limit ?? 5 }));
+      case 'outbox-ack':
+        if (!id || !opts.dedupeKey) throw new Error('用法: host outbox-ack --job <id> --dedupe-key <hex>');
+        return clampHostReceipt(hostAckOutbox(sc, id, opts.dedupeKey));
+      case 'check-continue':
+        if (!id) throw new Error('missing_job_id');
+        return clampHostReceipt(await hostCheckContinue(sc, id));
+      case 'sent':
+      case 'ended':
+      case 'stop':
+        if (!id) throw new Error('missing_job_id');
+        return clampHostReceipt(hostControl(sc, id, action, opts.binding || positional[2]));
+      case 'collect':
+        if (!id) throw new Error('missing_job_id');
+        return clampHostReceipt(await hostCollect(sc, id));
+      case 'await':
+        if (!id) throw new Error('missing_job_id');
+        return clampHostReceipt(await hostWaitResult(sc, id, opts.waitMs ?? opts.timeoutMs ?? 1800000));
+      case 'follow': {
+        if (!id) throw new Error('missing_job_id');
+        const b = opts.binding || positional[2];
+        hostControl(sc, id, 'sent', b === '-' ? undefined : b);
+        return clampHostReceipt(await hostWaitResult(sc, id, opts.waitMs ?? opts.timeoutMs ?? 1800000));
+      }
+      default:
+        throw new Error(`未知 host 动作: ${action}`);
+    }
+  } catch (err) {
+    const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
+    return { ok: false, status: code, reason: code, neverRedispatch: true };
+  }
+}
+
 async function handleBatchCommand(action, opts, jobsDir) {
   if (!action) throw new Error('用法: gemlatch-cli.mjs batch <plan|run|status|collect|observe|pause|resume> [选项]');
+  if (opts.hosted && opts.watch) {
+    return { ok: false, status: 'param_conflict', reason: 'param_conflict', error: 'hosted 与 watch 不能同时启用', neverRedispatch: true };
+  }
   const isDesktopJobId = Boolean(opts.jobId && String(opts.jobId).startsWith('dr_'));
   const hasWebLedger = Boolean(opts.ledgerFile);
-  const wantDesktop = isDesktopJobId || opts.backend === 'desktop' || Boolean(opts.watch) || (
+  const wantDesktop = Boolean(opts.hosted) || isDesktopJobId || opts.backend === 'desktop' || Boolean(opts.watch) || (
     !hasWebLedger && (!opts.backend || opts.backend === 'auto') && Boolean(process.env.AGY_DESKTOP_ROOT)
   );
 
   if (wantDesktop) {
     if (opts.localOnly) {
       return { ok: false, status: 'local_only_blocked', error: 'local_only 禁止云端派单' };
+    }
+    if (opts.hosted) {
+      const routeCheck = resolveRelayRoute({ ...opts, backend: opts.backend || 'desktop', hosted: true });
+      if (!routeCheck.ok) {
+        return { ok: false, status: routeCheck.code, reason: routeCheck.code, error: routeCheck.reason, neverRedispatch: true };
+      }
+      if (action === 'plan') {
+        if (!opts.specFile) throw new Error('用法: batch plan --hosted --spec <json> [--workdir <dir>] [--jobs-dir <dir>]');
+        const spec = JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
+        try {
+          const sc = resolveHostedScope(opts, jobsDir, spec.account_hash || '');
+          return clampHostReceipt(await hostPlan(sc, spec));
+        } catch (err) {
+          const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
+          return { ok: false, status: code, reason: code, neverRedispatch: true };
+        }
+      }
+      if (action === 'status') {
+        if (!opts.jobId) throw new Error('用法: batch status --hosted --job <job_id>');
+        try {
+          const sc = resolveHostedScope(opts, jobsDir);
+          return clampHostReceipt(hostStatus(sc, opts.jobId));
+        } catch (err) {
+          const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
+          return { ok: false, status: code, reason: code, neverRedispatch: true };
+        }
+      }
+      if (action === 'collect') {
+        if (!opts.jobId) throw new Error('用法: batch collect --hosted --job <job_id>');
+        try {
+          const sc = resolveHostedScope(opts, jobsDir);
+          return clampHostReceipt(await hostCollect(sc, opts.jobId));
+        } catch (err) {
+          const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
+          return { ok: false, status: code, reason: code, neverRedispatch: true };
+        }
+      }
+      throw new Error(`hosted batch 不支持动作: ${action}`);
     }
     if (action === 'plan') {
       if (!opts.specFile) throw new Error('用法: batch plan --spec <json> [--workdir <dir>] [--jobs-dir <dir>] [--watch]');
@@ -817,10 +972,11 @@ async function handleBatchCommand(action, opts, jobsDir) {
         return { ok: false, status: routeCheck.code, error: routeCheck.reason };
       }
       const spec = JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
+      const units = spec.groups ? compileBrief(spec).units : (Array.isArray(spec.units) ? spec.units : []);
       const resV2 = prepareDesktopRelayJob({
         workdir: opts.workdir || process.cwd(),
         jobsDir,
-        units: Array.isArray(spec.units) ? spec.units : [],
+        units,
         accountHash: opts.accountHash || spec.account_hash || '',
         keepRelay: Boolean(opts.keepRelay || spec.keep_relay || opts.watch),
         dryRun: Boolean(opts.dryRun),
@@ -962,6 +1118,7 @@ export async function runCli(argv) {
   const maybeShort = (res) => (opts.short ? formatShortReceipt(res) : res);
 
   switch (command) {
+    case 'host': return await handleHostCommand(positional[0], positional, opts, jobsDir);
     case 'batch': return maybeShort(await handleBatchCommand(positional[0], opts, jobsDir));
     case 'relay': {
       const sub = positional[0];
@@ -1008,10 +1165,42 @@ export async function runCli(argv) {
     case 'doctor':
       return await runDoctor({ configPath: opts.configPath || '' });
     case 'prepare': {
+      if (opts.hosted) {
+        const routeCheck = resolveRelayRoute({ ...opts, hosted: true });
+        if (!routeCheck.ok) return { ok: false, status: routeCheck.code, reason: routeCheck.code, error: routeCheck.reason, neverRedispatch: true };
+        let prompt = opts.prompt || '';
+        if (!prompt && opts.promptFile) prompt = stripBom(readFileSync(resolve(opts.promptFile), 'utf8'));
+        const spec = opts.specFile ? JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8'))) : {
+          units: [{ unit_id: 'u1', prompt, format: opts.outputType || 'md', out_file: opts.outFile || 'output.md', min_chars: Number(opts.minChars) || 0, required_sections: opts.requiredSection || [], context_files: validateSafeRelativeFiles(opts.contextFiles) }],
+        };
+        try {
+          const sc = resolveHostedScope(opts, jobsDir, spec.account_hash || '');
+          return clampHostReceipt(await hostPlan(sc, spec));
+        } catch (err) {
+          const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
+          return { ok: false, status: code, reason: code, neverRedispatch: true };
+        }
+      }
       const { meta, v2Result } = prepareFromOptions(opts);
       return maybeShort(v2Result ? v2Result : { ok: true, job: meta });
     }
     case 'delegate': {
+      if (opts.hosted) {
+        const routeCheck = resolveRelayRoute({ ...opts, hosted: true });
+        if (!routeCheck.ok) return { ok: false, status: routeCheck.code, reason: routeCheck.code, error: routeCheck.reason, neverRedispatch: true };
+        let prompt = opts.prompt || '';
+        if (!prompt && opts.promptFile) prompt = stripBom(readFileSync(resolve(opts.promptFile), 'utf8'));
+        const spec = opts.specFile ? JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8'))) : {
+          units: [{ unit_id: 'u1', prompt, format: opts.outputType || 'md', out_file: opts.outFile || 'output.md', min_chars: Number(opts.minChars) || 0, required_sections: opts.requiredSection || [], context_files: validateSafeRelativeFiles(opts.contextFiles) }],
+        };
+        try {
+          const sc = resolveHostedScope(opts, jobsDir, spec.account_hash || '');
+          return clampHostReceipt(await hostPlan(sc, spec));
+        } catch (err) {
+          const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
+          return { ok: false, status: code, reason: code, neverRedispatch: true };
+        }
+      }
       if (opts.watch && !opts.dryRun) {
         const prep = prepareFromOptions(opts);
         if (prep.v2Result) {
@@ -1033,6 +1222,15 @@ export async function runCli(argv) {
     case 'collect': {
       const jobId = positional[0] || opts.jobId;
       if (!jobId) throw new Error('用法: collect <job_id>');
+      if (opts.hosted) {
+        try {
+          const sc = resolveHostedScope(opts, jobsDir);
+          return clampHostReceipt(await hostCollect(sc, jobId));
+        } catch (err) {
+          const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
+          return { ok: false, status: code, reason: code, neverRedispatch: true };
+        }
+      }
       const m = loadJobMeta(jobId, jobsDir);
       if (m?.schema !== 'agy.desktop.job.v2') throw new Error('collect 仅支持 desktop v2 作业');
       return maybeShort(collectDesktopRelayJob(jobId, jobsDir, {
@@ -1043,6 +1241,15 @@ export async function runCli(argv) {
     case 'status': {
       const jobId = positional[0];
       if (!jobId) throw new Error('用法: status <job_id>');
+      if (opts.hosted) {
+        try {
+          const sc = resolveHostedScope(opts, jobsDir);
+          return clampHostReceipt(hostStatus(sc, jobId));
+        } catch (err) {
+          const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
+          return { ok: false, status: code, reason: code, neverRedispatch: true };
+        }
+      }
       const m = loadJobMeta(jobId, jobsDir);
       if (m?.schema === 'agy.desktop.job.v2') {
         // 严格纯只读：绝不触发回写或清理

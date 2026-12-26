@@ -8,9 +8,22 @@ import {setTimeout as wait} from 'node:timers/promises';
 import {journal,summary} from './relay-journal.mjs';
 import {locations,load,scan,scanAsync} from './relay-scan.mjs';
 import {prepareDesktopRelayJob} from './desktop-relay.mjs';
-import {evaluateShadowContinue} from './relay-ui.mjs';
+import {DatabaseSync} from 'node:sqlite';
+import {evaluateShadowContinue,readTrustedPreferences} from './relay-ui.mjs';
 const self=fileURLToPath(import.meta.url);
 const WAKE_JUMP_MS = 30000;
+
+function logWorkerEvent(dbPath, owner, kind, procBorn, reason, lastScanAt) {
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { timeout: 1500 });
+    db.exec('CREATE TABLE IF NOT EXISTS worker_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, kind TEXT, owner TEXT, pid INTEGER, ppid INTEGER, proc_born INTEGER, exit_reason TEXT, last_scan_at INTEGER);');
+    db.prepare('INSERT INTO worker_log (at, kind, owner, pid, ppid, proc_born, exit_reason, last_scan_at) VALUES (?,?,?,?,?,?,?,?)')
+      .run(Date.now(), kind, owner || null, process.pid, process.ppid || null, procBorn || null, reason || null, lastScanAt ?? null);
+  } catch {} finally {
+    try { db?.close(); } catch {}
+  }
+}
 
 function readStatus(loc) {
   if(!fs.existsSync(loc.db))return null;
@@ -22,12 +35,16 @@ async function run(loc,owner) {
   const {m,round}=load(loc);
   const j=journal(loc.db,loc.id);
   let watcher,wake,claimed=false;
-  const deadline=Date.now()+4*3600000;
-  let lastTickAt=Date.now();
+  const procBorn=Date.now();
+  const deadline=procBorn+4*3600000;
+  let lastTickAt=procBorn;
+  let lastScanAt=null;
+  let exitReason='loop_exit';
   try {
     let s=j.claim(round,m.units.length,owner);
-    if(!s)return;
+    if(!s){exitReason='claim_refused';logWorkerEvent(loc.db,owner,'exit',procBorn,exitReason,lastScanAt);return;}
     claimed=true;
+    logWorkerEvent(loc.db,owner,'start',procBorn,null,null);
     try{
       watcher=fs.watch(loc.dir,{recursive:true},()=>wake?.());
       watcher.on('error',()=>wake?.());
@@ -37,21 +54,29 @@ async function run(loc,owner) {
       const wokeFromSleep=(nowTick-lastTickAt)>WAKE_JUMP_MS;
       lastTickAt=nowTick;
       const before=j.read();
-      if(!before||before.owner!==owner||before.stop)return;
+      if(!before||before.owner!==owner||before.stop){
+        exitReason=before?.stop?'stopped':'lease_lost';
+        return;
+      }
       // 休眠唤醒：先强制全量补扫盘面，再重置停滞计时基线
       if(wokeFromSleep){
         j.markWakeRescan(owner, nowTick);
       }
       const latestBefore=wokeFromSleep ? j.read() : before;
-      if(!latestBefore||latestBefore.owner!==owner||latestBefore.stop)return;
-      const sample=await scanAsync(loc,latestBefore,Date.now(),{forceHash:wokeFromSleep});
+      if(!latestBefore||latestBefore.owner!==owner||latestBefore.stop){
+        exitReason=latestBefore?.stop?'stopped':'lease_lost';
+        return;
+      }
+      lastScanAt=Date.now();
+      const sample=await scanAsync(loc,latestBefore,lastScanAt,{forceHash:wokeFromSleep});
       s=j.sample(owner,latestBefore.rev,sample);
       if(!s){
         const latest=j.read();
         if(latest?.owner===owner&&latest.rev!==latestBefore.rev)continue;
+        exitReason='lease_lost';
         return;
       }
-      if(!s.owner)return;
+      if(!s.owner){exitReason=s.state||'terminal';return;}
       const ms=sample.writing?1000:5000;
       await new Promise(resolve=>{
         const timer=setTimeout(resolve,ms);
@@ -60,10 +85,16 @@ async function run(loc,owner) {
       wake=null;
       await wait(150);
     }
+    exitReason='deadline_expired';
     j.release(owner);
-  }catch{
+  }catch(e){
+    exitReason=/^[a-z_]{3,40}$/.test(e?.message||'')?e.message:'observer_error';
     if(claimed)j.release(owner,'observer_error');
-  }finally{watcher?.close();j.close();}
+  }finally{
+    watcher?.close();
+    j.close();
+    if(claimed)logWorkerEvent(loc.db,owner,'exit',procBorn,exitReason,lastScanAt);
+  }
 }
 
 async function start(loc,jobs){
@@ -161,23 +192,38 @@ export async function main([cmd,id,jobs,root,arg,...extra]){
     const j=journal(loc.db,id,{readOnly:false});
     try{return {ok:j.ackOutbox(arg),dedupeKey:arg};}finally{j.close();}
   }
+  if(cmd==='sent'||cmd==='ended'){
+    if(!fs.existsSync(loc.db))throw Error('unknown_monitor');
+    const j=journal(loc.db,id,{readOnly:false});
+    try{
+      const round=load(loc).round;
+      const opts=cmd==='ended'
+        ?(arg?{binding:String(arg),scoped:true}:{scoped:false})
+        :(arg?{binding:String(arg),scoped:true}:{});
+      const s=j.signal(cmd,round,opts);
+      if(!s)throw Error('signal_rejected');
+      return summary(s);
+    }finally{j.close();}
+  }
   if(arg!==undefined)throw Error('extra_arg');
   if(cmd==='start')return start(loc,jobs);
   if(cmd==='check-continue'){
     if(!fs.existsSync(loc.db))throw Error('unknown_monitor');
     const j=journal(loc.db,id,{readOnly:true});
     try{
+      const snap=j.read();
+      const prefs=readTrustedPreferences({workDbPath:process.env.AGY_WORK_DB||''});
       // 默认只判不发（影子模式），不触碰窗口、不修改 intent。
-      return await evaluateShadowContinue({journal:j,trustedHost:{}});
+      return await evaluateShadowContinue({journal:j,trustedHost:{prefs,binding:snap?.binding||null}});
     }finally{j.close();}
   }
-  if(!['status','events','outbox','sent','ended','stop'].includes(cmd)||!fs.existsSync(loc.db))throw Error('unknown_monitor');
+  if(!['status','events','outbox','stop'].includes(cmd)||!fs.existsSync(loc.db))throw Error('unknown_monitor');
   const j=journal(loc.db,id,{readOnly:['status','events','outbox'].includes(cmd)});
   try{
     if(cmd==='events')return j.events();
     if(cmd==='outbox')return j.outbox({onlyPending:true});
     if(cmd==='status')return summary(j.read());
-    const round=cmd==='stop'?j.read().round:load(loc).round;
+    const round=j.read().round;
     const s=j.signal(cmd,round);
     if(!s)throw Error('signal_rejected');
     return summary(s);

@@ -43,6 +43,12 @@ function describeTask(db, row, workspaceRoot, externalReceipts = null) {
     if (ext && (ext.monitor === 'stale' || ext.watchState === 'observer_error')) {
       attention.push(`监控异常(${ext.monitor}/${ext.watchState || 'unknown'})`);
     }
+    if (ext && ext.hostStatus === 'offline' && !['completed', 'retrieved'].includes(j.state)) {
+      attention.push('托管宿主离线');
+    }
+    if (ext && ext.pendingOutboxCount > 0) {
+      attention.push(`待读通知 ${ext.pendingOutboxCount} 条${ext.latestNoticeKind ? '(' + ext.latestNoticeKind + ')' : ''}`);
+    }
     return {
       backend: short(j.backend),
       state: j.state,
@@ -55,6 +61,9 @@ function describeTask(db, row, workspaceRoot, externalReceipts = null) {
         contentVerified: Boolean(ext.contentVerified),
         monitor: ext.monitor || 'none',
         watchState: ext.watchState || null,
+        hostStatus: ext.hostStatus || null,
+        hostManaged: Boolean(ext.hostManaged),
+        pendingOutboxCount: ext.pendingOutboxCount || 0,
       } : {}),
     };
   });
@@ -68,7 +77,7 @@ function describeTask(db, row, workspaceRoot, externalReceipts = null) {
   };
 }
 
-function collectExternalReceipts(db, rows, { bridgeDbPath, relayJobsDir, accountHash, scope, asOf }) {
+function collectExternalReceipts(db, rows, { bridgeDbPath, relayJobsDir, accountHash, workspaceRoot, scope, asOf }) {
   const receipts = {};
   const sources = [];
   const unknowns = [];
@@ -127,8 +136,14 @@ function collectExternalReceipts(db, rows, { bridgeDbPath, relayJobsDir, account
       let status = 'local';
       let reason = null;
       for (const j of desktopJobs) {
-        const res = readDesktopRelayReceipt({ jobsDir: relayJobsDir, jobId: j.jobId });
+        const res = readDesktopRelayReceipt({ jobsDir: relayJobsDir, jobId: j.jobId, accountHash: accountHash || null, workspaceRoot: workspaceRoot || '' });
         if (res.status === 'absent') continue;
+        if (res.status === 'account_mismatch') {
+          status = 'degraded';
+          reason = 'ACCOUNT_MISMATCH';
+          receipts[`desktop:${j.jobId}`] = res.receipt;
+          continue;
+        }
         if (res.status === 'degraded') { status = 'degraded'; reason = res.reason || 'relay_read_error'; continue; }
         if (res.status === 'observed' && res.receipt) {
           receipts[`desktop:${j.jobId}`] = res.receipt;
@@ -165,6 +180,7 @@ export function showSnapshot(input = {}, opts = {}) {
         bridgeDbPath: opts.bridgeDbPath || input.bridgeDbPath || '',
         relayJobsDir: opts.relayJobsDir || input.relayJobsDir || '',
         accountHash: input.accountHash || opts.accountHash || null,
+        workspaceRoot: input.workspace || (!input.workspaceKey && process.cwd()) || '',
         scope,
         asOf,
       });

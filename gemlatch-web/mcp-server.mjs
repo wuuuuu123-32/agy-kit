@@ -9,6 +9,8 @@ import {
   runDoctor,
 } from './handoff.mjs';
 import { formatShortReceipt, prepareFromOptions, runDelegate, startWatchForV2 } from './gemlatch-cli.mjs';
+import { resolveRelayRoute } from './desktop.mjs';
+import { scope as hostScope, plan as hostPlan, status as hostStatus } from './relay-host.mjs';
 
 const origStdoutWrite = process.stdout.write.bind(process.stdout);
 console.log = (...a) => console.error(...a);
@@ -66,6 +68,7 @@ export const TOOLS = [
         model: { type:'string', enum:['auto','Helium','氦','Neon','Carbon'] },
         local_only: { type:'boolean', description:'为真时禁止两种云端交接' },
         watch: { type: 'boolean', description: '启用 desktop v2 独立后台观察进程（只观测不抢焦点不重派）' },
+        hosted: { type: 'boolean', description: '启用独立托管宿主路径（禁止与 watch 同用）' },
         account_hash: { type: 'string', description: '可选账号隔离标识哈希（仅用于去重隔离）' },
         short: { type: 'boolean', description: '启用短回执输出（常规 <= 1 KiB）' },
         mode: { type: 'string', enum: ['single', 'swarm'], description: 'single 或 swarm，默认 single' },
@@ -94,6 +97,7 @@ export const TOOLS = [
         model: { type:'string', enum:['auto','Helium','氦','Neon','Carbon'] },
         local_only: { type:'boolean', description:'为真时禁止两种云端交接' },
         watch: { type: 'boolean', description: '启用 desktop v2 独立后台观察进程（只观测不抢焦点不重派）' },
+        hosted: { type: 'boolean', description: '启用独立托管宿主路径（禁止与 watch 同用）' },
         account_hash: { type: 'string', description: '可选账号隔离标识哈希（仅用于去重隔离）' },
         short: { type: 'boolean', description: '启用短回执输出（常规 <= 1 KiB）' },
         mode: { type: 'string', enum: ['single', 'swarm'], description: 'single 或 swarm，默认 single' },
@@ -136,6 +140,8 @@ export const TOOLS = [
       required: ['job_id'],
       properties: {
         job_id: { type: 'string', description: '作业 ID' },
+        hosted: { type: 'boolean', description: '查询独立托管宿主状态' },
+        account_hash: { type: 'string', description: 'hosted 模式所需 64 位十六进制账号隔离哈希' },
         workdir: { type: 'string', description: '可选工作区路径' },
         jobs_dir: { type: 'string', description: '可选台账目录' },
         config_path: { type: 'string', description: '可选 config.json 路径' },
@@ -168,6 +174,27 @@ async function executeTool(name, args = {}) {
     case 'gemlatch_doctor':
       return await runDoctor({ configPath: args.config_path || '' });
     case 'gemlatch_prepare_handoff': {
+      if (args.hosted && args.watch) {
+        return { ok: false, status: 'param_conflict', reason: 'param_conflict', error: 'hosted 与 watch 不能同时启用', neverRedispatch: true };
+      }
+      if (args.hosted) {
+        const routeCheck = resolveRelayRoute({
+          backend: args.backend, foregroundPolicy: args.foreground_policy, outputType: args.output_type,
+          model: args.model, localOnly: args.local_only, watch: Boolean(args.watch), hosted: true,
+        });
+        if (!routeCheck.ok) return { ok: false, status: routeCheck.code, reason: routeCheck.code, error: routeCheck.reason, neverRedispatch: true };
+        try {
+          const root = String(process.env.AGY_DESKTOP_ROOT || '').trim();
+          const sc = hostScope(jobsDir, resolve(root), resolve(args.workdir), args.account_hash || process.env.AGY_ACCOUNT_HASH);
+          const spec = {
+            units: [{ unit_id: 'u1', prompt: args.prompt || '', format: args.output_type || 'md', out_file: args.out_file || 'output.md', context_files: args.context_files || [] }],
+          };
+          return await hostPlan(sc, spec);
+        } catch (err) {
+          const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
+          return { ok: false, status: code, reason: code, neverRedispatch: true };
+        }
+      }
       const { meta, v2Result } = prepareFromOptions({
         workdir: args.workdir,
         backend: args.backend, foregroundPolicy: args.foreground_policy, outputType: args.output_type,
@@ -188,6 +215,27 @@ async function executeTool(name, args = {}) {
       return args.short ? formatShortReceipt(out) : out;
     }
     case 'gemlatch_delegate': {
+      if (args.hosted && args.watch) {
+        return { ok: false, status: 'param_conflict', reason: 'param_conflict', error: 'hosted 与 watch 不能同时启用', neverRedispatch: true };
+      }
+      if (args.hosted) {
+        const routeCheck = resolveRelayRoute({
+          backend: args.backend, foregroundPolicy: args.foreground_policy, outputType: args.output_type,
+          model: args.model, localOnly: args.local_only, watch: Boolean(args.watch), hosted: true,
+        });
+        if (!routeCheck.ok) return { ok: false, status: routeCheck.code, reason: routeCheck.code, error: routeCheck.reason, neverRedispatch: true };
+        try {
+          const root = String(process.env.AGY_DESKTOP_ROOT || '').trim();
+          const sc = hostScope(jobsDir, resolve(root), resolve(args.workdir), args.account_hash || process.env.AGY_ACCOUNT_HASH);
+          const spec = {
+            units: [{ unit_id: 'u1', prompt: args.prompt || '', format: args.output_type || 'md', out_file: args.out_file || 'output.md', min_chars: Number(args.min_chars) || 0, required_sections: args.required_section || [], context_files: args.context_files || [] }],
+          };
+          return await hostPlan(sc, spec);
+        } catch (err) {
+          const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
+          return { ok: false, status: code, reason: code, neverRedispatch: true };
+        }
+      }
       if (args.watch && !args.dry_run) {
         const prep = prepareFromOptions({
           workdir: args.workdir,
@@ -245,6 +293,16 @@ async function executeTool(name, args = {}) {
     case 'gemlatch_jobs':
       return { ok: true, jobs: listJobs(jobsDir, args.limit || 20) };
     case 'gemlatch_status':
+      if (args.hosted) {
+        try {
+          const root = String(process.env.AGY_DESKTOP_ROOT || '').trim();
+          const sc = hostScope(jobsDir, resolve(root), resolve(args.workdir || '.'), args.account_hash || process.env.AGY_ACCOUNT_HASH);
+          return hostStatus(sc, args.job_id);
+        } catch (err) {
+          const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'host_command_failed';
+          return { ok: false, status: code, reason: code, neverRedispatch: true };
+        }
+      }
       return inspectJobStatus(args.job_id, jobsDir);
     case 'gemlatch_read_result':
       return readJobResult(args.job_id, jobsDir, { maxChars: args.max_chars || 16000 });
