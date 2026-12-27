@@ -5,6 +5,7 @@ import { modelPlan,calibration } from './model-policy.mjs';
 import { relayControl, isolatedControl, inspectDesktop, waitDesktop, resolveRelayRoute, route, prepareDesktop, sendDesktop } from './desktop.mjs';
 import { main as relayWatchMain } from './relay-watch.mjs';
 import { compile as compileBrief } from './relay-brief.mjs';
+import { loadAndCompileRawSpec, RawSpecError } from './relay-raw.mjs';
 import { resolveTrustedAccountHash } from './relay-account.mjs';
 import { submitAndWait as oneshotSubmitAndWait } from './relay-oneshot.mjs';
 import { createLocalGeminiUiAdapter, probeLiveGeminiWindow } from './relay-win-ui.mjs';
@@ -658,6 +659,9 @@ export function parseCliArgs(argv) {
       case 'spec':
         opts.specFile = nextVal();
         break;
+      case 'raw-spec':
+        opts.rawSpecFile = nextVal();
+        break;
       case 'ledger':
         opts.ledgerFile = nextVal();
         break;
@@ -897,8 +901,18 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
     return {ok:false,reason:'param_conflict',neverRedispatch:true};
   }
   let preSpec = null;
-  if ((action === 'plan' || action === 'oneshot') && opts.specFile) {
-    preSpec = JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
+  if (opts.specFile && opts.rawSpecFile) {
+    return { ok: false, status: 'param_conflict', reason: 'param_conflict', error: '--spec 与 --raw-spec 不能同时指定', neverRedispatch: true };
+  }
+  if ((action === 'plan' || action === 'oneshot') && (opts.specFile || opts.rawSpecFile)) {
+    try {
+      preSpec = opts.rawSpecFile
+        ? loadAndCompileRawSpec(resolve(opts.rawSpecFile), { workdir: opts.workdir || '' }).spec
+        : JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
+    } catch (err) {
+      if (err instanceof RawSpecError) return { ...err.toSafeJSON(), neverRedispatch: true };
+      return { ok: false, status: 'invalid_spec', reason: 'invalid_spec', neverRedispatch: true };
+    }
     const g = guardHostedPlan({ ...opts, hosted: true }, preSpec);
     if (!g.ok) return g;
   }
@@ -1002,8 +1016,8 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
       case 'prune':
         return clampHostReceipt(hostPrune(sc, opts.maxAgeMs !== undefined ? { maxAgeMs: Number(opts.maxAgeMs) } : {}));
       case 'plan': {
-        if (!opts.specFile) throw new Error('用法: host plan --spec <json> --workdir <dir>');
-        const spec = preSpec || JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
+        if (!opts.specFile && !opts.rawSpecFile) throw new Error('用法: host plan --spec <json>|--raw-spec <txt> --workdir <dir>');
+        const spec = preSpec;
         const g = guardHostedPlan({ ...opts, hosted: true }, spec);
         if (!g.ok) return g;
         return clampHostReceipt(await hostPlan(sc, spec, g.planOpts));
@@ -1034,8 +1048,8 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
         });
       }
       case 'oneshot': {
-        if (!opts.specFile) throw new Error('用法: host oneshot --spec <json> --workdir <dir> [--dry-run] [--live-ui]');
-        const spec = preSpec || JSON.parse(stripBom(readFileSync(resolve(opts.specFile), 'utf8')));
+        if (!opts.specFile && !opts.rawSpecFile) throw new Error('用法: host oneshot --spec <json>|--raw-spec <txt> --workdir <dir> [--dry-run] [--live-ui]');
+        const spec = preSpec;
         const g = guardHostedPlan({ ...opts, hosted: true }, spec);
         if (!g.ok) return g;
         if (g.planOpts.dryRun) {

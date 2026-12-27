@@ -358,7 +358,7 @@ if (-not $DryRun) {
     }
 }
 
-foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-work.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
+foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-work.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "course-check.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
     $srcScript = Join-Path $repoRoot ("scripts\" + $sf)
     if (Test-Path -LiteralPath $srcScript) {
         Copy-ManagedFile -Src $srcScript -Dst (Join-Path $scriptsDst $sf) -RelKey ("scripts/" + $sf)
@@ -383,7 +383,7 @@ if (-not $SkipGemlatch) {
     if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $glScriptsDst | Out-Null }
 
     Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\skill\SKILL.md") -Dst (Join-Path $glSkillDst "SKILL.md") -RelKey "skills/gemlatch-web/SKILL.md"
-    foreach ($f in @("run-gemlatch.ps1", "run-background-batch.ps1", "run-swarm.ps1", "plan-swarm.mjs", "model-policy.mjs", "isolated.ps1", "quiet-browser.ps1", "web-auth.mjs", "web-circuit.mjs", "recover-chat.mjs", "batch-ledger.mjs", "batch-runner.mjs", "extract-core.mjs", "progress-state.mjs", "background-text.mjs", "desktop.mjs", "desktop-relay.mjs", "relay-journal.mjs", "relay-policy.mjs", "relay-scan.mjs", "relay-watch.mjs", "relay-host.mjs", "relay-account.mjs", "serve-host.ps1", "relay-win-uia.ps1", "relay-window-watch.ps1", "relay-window-audit.mjs", "relay-win-ui.mjs", "relay-cost.mjs", "relay-await-guard.mjs", "relay-delivery.mjs", "relay-brief.mjs", "relay-ui.mjs", "relay-oneshot.mjs", "relay-t3.mjs", "diagnose-ttft.mjs", "verify-office.ps1", "dispatch-desktop.ps1", "handoff.mjs", "gemlatch-cli.mjs", "mcp-server.mjs", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")) {
+    foreach ($f in @("run-gemlatch.ps1", "run-background-batch.ps1", "run-swarm.ps1", "plan-swarm.mjs", "model-policy.mjs", "isolated.ps1", "quiet-browser.ps1", "web-auth.mjs", "web-circuit.mjs", "recover-chat.mjs", "batch-ledger.mjs", "batch-runner.mjs", "extract-core.mjs", "progress-state.mjs", "background-text.mjs", "desktop.mjs", "desktop-relay.mjs", "relay-journal.mjs", "relay-policy.mjs", "relay-scan.mjs", "relay-watch.mjs", "relay-host.mjs", "relay-account.mjs", "serve-host.ps1", "relay-win-uia.ps1", "relay-window-watch.ps1", "relay-window-audit.mjs", "relay-win-ui.mjs", "relay-cost.mjs", "relay-await-guard.mjs", "relay-delivery.mjs", "relay-brief.mjs", "relay-raw.mjs", "relay-ui.mjs", "relay-oneshot.mjs", "relay-t3.mjs", "diagnose-ttft.mjs", "verify-office.ps1", "dispatch-desktop.ps1", "handoff.mjs", "gemlatch-cli.mjs", "mcp-server.mjs", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")) {
         Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\$f") -Dst (Join-Path $glScriptsDst $f) -RelKey ("skills/gemlatch-web/scripts/" + $f)
     }
 
@@ -524,7 +524,7 @@ if ($RegisterGemlatchMcp -and -not $SkipGemlatch) {
 }
 
 $requiredChecks = New-Object System.Collections.Generic.List[string]
-foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-work.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
+foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-work.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "course-check.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
     $requiredChecks.Add((Join-Path $scriptsDst $sf))
 }
 $workSrcCheckDir = Join-Path $repoRoot "scripts\work"
@@ -537,7 +537,7 @@ foreach ($bf in @("agy-delivery.mjs", "agy-dashboard.cjs", "agy-audit.cjs", "agy
     $requiredChecks.Add((Join-Path $benchDst $bf))
 }
 if (-not $SkipGemlatch) {
-    foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\run-background-batch.ps1", "scripts\run-swarm.ps1", "scripts\plan-swarm.mjs", "scripts\model-policy.mjs", "scripts\isolated.ps1", "scripts\quiet-browser.ps1", "scripts\web-auth.mjs", "scripts\recover-chat.mjs", "scripts\batch-ledger.mjs", "scripts\batch-runner.mjs", "scripts\extract-core.mjs", "scripts\progress-state.mjs", "scripts\background-text.mjs", "scripts\desktop.mjs", "scripts\verify-office.ps1", "scripts\dispatch-desktop.ps1", "scripts\handoff.mjs", "scripts\relay-host.mjs", "scripts\relay-await-guard.mjs", "scripts\relay-delivery.mjs", "scripts\relay-cost.mjs", "scripts\gemlatch-cli.mjs", "scripts\mcp-server.mjs", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
+    foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\run-background-batch.ps1", "scripts\run-swarm.ps1", "scripts\plan-swarm.mjs", "scripts\model-policy.mjs", "scripts\isolated.ps1", "scripts\quiet-browser.ps1", "scripts\web-auth.mjs", "scripts\recover-chat.mjs", "scripts\batch-ledger.mjs", "scripts\batch-runner.mjs", "scripts\extract-core.mjs", "scripts\progress-state.mjs", "scripts\background-text.mjs", "scripts\desktop.mjs", "scripts\verify-office.ps1", "scripts\dispatch-desktop.ps1", "scripts\handoff.mjs", "scripts\relay-host.mjs", "scripts\relay-await-guard.mjs", "scripts\relay-delivery.mjs", "scripts\relay-cost.mjs", "scripts\relay-raw.mjs", "scripts\gemlatch-cli.mjs", "scripts\mcp-server.mjs", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
         $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\" + $f)))
     }
 }

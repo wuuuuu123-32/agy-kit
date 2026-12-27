@@ -36,6 +36,12 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 - 后续传 workspace、taskId、expectedRevision、全新唯一 operationId 和变化字段；完全相同的失败重试沿用原操作号。数组整项替换，files 为本次已核对的相对路径增量，不能盲目刷新失效证据。jobs 项只传 backend、jobId、state，外部发送前先记提交待查，得到原单号后立即保存，取回验收仍走原流程。没有保存回执不能称已保存，绝不存正文或隐私。完成后用 task finish，下一阶段新建。
 - more=true 先用 task expand --workspace "<根>" --taskId <id> --expectedRevision <版本> --section <goal|constraints|decisions|unresolved|changes|jobs|files> --offset 0 分页补齐相关字段。按返回条数递增。UNCHANGED 仅代表记录的文件相同，独立核对新增文件、构建依赖和验收。RECHECK 核对变化及当前 HEAD 后再用 reviewedHead 保存；INCOMPLETE 补证，旧任务核实后用 adopt=true 并传 step；CHECK_JOB 只按原单核查，失联不重发；CLOSED、BLOCKED 不重启。新会话准备写入前 task claim --stdin 传 workspace、taskId、expectedRevision、operationId、owner（本会话随机标识），长卡完整展开核实后另传 reviewedRevision（当前版本数字），后续写带 owner 和新版本。15 分钟内有效，结束 task release --stdin 同字段。仅约束接续接口，不锁文件。领取失败、冲突或旧窗口仍可能写入时只读，重查后再决定。用户新要求优先，重核有效偏好。
 
+### 续批只写变化部分（C1）
+- 首批收尾时在 `checkpoint` 同存 `goal`、`step`、`constraints`、`decisions`、`unresolved`、`next`、`files` 与原单号 `jobs`；大模板放项目内已审核文件，卡片只留引用，一次性小任务不专门建模板。
+- 续批先 `task pickup`（需要时 `expand`）并按六类变化核对：**交付范围、输入资料版本、输出格式、验收标准、外部操作权限、待解决风险**。旧卡视为历史陈述，不能当作本轮新授权；只查进度保持只读。
+- 仅范围或章节替换且沿用已审核模板与同等验收标准时，只写简短差异说明并对新材料正常验收；若输出格式、验收版本、外部权限、覆盖旧文件或工作区变化，仅重做受影响部分的方案并重新确认授权。
+- 若卡片显示旧单 `completed` 但原单仍在生成或未验收，优先只读对账，严禁重复投递；写入时带 `taskId`、`expectedRevision` 与新 `operationId`，数组整项替换必须保留原有约束，冲突先重读再决定，重试沿用原 `operationId`。已结束任务新建下一阶段并引用旧模板。
+
 ## 状态和复验
 - 只问用法时仅解释。切换前保存关键相对路径和本次 SHA-256 到 evidence，位置放 cursor，约束放 constraints。新对话先限定 workspace，再比对实际文件。blocked 或 uncertain 不得直接继续写。
 - 外部 completed 仍待取回。真正读到后用 task update 保存 jobRefs 的 backend、jobId、state=retrieved、payload.resultDigest（结果 SHA-256），不要传正文。预览或对账不会替你存回执。

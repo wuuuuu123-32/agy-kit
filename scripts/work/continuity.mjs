@@ -131,7 +131,7 @@ function mutate(db,x,ws,action){
   if(action==='claim'){
     check(owner&&id(x.owner));
     const card=preview(db,x,ws,'pickup');
-    if(card.data?.state!=='UNCHANGED'||(card.data.more&&x.reviewedRevision!==v))return fail('REVIEW_REQUIRED');
+    if(card.data?.state!=='UNCHANGED'||(card.data.more&&x.reviewedRevision!==row.revision))return fail('REVIEW_REQUIRED');
     cursor.owner=owner;cursor.until=now+900000;
   }else if(action==='release'){
     check(owner&&cursor.owner===owner);delete cursor.owner;delete cursor.until;

@@ -69,3 +69,61 @@ test('Stop 不存正文、不续轮、仅记录主会话交付位置',t=>{
   assert.equal(run('pickup').data.lastDelivery.step,5);
   assert.equal(fs.readFileSync(dbPath).includes('TEST_SECRET_MARKER'),false);
 });
+test('C01/C02/C03/C04 续批差异、要求变化、长卡认领冲突与旧单对账',t=>{
+  const {run,seed,workspace}=fixture(t);
+  const ch2=path.join(workspace,'ch2.md');
+  fs.writeFileSync(ch2,'chapter 2');
+  const first=run('checkpoint',{
+    ...seed,
+    constraints:['保留原件','tpl=v1'],
+    decisions:['模板沿用已审核版本 tpl=v1','rubric=v1'],
+  });
+  const taskId=first.data.taskId;
+  assert.equal(first.ok,true);
+  // C01: 同模板续批，仅替换章节与新增文件，保留原约束
+  const c01=run('checkpoint',{
+    workspace,taskId,expectedRevision:1,operationId:'c01',
+    step:'第二章初稿',files:['ch2.md'],
+    constraints:['保留原件','tpl=v1'],
+  });
+  assert.equal(c01.ok,true);
+  assert.equal(c01.data.revision,2);
+  const afterC01=run('pickup',{taskId});
+  assert.equal(afterC01.data.state,'UNCHANGED');
+  assert.deepEqual(afterC01.data.constraints,['保留原件','tpl=v1']);
+  // C02: 要求变化（格式/验收/权限）需记录新约束并在修改后触发 RECHECK
+  fs.writeFileSync(ch2,'format changed to docx');
+  const recheck=run('pickup',{taskId});
+  assert.equal(recheck.data.state,'RECHECK');
+  assert.equal(recheck.data.files.changed,1);
+  // C03: 并发旧版本冲突、重试幂等、保留原约束，以及长卡 claim reviewedRevision 校验
+  const retry=run('checkpoint',{
+    workspace,taskId,expectedRevision:1,operationId:'c01',
+    step:'第二章初稿',files:['ch2.md'],
+    constraints:['保留原件','tpl=v1'],
+  });
+  assert.equal(retry.data.replayed,true);
+  assert.equal(run('checkpoint',{workspace,taskId,expectedRevision:1,operationId:'c03-stale',step:'冲突写入'}).code,'REVISION_CONFLICT');
+  const longConstraints=Array(10).fill('约束'.repeat(35));
+  const c03Long=run('checkpoint',{workspace,taskId,expectedRevision:2,operationId:'c03-long',files:['ch2.md'],constraints:longConstraints});
+  assert.equal(c03Long.data.revision,3);
+  assert.equal(run('pickup',{taskId}).data.more,true);
+  assert.equal(run('claim',{workspace,taskId,expectedRevision:3,owner:'sessA',operationId:'c03-claim-bad',reviewedRevision:2}).code,'REVIEW_REQUIRED');
+  const claimed=run('claim',{workspace,taskId,expectedRevision:3,owner:'sessA',operationId:'c03-claim-ok',reviewedRevision:3});
+  assert.equal(claimed.ok,true);
+  assert.equal(claimed.data.revision,4);
+  assert.equal(run('release',{workspace,taskId,expectedRevision:4,owner:'sessA',operationId:'c03-release'}).ok,true);
+  // C04: 卡片记录 completed 但外部仍未终审验收，状态保持 CHECK_JOB，须只读对账不重发
+  const c04=run('checkpoint',{
+    workspace,taskId,expectedRevision:5,operationId:'c04-job',
+    jobs:[{backend:'gemlatch',jobId:'dr_20261227_010101_abcdef',state:'completed'}],
+  });
+  assert.equal(c04.ok,true);
+  const picked=run('pickup',{taskId});
+  assert.equal(picked.data.state,'CHECK_JOB');
+  assert.equal(picked.data.more,true);
+  const jobPage=run('expand',{taskId,expectedRevision:6,section:'jobs',offset:0});
+  assert.equal(jobPage.ok,true);
+  assert.equal(jobPage.data.items[0].recorded,'completed');
+  assert.equal(jobPage.data.items[0].live,'unknown');
+});
