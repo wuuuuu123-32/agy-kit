@@ -1,6 +1,6 @@
 ---
 name: gemlatch-web
-description: 预计新增合计 ≥8000 字独立长稿/多日讲义初稿、大量跨材料综合或原生 Office/本地文件夹任务时，自发判断并派单（无需用户口头点名）。
+description: 预计新增合计 ≥8000 字独立长稿/多日讲义初稿、大量跨材料综合或原生 Office/本地文件夹任务时，自发判断并派单（无需用户口头点名）；提示词含大量 LaTeX 公式、反斜线或表格时自动选用原样规格编译并预演。
 ---
 `prepare-web.mjs` 会复用干净 `/app?hl=en` 首页或新开专用空白标签页，不覆盖旧对话；禁止 `--detach`、自动点击权限卡或盲目重复派单。High 保留复杂推导与验收；短稿、急用与局部改动直接本地处理。
 
@@ -8,7 +8,8 @@ description: 预计新增合计 ≥8000 字独立长稿/多日讲义初稿、大
 
 长任务默认使用独立托管 `--hosted`。用户只需交代任务，AGY 自动解析账号、启动监控并派单。旧 `--watch` 只作显式兼容，禁止与托管混用。网页仅限用户显式要求。
 
-**日常短入口（免读源码）**：执行已验证的派单流程默认只读规格、用法、健康状态与异常码；**严禁在日常派单前通读 `relay-*.mjs` 源码**，也不要先 `plan` 再 `oneshot` 建同一单（未结旧单只 `host await` / `collect`）。仅修改接力框架或排查特定错误码时按 `agy-map.mjs` 定位相关片段。大文件先查 `agy-map.mjs --outline 相对路径` 的声明行号（限已跟踪源码）。
+- **日常短入口（免读源码）**：执行已验证的派单流程默认只读规格、用法、健康状态与异常码；**严禁在日常派单前通读 `relay-*.mjs` 源码**，也不要先 `plan` 再 `oneshot` 建同一单（未结旧单只 `host await` / `collect`）。仅修改接力框架或排查特定错误码时按 `agy-map.mjs` 定位相关片段。大文件先查 `agy-map.mjs --outline 相对路径` 的声明行号（限已跟踪源码）。
+- **公式多免转义（自动选用）**：当提示词正文含大量 LaTeX 公式、反斜线、空行或 Markdown 表格，且用户无需手写 JSON 时，直接用原样格式经 `relay-raw.mjs` 校验/编译或传 `host oneshot --raw-spec <文件>`（与 `--spec` 互斥，原 JSON 入口始终保留，出错只报行号不回显正文）。
 
 ~~~powershell
 $S = Join-Path $HOME '.gemini\config\skills\gemlatch-web\scripts'

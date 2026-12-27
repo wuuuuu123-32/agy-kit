@@ -1,6 +1,6 @@
 ---
 name: agy-workflow
-description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复（①）、Codex 原设计者复验本地证据回映（②）、五层更新生效检查（③）、有范围与有效期的偏好管理（⑤）、模型与工具实际调用追踪（⑦）。当用户说「现在有哪些事等我」「查看本项目进度」「先暂停这个去看另一个」「继续原来的任务」「更新生效了吗」「为什么没用上」「这次别弹窗」「以后这个项目默认…」「刚才到底用了哪个模型/问了几次」时启用。
+description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复（①）、Codex 原设计者复验本地证据回映（②）、五层更新生效检查（③）、有范围与有效期的偏好管理（⑤）、模型与工具实际调用追踪（⑦），以及课程资料只读清点与脱敏只读系统排障。当用户说「现在有哪些事等我」「查看本项目进度」「先暂停这个去看另一个」「继续原来的任务」「继续上一批/只换章节」「检查资料/盘点课程文件/看看缺哪份/哪些改过了」「看看电脑最近报什么错/查系统日志/看磁盘空间」「更新生效了吗」「为什么没用上」「这次别弹窗」「以后这个项目默认…」「刚才到底用了哪个模型/问了几次」时启用。
 ---
 
 # agy-workflow（公共工作流入口）
@@ -25,6 +25,8 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 | “为什么这次这么做 / 撤销刚才的偏好” | `prefs explain --stdin` / `prefs reset --stdin` / `prefs undo --stdin` |
 | “把 Codex 复验结果和本地证据对一下” | `review plan --stdin` / `review collect --stdin` / `review verify --stdin`（缺真实证据的 `pass` 强降 `insufficient`） |
 | “刚才到底问了几次？哪步最慢？” | `trace show --stdin` / `trace summary --stdin`（`qc.mismatch > 0` 时禁用提速/省额宣称） |
+| “检查一下这份资料 / 看看缺哪份 / 哪些文件改过了 / 有没有手改过” | `node ~/.gemini/config/scripts/course-check.mjs --root "<目录>"`（有清单/基线时加 `--manifest` / `--baseline`）；无清单绝不判全部完成，有缺项/待复核/手改保护返回退出码 `2` |
+| “看看电脑最近报什么错 / 查下系统日志 / 看看剩多少空间（别漏隐私）” | `powershell -NoProfile -ExecutionPolicy Bypass -File ~/.gemini/config/scripts/diagnose.ps1 -Hours 6 -Redact`（纯只读脱敏，无权限标 `unknown`，不含修复或删除动作） |
 
 ## 项目跨天接续（同一 agy-work.mjs，工作区传绝对根）
 
