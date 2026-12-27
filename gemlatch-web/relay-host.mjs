@@ -534,32 +534,32 @@ export function waitOnHold(s,now) {
     s.lastActivity>0 && now>=s.lastActivity && now-s.lastActivity<600000;
 }
 
-export async function waitResult(sc,id,ms=1800000) {
+export async function waitResult(sc,id,ms=1800000,{now=Date.now,read=status,sleep=delay}={}) {
   check(Number.isSafeInteger(ms)&&ms>=100&&ms<=14400000,'invalid_timeout');
-  const end=Date.now()+ms;
+  const end=now()+ms;
   let down=0;
   let stallGraceStart=0;
   do {
-    const s=status(sc,id);
+    const s=read(sc,id);
     // Wait through the bounded probe and its in-flight reservation, never a committed unknown.
     const probingContinue=['check_stall','send_unknown'].includes(s.state)&&s.intent!=='unknown'&&
-      s.managed&&s.autoContinueStatus==='probing'&&s.autoContinueAt&&(Date.now()-s.autoContinueAt<55000);
+      s.managed&&s.autoContinueStatus==='probing'&&s.autoContinueAt&&(now()-s.autoContinueAt<55000);
     let waitingFirstTick=false;
     if(s.state==='check_stall'&&(!s.autoContinueStatus||s.autoContinueAt<s.lastActivity)&&s.managed){
-      stallGraceStart||=Date.now();
-      waitingFirstTick=Date.now()-stallGraceStart<5000;
+      stallGraceStart||=now();
+      waitingFirstTick=now()-stallGraceStart<5000;
     }else{
       stallGraceStart=0;
     }
-    if(!probingContinue&&!waitingFirstTick&&!waitOnHold(s,Date.now())&&(!rowActive({phase:s.phase})||['format_ready','collected','stopped','invalid',
+    if(!probingContinue&&!waitingFirstTick&&!waitOnHold(s,now())&&(!rowActive({phase:s.phase})||['format_ready','collected','stopped','invalid',
       'needs_review','observer_error','send_unknown','check_stall','partial_file',
       'resume_unresolved','clock_skew'].includes(s.state)))return s;
     if(!s.managed){
-      down||=Date.now();
-      if(Date.now()-down>=75000)return {...s,ok:false,reason:'monitor_lost',neverRedispatch:true};
+      down||=now();
+      if(now()-down>=75000)return {...s,ok:false,reason:'monitor_lost',neverRedispatch:true};
     }else down=0;
-    await delay(Math.min(1500,Math.max(1,end-Date.now())));
-  }while(Date.now()<end);
+    await sleep(Math.min(1500,Math.max(1,end-now())));
+  }while(now()<end);
   return {ok:false,job:id,state:'wait_timeout',neverRedispatch:true};
 }
 
@@ -700,7 +700,12 @@ export async function main([action,jobs,root,work,id,arg,more,...extra]) {
     const sc=scope(jobs,root,work);
     const ac=new AbortController();
     for(const name of ['SIGINT','SIGTERM'])process.once(name,()=>ac.abort());
-    return serve(sc,{signal:ac.signal,autoContinue:autoFlag,onReady:s=>console.log(JSON.stringify(s))});
+    const worker=new URL('../../../scripts/bench/agy-delivery.mjs',import.meta.url);
+    if(path.basename(path.dirname(fileURLToPath(import.meta.url)))==='scripts'&&fs.existsSync(worker)){
+      try{(await import(worker)).consumeOnChange(ac.signal);}catch{}
+    }
+    try{return await serve(sc,{signal:ac.signal,autoContinue:autoFlag,onReady:s=>console.log(JSON.stringify(s))});}
+    finally{ac.abort();}
   }
   check(!extra.length,'bad_arguments');
   const sc=scope(jobs,root,work);

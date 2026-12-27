@@ -357,6 +357,10 @@ async function main() {
     } else if (event === 'PreInvocation') {
       out = handlePreInvocation(input);
     } else if (event === 'Stop') {
+      try {
+        const mod=path.resolve(PLUGIN_ROOT,'../../scripts/bench/agy-delivery.mjs');
+        (await import(pathToFileURL(mod))).mark(input);
+      } catch {}
       await bookmark(input);
     }
 

@@ -1129,6 +1129,10 @@ async function handleHostCommand(action, positional, opts, jobsDir) {
         if (!id) throw new Error('missing_job_id');
         const ms = opts.waitMs ?? opts.timeoutMs ?? 1800000;
         if (!Number.isSafeInteger(ms) || ms < 100 || ms > 14400000) throw new Error('invalid_timeout');
+        if (!opts.inlineHost && process.env.AGY_GUARD_AWAIT !== '0') {
+          const {guardedAwait}=await import('./relay-await-guard.mjs');
+          return clampHostReceipt(await guardedAwait(sc,id,opts.waitMs ?? opts.timeoutMs));
+        }
         const wait = local => hostWaitResult(local,id,ms);
         return clampHostReceipt(opts.inlineHost
           ? await withInlineMonitor(sc,{job:id},wait)

@@ -14,6 +14,7 @@
 - `update_focus`/`update_steps` 随实质操作一起发，避免空轮；长任务有完成通知时先做独立工作，禁止 `Start-Sleep` 轮询；修复后仅重跑受影响用例与必要回归。
 
 ## 额度、缓存与上下文卫生
+- 问上次任务消耗时先用 `node ~/.gemini/config/scripts/bench/agy-delivery.mjs --workspace "<项目绝对根>" --short`。自动范围待核，主段、压缩、子会话和尾段分列，候选提醒不重复相加，不推算额度。
 - 默认 High 负责复杂推导、疑难根因、关键复核和局部修改；急用优先最短可靠路径。先定位行号再分段 `read_file`，大输出留本地只回传摘要与路径，日志与长文本先过滤或 `ctx_index`/`ctx_search`，复杂代码库可用 CodeGraph。
 - **高上下文保模**：同阶段上下文 `≥80K` 且缓存复用良好时，避免中途切换模型或思考档位（防对话缓存失效）；独立轻量工作优先交子代理或后台委派，切模仅限能力边界不足或换阶段 `/compact` 后。常驻 `GEMINI.md` / `AGENTS.md` 控制在 `< 15 KB`（防 24 KB 截断）。
 - 大项目搜索限制单行与文件体积（如 `rg --max-columns 300 --max-filesize 2M`），防后台 `task-*.log` 暴涨；排查本机环境与实际生效状态优先运行 `node ~/.gemini/config/scripts/agy-health.mjs --effective --pretty`（严格只读，区分 L1–L5）。

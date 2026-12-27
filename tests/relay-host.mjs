@@ -69,6 +69,11 @@ test('separate host: plan exits, confirmation persists, only a final receipt, ex
   output(id);
   assert.equal((await done)[0],0,lines);
   assert.equal(JSON.parse(lines).state,'format_ready');
+  const {guardedAwait}=await import('../gemlatch-web/relay-await-guard.mjs');
+  const recovered=await guardedAwait(sc,id,2000);
+  assert.equal(recovered.state,'format_ready');
+  assert.equal(recovered.neverRedispatch,true);
+  assert.equal(status(sc,id).host,'live');
   assert.ok(!fs.existsSync(join(sc.work,'out.md')));
   const meta=locations(id,sc.jobs,sc.root).meta;
   const raw=fs.readFileSync(meta);

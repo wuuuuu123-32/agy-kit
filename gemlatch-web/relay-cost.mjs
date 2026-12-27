@@ -81,8 +81,8 @@ export async function latestRequest(file,units) {
 }
 // 对已交付任务按步骤边界复核。交付后只跟踪至下一条用户消息。
 // 各类事件计数只表示相邻关系。主账、子会话、压缩和交付后四栏互不重复。
-const tally=()=>({n:0,input:0,cache:0,output:0,missing:0});
-function count(out,x) {
+export const tally=()=>({n:0,input:0,cache:0,output:0,missing:0});
+export function count(out,x) {
   out.n++;
   let missing=false;
   for(const [key,field] of [['input','input_tokens'],['cache','cache_read_tokens'],['output','output_tokens']]){
@@ -106,7 +106,7 @@ async function* logRows(file) {
   }finally{lines.close();stream.destroy();}
 }
 const uuid=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
-function plainUnder(root,relative){
+export function plainUnder(root,relative){
   let p=root;
   for(const part of relative){
     p=join(p,part);
@@ -115,7 +115,7 @@ function plainUnder(root,relative){
   }
   return p;
 }
-function linkedChildren(file,ids) {
+export function linkedChildren(file,ids) {
   // 只允许本机标准日志目录、按父子索引核对过的 UUID。拒绝按正文提供的路径打开文件。
   const root=join(homedir(),'.gemini','antigravity');
   const pathFor=id=>plainUnder(root,['brain',id,'.system_generated','logs','transcript_full.jsonl']);
