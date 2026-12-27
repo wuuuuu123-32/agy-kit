@@ -233,7 +233,11 @@ try {
         $label = [regex]::Unescape('\u539f\u547d\u4ee4\u9000\u51fa\u7801')
         Write-Output "[$label $rc]"
     }
-    & node $briefScript $LogFile --budget $Budget
+    if ($rc -eq 0 -and $statusKind -eq 'ok') {
+        & node $briefScript $LogFile --budget $Budget --compact-pass yes
+    } else {
+        & node $briefScript $LogFile --budget $Budget
+    }
     $briefRc = $LASTEXITCODE
     if ($briefRc -ne 0) {
         Write-Output ("[agy-run:brief_failed] agy-brief exited with code $briefRc (command_exit=$rc; no auto-rerun)")

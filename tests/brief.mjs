@@ -36,6 +36,12 @@ assert.doesNotMatch(incomplete,/Node 已识别/);
 assert.match(incomplete,/# fail 3/);
 assert.match(brief(okRun+'# cancelled 2\n'+summary('ℹ')),/# cancelled 2/);
 assert.match(brief(okRun+'✔ unexpected error\n'),/unexpected error/);
+const sample='✔ example (0.33ms)\n'.repeat(4)+summary('ℹ').replace('pass 3','pass 4').replace('skipped 1','skipped 0');
+assert.match(brief(sample+sample,{compactPass:true}),/2 组 tests 8 pass 8 fail 0/);
+for(const mixed of [sample+'warning\n',sample.replace('pass 4','pass 3'),sample.slice(2),sample+'✔ extra (1ms)\n',sample.replace('skipped 0','skipped 1')]){
+  assert.equal(brief(mixed,{compactPass:true}),mixed);
+}
+assert.equal(brief(sample,{compactPass:true,range:'1:1'}),'✔ example (0.33ms)');
 const dir=mkdtempSync(join(tmpdir(),'agy-brief-'));
 try{
   const file=join(dir,'中文 测试.log');

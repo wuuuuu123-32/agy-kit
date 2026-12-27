@@ -45,13 +45,33 @@ function clip(s,n) {
   return s.slice(0,n-end-1).replace(/[\uD800-\uDBFF]$/,'')+'…'+s.slice(-end).replace(/^[\uDC00-\uDFFF]/,'');
 }
 
-export function brief(text,{budget=1800,range}={}) {
+// 只折叠完整且逐组计数相符的原生 Node spec 通过日志。混入任何非测试行即退回原流程。
+function allPassed(rows){
+  let seen=0,groups=0,total=0;
+  for(let i=0;i<rows.length;i++){
+    const line=rows[i];
+    if(!line.trim())continue;
+    if(passLine.test(line)){seen++;continue;}
+    if(!seen||line!=='ℹ tests '+seen||rows[i+1]!=='ℹ suites 0'||rows[i+2]!=='ℹ pass '+seen||
+      !nodeKeys.slice(3).every((key,j)=>rows[i+3+j]==='ℹ '+key+' 0')||
+      !/^ℹ duration_ms \d+(?:\.\d+)?$/.test(rows[i+7]))return null;
+    groups++;total+=seen;seen=0;i+=7;
+  }
+  return groups&&!seen?'[Node '+groups+' 组 tests '+total+' pass '+total+' fail 0 cancelled 0 skipped 0 todo 0]':null;
+}
+
+export function brief(text,{budget=1800,range,compactPass=false}={}) {
   if(!Number.isInteger(budget)||budget<600||budget>16000||text.includes('\0')) throw Error('需文本及 600–16000 字符预算');
   const clean=stripVTControlCharacters(text).replace(/\r\n?/g,'\n');
   if(clean.length>16*1024*1024 || clean.split('\n',300001).length>300000) throw Error('请先按段截取日志');
-  if(!range && clean.length<=budget) return clean;
+  if(!range && !compactPass && clean.length<=budget) return clean;
   const rows=clean.split('\n');
   if(rows.at(-1)==='') rows.pop();
+  if(compactPass&&!range){
+    const line=allPassed(rows);
+    if(line&&line.length<clean.length)return line;
+    if(clean.length<=budget)return clean;
+  }
   if(range){
     const m=/^([1-9]\d{0,8}):([1-9]\d{0,8})$/.exec(range);
     if(!m||+m[1]>+m[2]||+m[1]>rows.length) throw Error('行范围无效');
@@ -112,7 +132,8 @@ function main([file,...args]){
   let code=0;
   for(let i=0;i<args.length;i+=2){
     const [key,v]=args.slice(i,i+2);
-    if(key==='--budget') opts.budget=Number(v);
+    if(key==='--compact-pass' && v==='yes') opts.compactPass=true;
+    else if(key==='--budget') opts.budget=Number(v);
     else if(key==='--lines' && v) opts.range=v;
     else if(key==='--exit' && /^-?\d+$/.test(v) && +v>=-2147483648 && +v<=2147483647) code=Number(v);
     else throw Error('参数无效');
@@ -129,7 +150,7 @@ function main([file,...args]){
     return;
   }
   const text=new TextDecoder(enc,{fatal:true}).decode(buf);
-  const result=brief(text,opts);
+  const result=brief(text,{...opts,compactPass:opts.compactPass&&code===0});
   if(code) process.stdout.write('[原命令退出码 '+code+']\n');
   process.stdout.write(result);
   process.exitCode=code;

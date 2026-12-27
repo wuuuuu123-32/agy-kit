@@ -36,11 +36,12 @@ test('D01 原样保留公式、中文、反斜线、空行、表格、BOM 及 CR
   assert.equal(spec.units[0].format, 'md');
 });
 
-test('D02 历史 4 份样本（通过 AGY_RAW_REPLAY_DIR 指定）只读往返深度相等且不泄正文', () => {
+test('D02 历史 4 份样本（通过 AGY_RAW_REPLAY_DIR 指定）只读往返深度相等且不泄正文', (t) => {
   const histDir = process.env.AGY_RAW_REPLAY_DIR || '';
-  if (!histDir || !fs.existsSync(histDir)) return;
+  if (!histDir) return t.skip('未指定历史样本目录');
+  assert.ok(fs.existsSync(histDir),'指定样本目录不可用');
   const files = fs.readdirSync(histDir).filter((n) => /^batch[123].*_spec\.json$/.test(n));
-  if (files.length !== 4) return;
+  assert.equal(files.length,4,'历史样本应为四份');
   let totalUnits = 0;
   for (const name of files) {
     const doc = JSON.parse(fs.readFileSync(path.join(histDir, name), 'utf8').replace(/^\uFEFF/, ''));

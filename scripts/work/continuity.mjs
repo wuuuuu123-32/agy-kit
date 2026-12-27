@@ -1,4 +1,5 @@
 // 短进度与只读接续。复用任务库，外部工作一律只返回记录。
+import {planStamp,comparePlan,observeJob} from './resume-check.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
@@ -50,7 +51,7 @@ function review(t,ws){
   }
   return {counts,problems};
 }
-function preview(db,x,ws,action){
+function preview(db,x,ws,action,source){
   if(!db)return fail('NO_HISTORY');
   let row;
   if(x.taskId){
@@ -72,11 +73,17 @@ function preview(db,x,ws,action){
   if(x.expectedRevision!=null&&Number(x.expectedRevision)!==v)return fail('REVISION_CONFLICT');
   if(c.rootStamp&&c.rootStamp!==stamp(ws.realPath))return fail('ROOT_CHANGED');
   const {counts,problems}=review(t,ws);
-  const jobs=t.jobRefs.map(j=>({backend:redactText(j.backend),jobId:redactText(j.jobId),recorded:j.state,live:'unknown'}));
-  const state=closed(t.state)?'CLOSED':t.state==='blocked'?'BLOCKED':jobs.some(j=>!['validated','adopted'].includes(j.recorded))||t.state==='waiting'?'CHECK_JOB':
+  const jobs=t.jobRefs.map(j=>({backend:redactText(j.backend),jobId:redactText(j.jobId),recorded:j.state,live:observeJob(j,ws.realPath,source)}));
+  const changed=comparePlan(c.plan,x.plan);
+  const mustCheck=jobs.some(j=>!['validated','adopted'].includes(j.recorded)||
+    (x.observeJobs&&j.backend==='gemlatch'&&j.live!=='verified'));
+  const state=closed(t.state)?'CLOSED':t.state==='blocked'?'BLOCKED':mustCheck||t.state==='waiting'?'CHECK_JOB':
     !c.rootStamp||!t.goal||!c.step||!t.evidence.length?'INCOMPLETE':
-    problems.length||ws.gitHead!==t.gitHead?'RECHECK':'UNCHANGED';
+    changed.length||problems.length||ws.gitHead!==t.gitHead?'RECHECK':'UNCHANGED';
   const key={taskId:t.taskId,revision:v,branch:t.gitBranch?redactText(t.gitBranch):null,headChanged:t.gitHead!==ws.gitHead,state,recordedAt:t.updatedAt,files:counts,jobs:jobs.length};
+  if(c.plan||x.plan!==undefined)Object.assign(key,{changed,externalApproval:false});
+  if(x.observeJobs)key.jobCheck={readOnly:true,unknown:jobs.filter(j=>j.live==='unknown').length,
+    conflicts:jobs.filter(j=>['completed','validated','adopted'].includes(j.recorded)&&!['unknown','verified'].includes(j.live)).length};
   const details={goal:[t.goal,c.step,t.next].filter(Boolean).map(z=>redactText(z)),constraints:t.constraints.map(z=>redactText(z)),
     decisions:Array.isArray(c.decisions)?c.decisions.map(z=>redactText(z)):[],unresolved:t.unresolved.map(z=>redactText(z)),
     changes:problems,jobs,files:t.evidence.map(e=>refOk(e.ref)?e.ref:'[不可用]')};
@@ -94,9 +101,15 @@ function preview(db,x,ws,action){
   const card={...key,goal:redactText(t.goal||''),step:redactText(c.step||''),next:redactText(t.next),
     constraints:details.constraints,decisions:details.decisions,unresolved:details.unresolved,
     issues:problems.slice(0,2),jobRefs:jobs.slice(0,2),more:jobs.length>2||problems.length>2};
+  if(x.short===true){
+    for(const k of ['branch','headChanged','jobs','goal','step','next','constraints','decisions','unresolved','issues','jobRefs']){
+      if(!card[k]||card[k].length===0)delete card[k];
+    }
+    card.files=Object.fromEntries(Object.entries(counts).filter(([,v])=>v));
+  }
   return bytes(ok(card))<=1536?ok(card):ok({...key,more:true,expand:['goal','constraints','decisions','unresolved','changes','jobs']});
 }
-function mutate(db,x,ws,action){
+function mutate(db,x,ws,action,source){
   const now=Date.now(),rootStamp=stamp(ws.realPath);
   if(action==='bookmark'){
     check(/^[0-9a-f-]{36}$/i.test(x.conversationId)&&Number.isSafeInteger(x.step));
@@ -130,7 +143,7 @@ function mutate(db,x,ws,action){
   if(cursor.until>now&&cursor.owner!==owner)return fail('OTHER_WRITER');
   if(action==='claim'){
     check(owner&&id(x.owner));
-    const card=preview(db,x,ws,'pickup');
+    const card=preview(db,x,ws,'pickup',source);
     if(card.data?.state!=='UNCHANGED'||(card.data.more&&x.reviewedRevision!==row.revision))return fail('REVIEW_REQUIRED');
     cursor.owner=owner;cursor.until=now+900000;
   }else if(action==='release'){
@@ -144,6 +157,11 @@ function mutate(db,x,ws,action){
     }
     check(!row||cursor.rootStamp||x.adopt===true,'LEGACY_REVIEW_REQUIRED');
     check(!row||ws.gitHead===row.git_head||x.reviewedHead===ws.gitHead,'HEAD_CHANGED');
+    if(x.plan!==undefined){
+      const changes=comparePlan(cursor.plan,x.plan);
+      if(row&&changes.length&&x.reviewedRevision!==row.revision)return fail('PLAN_REVIEW_REQUIRED',{changed:changes});
+      cursor.plan=planStamp(x.plan);
+    }
     cursor.rootStamp=rootStamp;
     if(!row||x.step!==undefined)cursor.step=clean(x.step);
     if(x.decisions!==undefined)cursor.decisions=lines(x.decisions);
@@ -178,13 +196,13 @@ export function continuity(action,x,opts={}){
     check(typeof x.workspace==='string'&&path.isAbsolute(x.workspace)&&(!x.taskId||id(x.taskId)));
     const root=fs.realpathSync(x.workspace);
     const ws=detectWorkspaceMeta(root);stamp(root);
-    if(['pickup','expand'].includes(action))return withReadOnlyWorkDb(opts.dbPath,db=>preview(db,x,ws,action));
+    if(['pickup','expand'].includes(action))return withReadOnlyWorkDb(opts.dbPath,db=>preview(db,x,ws,action,x.observeJobs?opts.jobSource:null));
     check(['checkpoint','claim','release','bookmark'].includes(action));
     return withWorkDb({dbPath:opts.dbPath,create:true},db=>{
       if(db.readOnlyNewerSchema)return fail('SCHEMA_NEWER_READONLY');
       db.exec('BEGIN IMMEDIATE');
       try{
-        const result=mutate(db,x,ws,action);
+        const result=mutate(db,x,ws,action,x.observeJobs?opts.jobSource:null);
         db.exec(result.ok?'COMMIT':'ROLLBACK');return result;
       }catch(e){db.exec('ROLLBACK');throw e;}
     });

@@ -370,7 +370,7 @@ if (Test-Path -LiteralPath $workSrcDir -PathType Container) {
         Copy-ManagedFile -Src $_.FullName -Dst (Join-Path $workDst $_.Name) -RelKey ("scripts/work/" + $_.Name)
     }
 }
-foreach ($bf in @("agy-delivery.mjs", "agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
+foreach ($bf in @("agy-pairs.mjs", "agy-delivery.mjs", "agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
     $srcBench = Join-Path $repoRoot ("scripts\bench\" + $bf)
     if (Test-Path -LiteralPath $srcBench) {
         Copy-ManagedFile -Src $srcBench -Dst (Join-Path $benchDst $bf) -RelKey ("scripts/bench/" + $bf)
@@ -533,7 +533,7 @@ if (Test-Path -LiteralPath $workSrcCheckDir -PathType Container) {
         $requiredChecks.Add((Join-Path $workDst $_.Name))
     }
 }
-foreach ($bf in @("agy-delivery.mjs", "agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
+foreach ($bf in @("agy-pairs.mjs", "agy-delivery.mjs", "agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
     $requiredChecks.Add((Join-Path $benchDst $bf))
 }
 if (-not $SkipGemlatch) {

@@ -15,11 +15,11 @@ foreach ($p in 'core', 'full') {
     foreach ($sf in 'diagnose.ps1', 'agy-energy.ps1', 'agy-resume.mjs', 'agy-work.mjs', 'agy-brief.mjs', 'agy-run.ps1', 'agy-map.mjs', 'agy-read.mjs', 'agy-health.mjs', 'page-qa.mjs', 'course-check.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
         Assert-True (Test-Path "$d/$p/scripts/$sf") "missing script $sf in $p"
     }
-    foreach ($wf in 'redact.mjs', 'db.mjs', 'tasks.mjs', 'prefs.mjs', 'trace.mjs', 'review.mjs', 'build-id.mjs', 'verify.mjs', 'evidence.mjs', 'reconcile.mjs', 'snapshot.mjs') {
+    foreach ($wf in 'redact.mjs', 'db.mjs', 'tasks.mjs', 'prefs.mjs', 'trace.mjs', 'review.mjs', 'build-id.mjs', 'verify.mjs', 'evidence.mjs', 'reconcile.mjs', 'snapshot.mjs', 'resume-check.mjs') {
         Assert-True (Test-Path "$d/$p/scripts/work/$wf") "missing work script $wf in $p"
     }
     Assert-True (Test-Path "$d/$p/skills/agy-workflow/SKILL.md") "missing agy-workflow skill in $p"
-    foreach ($bf in 'agy-delivery.mjs', 'agy-dashboard.cjs', 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
+    foreach ($bf in 'agy-pairs.mjs', 'agy-delivery.mjs', 'agy-dashboard.cjs', 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
         Assert-True (Test-Path "$d/$p/scripts/bench/$bf") "missing bench script $bf in $p"
     }
     $expected = if ($p -eq 'core') { 1 } else { 8 }
@@ -78,7 +78,7 @@ node --test tests/v1932-thinking-and-timeline.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v1932 thinking and timeline tests failed'
 node --test tests/v194-desktop-relay.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v194 desktop relay tests failed'
-node --test tests/relay-watch.mjs tests/relay-host.mjs tests/relay-continue.mjs tests/relay-m1.mjs tests/relay-m2.mjs tests/relay-m3.mjs tests/relay-m4.mjs tests/relay-r2.mjs tests/relay-window.mjs tests/p0.mjs tests/relay-raw.mjs tests/course-check.mjs tests/p1-acceptance.mjs
+node --test tests/relay-watch.mjs tests/relay-host.mjs tests/relay-continue.mjs tests/relay-m1.mjs tests/relay-m2.mjs tests/relay-m3.mjs tests/relay-m4.mjs tests/relay-r2.mjs tests/relay-window.mjs tests/p0.mjs tests/relay-raw.mjs tests/course-check.mjs tests/p1-acceptance.mjs tests/p1-contracts.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'relay watch failed'
 'PASS install core/full + scripts + selected'
 
@@ -257,7 +257,7 @@ Assert-True ($diag.logStatus -eq 'ok' -and $diag.log[0] -match '中文编码') '
 'PASS diagnose.ps1 (PS5.1 + UTF-8 log)'
 
 # 7) bench scripts syntax & hook micro-bench
-foreach ($bf in 'agy-delivery.mjs', 'agy-dashboard.cjs', 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
+foreach ($bf in 'agy-pairs.mjs', 'agy-delivery.mjs', 'agy-dashboard.cjs', 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
     node --check "scripts/bench/$bf"
     if ($LASTEXITCODE) { throw "syntax check failed for $bf" }
 }

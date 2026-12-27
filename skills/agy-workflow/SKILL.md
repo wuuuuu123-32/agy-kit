@@ -25,7 +25,7 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 | “为什么这次这么做 / 撤销刚才的偏好” | `prefs explain --stdin` / `prefs reset --stdin` / `prefs undo --stdin` |
 | “把 Codex 复验结果和本地证据对一下” | `review plan --stdin` / `review collect --stdin` / `review verify --stdin`（缺真实证据的 `pass` 强降 `insufficient`） |
 | “刚才到底问了几次？哪步最慢？” | `trace show --stdin` / `trace summary --stdin`（`qc.mismatch > 0` 时禁用提速/省额宣称） |
-| “检查一下这份资料 / 看看缺哪份 / 哪些文件改过了 / 有没有手改过” | `node ~/.gemini/config/scripts/course-check.mjs --root "<目录>"`（有清单/基线时加 `--manifest` / `--baseline`）；无清单绝不判全部完成，有缺项/待复核/手改保护返回退出码 `2` |
+| “检查一下这份资料 / 看看缺哪份 / 哪些文件改过了 / 有没有手改过” | `node ~/.gemini/config/scripts/course-check.mjs --root "<目录>" --brief`（有清单/基线时加 `--manifest` / `--baseline`）；无清单绝不判全部完成，有缺项/待复核/手改保护返回退出码 `2` |
 | “看看电脑最近报什么错 / 查下系统日志 / 看看剩多少空间（别漏隐私）” | `powershell -NoProfile -ExecutionPolicy Bypass -File ~/.gemini/config/scripts/diagnose.ps1 -Hours 6 -Redact`（纯只读脱敏，无权限标 `unknown`，不含修复或删除动作） |
 
 ## 项目跨天接续（同一 agy-work.mjs，工作区传绝对根）
@@ -43,6 +43,11 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 - 续批先 `task pickup`（需要时 `expand`）并按六类变化核对：**交付范围、输入资料版本、输出格式、验收标准、外部操作权限、待解决风险**。旧卡视为历史陈述，不能当作本轮新授权；只查进度保持只读。
 - 仅范围或章节替换且沿用已审核模板与同等验收标准时，只写简短差异说明并对新材料正常验收；若输出格式、验收版本、外部权限、覆盖旧文件或工作区变化，仅重做受影响部分的方案并重新确认授权。
 - 若卡片显示旧单 `completed` 但原单仍在生成或未验收，优先只读对账，严禁重复投递；写入时带 `taskId`、`expectedRevision` 与新 `operationId`，数组整项替换必须保留原有约束，冲突先重读再决定，重试沿用原 `operationId`。已结束任务新建下一阶段并引用旧模板。
+
+- 同会话再次清点用 `--since <上次stamp>`，仍重新核对文件。未变化仍须处理原缺项，overflow 非零按需用 --detail 补读。
+- 续批用 pickup --short，有旧单加 --observeJobs（未知或冲突先查原单）。可在 checkpoint、pickup 和 claim 传同结构 plan，含 format、acceptance、permission 三个版本短码。变化先复核再用 reviewedRevision 更新，旧权限不授权新动作。
+- 比较多次交付用 bench/agy-pairs.mjs，按合格件分列用量，不估算额度。
+- agy-kit 开发用仓库内 `node scripts/agy-regress.mjs --run`，发布加 --release，长输出走 agy-run 留日志。
 
 ## 状态和复验
 - 只问用法时仅解释。切换前保存关键相对路径和本次 SHA-256 到 evidence，位置放 cursor，约束放 constraints。新对话先限定 workspace，再比对实际文件。blocked 或 uncertain 不得直接继续写。

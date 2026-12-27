@@ -32,8 +32,8 @@ function readStableFile(absPath) {
   if (!before.isFile()) return { status: 'not_file' };
   if (before.size > MAX_FILE_BYTES) return { status: 'too_large', size: before.size };
   const buf = fs.readFileSync(absPath);
-  const after = fs.statSync(absPath);
-  if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
+  const after = fs.lstatSync(absPath);
+  if (!after.isFile() || before.ino !== after.ino || before.dev !== after.dev || before.size !== buf.length || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) {
     return { status: 'unstable', size: after.size };
   }
   return { status: 'ok', size: buf.length, digest: sha256(buf) };
@@ -532,7 +532,18 @@ export function evaluateCourseCheck(rootDir, { manifest = null, baseline = null,
   };
 }
 
-function formatReceipt(report, { full = false, detail = null, limit = 20 } = {}) {
+export function formatReceipt(report, { full = false, detail = null, limit = 20, brief=false, since=null } = {}) {
+  if(brief||since!==null){
+    if(full||detail!==null||(since!==null&&!/^[a-f0-9]{24}$/.test(since)))throw new Error('invalid_receipt');
+    const snapshot={...report._baselineSnapshot,capturedAt:null};
+    const stamp=sha256(JSON.stringify({...report,_baselineSnapshot:snapshot})).slice(0,24);
+    const base={ok:report.ok,mode:report.mode,complete:report.complete,review:report.review,stamp};
+    const total=report.issues.length;
+    if(since===stamp&&!report.counts.unstable&&!report.counts.errors&&!report.issues.some(i=>i.severity===1))return {...base,unchanged:true,issues:total};
+    const counts=Object.fromEntries(Object.entries(report.counts).filter(([k,v])=>v||['src','pdf','planned'].includes(k)));
+    const top=formatReceipt(report).top.slice(0,3);
+    return {...base,counts,top,overflow:total-top.length};
+  }
   if (full) {
     const { _baselineSnapshot, ...pub } = report;
     return pub;
@@ -584,6 +595,8 @@ function parseArgs(argv) {
     else if (a === '--baseline' && argv[i + 1]) opts.baseline = argv[++i];
     else if (a === '--save-baseline' && argv[i + 1]) opts.saveBaseline = argv[++i];
     else if (a === '--include-dir' && argv[i + 1]) opts.includeDirs.push(...argv[++i].split(',').map((s) => s.trim()).filter(Boolean));
+    else if (a === '--brief') opts.brief=true;
+    else if (a === '--since' && argv[i + 1]) opts.since=argv[++i];
     else if (a === '--full') opts.full = true;
     else if (a === '--detail' && argv[i + 1]) opts.detail = Number(argv[++i]);
     else if (a === '--limit' && argv[i + 1]) opts.limit = Number(argv[++i]);
@@ -600,13 +613,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     const manifest = opts.manifest ? JSON.parse(fs.readFileSync(path.resolve(opts.manifest), 'utf8').replace(/^\uFEFF/, '')) : null;
     const baseline = opts.baseline ? JSON.parse(fs.readFileSync(path.resolve(opts.baseline), 'utf8').replace(/^\uFEFF/, '')) : null;
     const report = evaluateCourseCheck(opts.root, { manifest, baseline, includeDirs: opts.includeDirs });
+    const receipt = formatReceipt(report, opts);
     if (opts.saveBaseline) {
       const dst = path.resolve(opts.saveBaseline);
       if (!dst.toLowerCase().endsWith('.json')) throw new Error('invalid_baseline_path');
       fs.writeFileSync(dst, JSON.stringify(report._baselineSnapshot, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     }
-    const out = formatReceipt(report, { full: opts.full, detail: opts.detail, limit: opts.limit });
-    console.log(JSON.stringify(out));
+    console.log(JSON.stringify(receipt));
     if (!report.ok) process.exitCode = 2;
   } catch (err) {
     const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'course_check_failed';

@@ -2,12 +2,14 @@
 $ErrorActionPreference = 'Continue'
 function Protect-Text([string]$Text) {
     if (-not $Redact -or -not $Text) { return $Text }
-    $s = $Text
-    $s = [regex]::Replace($s, '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', '<email>')
-    $s = [regex]::Replace($s, '[A-Za-z]:\\(?:Users|Windows|Program Files|AppData)[^\s"'',;)]*', '<path>')
-    $s = [regex]::Replace($s, '/(?:Users|home)/[^\s"'',;)]*', '<path>')
-    $s = [regex]::Replace($s, '(?:ghp_[A-Za-z0-9]{12,}|sk-[A-Za-z0-9]{12,}|AIza[A-Za-z0-9_-]{12,})', '<secret>')
-    return $s
+    # 仅输出固定分类、错误码、敏感信息类别，避免回显任意日志正文。
+    $kind = [regex]::Match($Text, '(?i)error|exception|traceback|failed').Value.ToLowerInvariant()
+    $code = [regex]::Match($Text, '(?i)\b0x[0-9a-f]{8}\b').Value
+    $parts = @($kind)
+    if ($code) { $parts += $code }
+    if ($Text -match '(?:[a-z]:[\\/]|\\\\|/(?:home|users)/)') { $parts += '<path>' }
+    if ($Text -match '@') { $parts += '<email>' }
+    return ($parts -join ' ')
 }
 $tools = foreach ($name in 'python', 'py', 'pip', 'node', 'pwsh') {
     $cmd = Get-Command $name -ErrorAction SilentlyContinue
@@ -26,7 +28,7 @@ try {
     if ($Redact) {
         $status = 'unknown'
         $msg = [string]$_.Exception.Message
-        $eventReason = if ($msg -match 'denied|unauthorized|privilege|权限|拒绝') { 'access_denied' } else { 'event_read_failed' }
+        $eventReason = if ($_.Exception -is [System.UnauthorizedAccessException] -or $_.CategoryInfo.Category -eq 'PermissionDenied' -or $msg -match 'denied|unauthorized|privilege|权限|拒绝') { 'access_denied' } else { 'event_read_failed' }
     } else {
         $status = $_.Exception.Message
     }

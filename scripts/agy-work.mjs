@@ -95,6 +95,15 @@ async function dispatch(argv) {
   }
   if (group === 'task' && ['checkpoint','pickup','expand','claim','release'].includes(action)) {
     const { continuity } = await import('./work/continuity.mjs');
+    if(payload.observeJobs&&['pickup','expand','claim'].includes(action)){
+      try{
+        const base=fs.existsSync(new URL('../gemlatch-web/relay-account.mjs',import.meta.url))
+          ? '../gemlatch-web/' : '../skills/gemlatch-web/scripts/';
+        const {resolveTrustedAccountHash}=await import(base+'relay-account.mjs');
+        const {resolveDefaultJobsDir}=await import(base+'handoff.mjs');
+        opts.jobSource={jobsDir:resolveDefaultJobsDir('',payload.workspace),accountHash:resolveTrustedAccountHash().accountHash};
+      }catch{ /* 无法确认账号或路径时保留 unknown */ }
+    }
     return continuity(action, payload, opts);
   }
   if (group === 'task') return handleTaskCommand(action, payload, opts);
