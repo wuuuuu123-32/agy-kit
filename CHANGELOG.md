@@ -1,5 +1,15 @@
 # 更新日志
 
+## v1.9.5 (2026-12-28)
+
+- **自主验证闭环技能 `skills/autonomous-verify-loop/`（v2.1.0）**：
+  - 沉淀五层约束协议、7 大高频场景 `Feature Map`、绿/黄/红三区人工决策边界与轻量 `Eval Playbook`。
+  - 新增结构化验证回执模块 `scripts/receipts.mjs`（按 `checker | canonicalTarget | policyDigest` 隔离键存储，采用 64 KiB 分块流式全量 SHA-256、外部依赖哈希、`startedAtMs` 防并发覆盖与 `nudgedRunIds` 防跨任务串扰）。
+  - 新增 fail-closed 机械校验 CLI `scripts/auto-verify.mjs`（统一退出码 `0=passed / 1=failed / 2=env_error`）：覆盖 `study`（PyMuPDF 真实页树解析、`--manifest` 清单反向核对、同路径基线拦截、禁用正文内联豁免仅认外部策略、硬门禁与软线索分离）、`ship <preflight|verify-install|verify-remote>` 三阶段发布验收、`audio`（`ffmpeg -xerror` 完整解码 + `sleep/lecture` 分档 + 真实 SRT/VTT 字幕解析）、`pc-migrate`（只读快捷方式目标/工作目录/参数盘符 + UNC/无权限 `unknown_access` + `--since` / 快照 diff）、`hygiene`（委托 `agy-health.mjs`，中性汇报 0 轮子会话）及 `register` / `clear-task`。
+- **回合收口门禁插件 `plugins/quality-gate/`（v2.1.0）**：
+  - 仅挂 `Stop` 钩子（零热路径耗时，中位延迟 ~76 ms），完全基于结构化回执工作，零转录字符串正则、零 Git 推送越权；每条失败/漂移 `runId` 全会话最多提醒 1 次，遇 `USER_CANCELED`、`continuationActive=true`、`exit 2` 环境异常及 `token-guard >= 210K` 自动礼让；支持 `AGY_QUALITY_GATE_MODE=observe` 与 `AGY_QUALITY_GATE_DISABLE=1`。
+- **安装器与回归测试**：`install.ps1`（`core`/`full`）同步安装与校验 `autonomous-verify-loop`、`full` 纳入第 9 个插件 `quality-gate`；新增 `tests/autonomous-verify.mjs` 与 `tests/quality-gate.mjs`（20 项对抗与 E2E 测试）并接入 `tests/check.ps1` 与 `scripts/agy-regress.mjs`。
+
 ## v1.7.0
 
 - 持续接力支持按新单恢复。显式启用 AGY_RELAY_RESTART=idle 后，确认任务意外退出且用户空闲时尝试一次恢复。手动 STOP 优先，原单保留供复核。见 [启用与验收](NATIVE-RELAY-v1.7.md)。

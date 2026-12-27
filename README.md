@@ -84,7 +84,7 @@ v1.6.0 演进中（P0–P3 已完成并验证，P4–P5 待评估），见 [GemL
 
 开发者先读 [AGENTS.md](AGENTS.md)。升级前查看 [验收记录](ACCEPTANCE.md)。
 
-- **安装档位**：默认全量安装（8 个插件 + `gemlatch-web` 技能 + `~/.gemini/config/scripts/` 辅助脚本与 `scripts/bench/` 审计脚本）；轻量安装用 `& .\install.ps1 -Profile core` 仅装 `token-guard`、`scripts/` 与网页技能。可用 `-SkipMailboxNotify` 跳过本次安装通知插件，已安装的副本会保留。五个 MCP 依赖 `plugins/mcp-frames.mjs`，请通过安装器更新。已有 `GEMINI.md` 不会被覆盖，请手工合并 [全局规则模板](rules/GEMINI.example.md)。
+- **安装档位**：默认全量安装（9 个插件 + `gemlatch-web` / `agy-workflow` / `autonomous-verify-loop` 技能 + `~/.gemini/config/scripts/` 辅助脚本与 `scripts/bench/` 审计脚本）；轻量安装用 `& .\install.ps1 -Profile core` 仅装 `token-guard`、三个公共技能与 `scripts/`。可用 `-SkipMailboxNotify` 跳过本次安装通知插件，已安装的副本会保留。五个 MCP 依赖 `plugins/mcp-frames.mjs`，请通过安装器更新。已有 `GEMINI.md` 不会被覆盖，请手工合并 [全局规则模板](rules/GEMINI.example.md)。
 - **GemLatch 网页派单**：详见 [调用手册](gemlatch-web/skill/SKILL.md)。请在当前 PowerShell 进程中以 `&` 调用并传数组（勿通过 `powershell -File` 跨进程传数组）。首次验证加 `-KeepChat`；正文默认需达 `-MinChars 1000` 并校验本轮 `AGY_END` 标识。失败或提取失败（退出码 `22`）时保留原文件与网页会话，可用 `-RecoverFromReport <report_json>` 仅重提取不重派；仅报告模式（无 `-OutFile`）不清理会话；覆盖已有文件会保留 `.bak` 备份。
 - **增量截图 QA**：先执行 `node scripts/page-qa.mjs build/pages reset`（清空旧截图），渲染后运行 `node scripts/page-qa.mjs build/pages scan --expected <页数>`。只将 `pending` 页交给 Flash 检查，Flash 只需回传通过的页码，随后运行 `node scripts/page-qa.mjs build/pages approve --scan <scan_id> <页码...>`（升级后请先重新扫描）。文件变更、空图或疑似空白页（`<4KB`）都会保持未通过；切换验收标准可用 `--rubric <版本>`。
 - **Windows 初诊与交接**：初诊运行 `powershell -ExecutionPolicy Bypass -File .\scripts\diagnose.ps1 -Hours 6`（可选 `-LogFile` 读取尾部错误摘要，分享前留意脱敏）；长任务阶段切换参考 [HANDOFF 模板](scripts/HANDOFF.md)。
@@ -107,11 +107,12 @@ v1.6.0 演进中（P0–P3 已完成并验证，P4–P5 待评估），见 [GemL
 | **`token-guard` 插件** | `PreInvocation` 增量扫描 `transcript.jsonl`，在跨过阈值或大上下文长间隔静默恢复时注入 0-Token `/compact` 预警 | 随 `install.ps1` 自动安装至 `~/.gemini/config/plugins/token-guard/` |
 | **`scripts/bench/`** | 离线只读审计本机日志的 Token/冷重算、端到端模型/工具耗时及 hook 微基准 | 随 `install.ps1` 安装至 `~/.gemini/config/scripts/bench/` |
 
-### 3. `plugins/` — 8 个 Antigravity 适配插件
+### 3. `plugins/` — 9 个 Antigravity 适配插件
 
 | 插件 | 类型 | 说明 | 原仓库 / `agy` 分支 |
 |---|---|---|---|
 | `token-guard` | Hooks | 基于 `transcript.jsonl` 增量统计的 0-Token `120K/160K/220K`、阶段 `≥1M` 缓存与长间隔静默 `/compact` 预警 | 本仓库原生 |
+| `quality-gate` | Hooks | `Stop` 回合收口门禁（v2.1）：仅消费 `autonomous-verify-loop/scripts/receipts.mjs` 结构化回执，核查未通过项、已登记零回执任务与验后文件/依赖漂移；零转录正则、零 Git 推送越权、每条失败 `runId` 全会话最多提醒 1 次，支持 `AGY_QUALITY_GATE_MODE=observe` 与 `AGY_QUALITY_GATE_DISABLE=1` | 本仓库原生 |
 | `open-artifacts` | MCP App + Hook + Rule | 产物文件夹侧边栏可视化面板 + 写入追踪 + 一键资源管理器打开 + 固定中文标题锁定/改名/一键恢复（v1.4.0） | [dsh-open-artifacts (`agy`)](https://github.com/wuuuuu123-32/dsh-open-artifacts/tree/agy) |
 | `mailbox-notify` | Hooks + Worker | 任务完成 / 出错 / 长时间等待回答自动发邮件或 ntfy 提醒，独立后台 worker 不卡主进程 | [dsh-mailbox-notify (`agy`)](https://github.com/wuuuuu123-32/dsh-mailbox-notify/tree/agy) |
 | `tandem-codex` | MCP + Skill | 按需桥接 `dsh-tandem`（Codex 并发派单、GPT 盲审会审、机械验收闭环） | [dsh-tandem (`agy`)](https://github.com/wuuuuu123-32/dsh-tandem/tree/agy) |

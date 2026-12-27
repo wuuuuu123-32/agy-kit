@@ -1,0 +1,6 @@
+{
+  "name": "quality-gate",
+  "displayName": "自主交付质量门禁（Stop Hook v2.1）",
+  "version": "2.1.0",
+  "description": "仅在回合结束（Stop）时基于结构化验证回执（receipts.mjs，绑定 target + policyDigest + full inputDigest）核查未通过项、已登记零回执任务或验后文件/依赖漂移；零转录正则、零 Git 推送越权、每条失败 runId 全会话最多提醒 1 次，遇 exit 2 环境异常与 token-guard >= 210K 自动礼让，支持 AGY_QUALITY_GATE_MODE=observe 与 AGY_QUALITY_GATE_DISABLE=1。"
+}

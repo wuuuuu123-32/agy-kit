@@ -19,11 +19,17 @@ foreach ($p in 'core', 'full') {
         Assert-True (Test-Path "$d/$p/scripts/work/$wf") "missing work script $wf in $p"
     }
     Assert-True (Test-Path "$d/$p/skills/agy-workflow/SKILL.md") "missing agy-workflow skill in $p"
+    foreach ($avf in 'SKILL.md', 'scripts/auto-verify.mjs', 'scripts/receipts.mjs', 'references/feature-maps.md', 'references/human-boundary.md', 'references/eval-playbook.md') {
+        Assert-True (Test-Path "$d/$p/skills/autonomous-verify-loop/$avf") "missing autonomous-verify-loop $avf in $p"
+    }
     foreach ($bf in 'agy-pairs.mjs', 'agy-delivery.mjs', 'agy-dashboard.cjs', 'agy-audit.cjs', 'agy-speed.cjs', 'agy-hook-bench.cjs') {
         Assert-True (Test-Path "$d/$p/scripts/bench/$bf") "missing bench script $bf in $p"
     }
-    $expected = if ($p -eq 'core') { 1 } else { 8 }
+    $expected = if ($p -eq 'core') { 1 } else { 9 }
     Assert-True (@(Get-ChildItem "$d/$p/plugins" -Directory).Count -eq $expected) "plugin count mismatch for $p"
+    if ($p -eq 'full') {
+        Assert-True (Test-Path "$d/$p/plugins/quality-gate/scripts/hook.mjs") "missing quality-gate hook in $p"
+    }
 }
 & ./install.ps1 -TargetRoot "$d/selected" -Plugins @('personal-memory','mailbox-notify') -SkipMailboxNotify 6>$null
 Assert-True (Test-Path "$d/selected/plugins/personal-memory/scripts/mcp-server.mjs") 'missing selected plugin'
@@ -300,3 +306,6 @@ if ($LASTEXITCODE) { throw 'memory-and-quota tests failed' }
 
 node --test tests/evolution-and-control-center.mjs
 if ($LASTEXITCODE) { throw 'evolution-and-control-center tests failed' }
+
+node --test tests/autonomous-verify.mjs tests/quality-gate.mjs
+if ($LASTEXITCODE) { throw 'autonomous-verify / quality-gate tests failed' }

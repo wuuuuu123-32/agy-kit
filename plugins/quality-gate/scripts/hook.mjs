@@ -1,0 +1,190 @@
+/**
+ * quality-gate Stop Hook (v2.1.0) — Policy-Aware, Receipt-Driven, Per-Run Bounded Nudge
+ *
+ * - ZERO transcript string regex scanning.
+ * - ZERO Git push auto-continuation.
+ * - Resolves receipts.mjs relative to current install root first (relocatable across -TargetRoot / repo / ~/.gemini/config).
+ * - Checks registered requiredChecks, corrupt receipts, unresolved failed receipts, and post-verification target/dependency drift.
+ * - Persists nudgedRunIds (max 1 nudge per runId across session), yields on USER_CANCELED / continuationActive / exit 2 / token-guard >= 210K.
+ */
+
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const TOKEN_GUARD_YIELD_THRESHOLD = 210000;
+
+function resolveReceiptsModule() {
+  const candidates = [
+    process.env.AGY_VERIFY_RECEIPTS_MODULE,
+    path.resolve(__dirname, '../../../skills/autonomous-verify-loop/scripts/receipts.mjs'),
+    path.join(os.homedir(), '.gemini', 'config', 'skills', 'autonomous-verify-loop', 'scripts', 'receipts.mjs'),
+  ].filter(Boolean);
+  return candidates.find(p => fs.existsSync(p)) || null;
+}
+
+function readStdin() {
+  return new Promise((resolve) => {
+    let data = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', chunk => { data += chunk; });
+    process.stdin.on('end', () => resolve(data));
+    process.stdin.on('error', () => resolve(''));
+  });
+}
+
+function isTokenGuardNearCeiling(payload, existsSync = fs.existsSync, readFileSync = fs.readFileSync) {
+  if (!payload?.artifactDirectoryPath || !payload?.conversationId) return false;
+  try {
+    const convHash = createHash('sha256').update(String(payload.conversationId)).digest('hex').slice(0, 8);
+    const stateFile = path.join(payload.artifactDirectoryPath, 'scratch', `.token_guard_v2_${convHash}.json`);
+    if (!existsSync(stateFile)) return false;
+    const st = JSON.parse(readFileSync(stateFile, 'utf8'));
+    return Number(st?.total || 0) >= TOKEN_GUARD_YIELD_THRESHOLD;
+  } catch {
+    return false;
+  }
+}
+
+export function evaluateStopPayload(payload, deps = {}) {
+  if (process.env.AGY_QUALITY_GATE_DISABLE === '1') return {};
+  if (!payload || payload.hookEventName !== 'Stop') return {};
+  if (payload.continuationActive === true) return {};
+  if (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') return {};
+  if (isTokenGuardNearCeiling(payload, deps.existsSync, deps.readFileSync)) return {};
+
+  const convId = payload.conversationId;
+  if (!convId || !deps.loadState || !deps.computeDigest || !deps.computeDepsDigest) return {};
+
+  const state = deps.loadState(convId, { receiptDir: deps.receiptDir });
+  const { receipts, requiredChecks, nudgedRunIds, corruptFiles } = state;
+
+  const CHECKABLE_PREFIXES = ['study', 'ship:', 'audio'];
+  const unresolvedFailures = [];
+  const staleTargets = [];
+  const missingRequired = [];
+  const budgetWarnings = [];
+  const toMarkNudged = [];
+
+  if (corruptFiles.length && !nudgedRunIds.has(`corrupt:${corruptFiles.join(',')}`)) {
+    const k = `corrupt:${corruptFiles.join(',')}`;
+    unresolvedFailures.push(`回执存储异常（${corruptFiles.join('；')}），不得宣称已通过`);
+    toMarkNudged.push(k);
+  }
+
+  const normP = (p) => (process.platform === 'win32' ? String(p || '').toLowerCase() : String(p || ''));
+  for (const req of requiredChecks) {
+    const matched = receipts.find(r =>
+      r.checker === req.checker &&
+      normP(r.target) === normP(req.target) &&
+      (!req.policyDigest || r.policyDigest === req.policyDigest)
+    );
+    if (!matched) {
+      const k = `missing:${req.taskId}:${req.checker}:${normP(req.target)}`;
+      if (!nudgedRunIds.has(k)) {
+        missingRequired.push(`${req.checker} @ ${req.target}（任务 ${req.taskId} 已登记必需验收但尚未运行）`);
+        toMarkNudged.push(k);
+      }
+    }
+  }
+
+  for (const r of receipts) {
+    if (!r || !r.checker || !r.target) continue;
+    if (!CHECKABLE_PREFIXES.some(p => r.checker === p || r.checker.startsWith(p))) continue;
+    if (r.status === 'env_error' || r.exitCode === 2) continue;
+
+    const runKey = r.runId || r.receiptKey;
+    if (r.status === 'failed' || r.exitCode === 1) {
+      if (nudgedRunIds.has(`fail:${runKey}`)) continue;
+      const topErrs = (r.hardFailures || []).slice(0, 2).map(e => `[${e.code}] ${e.message}`).join('；');
+      unresolvedFailures.push(`${r.checker} @ ${r.target}${topErrs ? `（${topErrs}）` : ''}`);
+      toMarkNudged.push(`fail:${runKey}`);
+      continue;
+    }
+
+    if (r.status === 'passed' && r.exitCode === 0) {
+      const live = deps.computeDigest(r.target, {
+        receiptDir: deps.receiptDir,
+        timeBudgetMs: deps.timeBudgetMs ?? 350,
+        maxFiles: deps.maxFiles ?? 2000,
+      });
+      if (live.status === 'budget_exceeded') {
+        const bk = `budget:${runKey}`;
+        if (!nudgedRunIds.has(bk)) {
+          budgetWarnings.push(`${r.checker} @ ${r.target}（${live.reason}，无法快速确认未变更）`);
+          toMarkNudged.push(bk);
+        }
+        continue;
+      }
+      if (live.exists && r.inputDigest && live.digest !== r.inputDigest) {
+        const sk = `stale:${runKey}:${live.digest}`;
+        if (!nudgedRunIds.has(sk)) {
+          staleTargets.push(`${r.checker} @ ${r.target}（产物内容已变）`);
+          toMarkNudged.push(sk);
+        }
+        continue;
+      }
+      if (Array.isArray(r.dependencyFiles) && r.dependencyFiles.length && r.dependencyDigest) {
+        const liveDep = deps.computeDepsDigest(r.dependencyFiles, {
+          receiptDir: deps.receiptDir,
+          timeBudgetMs: deps.timeBudgetMs ?? 200,
+        });
+        if (liveDep.status === 'ok' && liveDep.digest !== r.dependencyDigest) {
+          const dk = `depstale:${runKey}:${liveDep.digest}`;
+          if (!nudgedRunIds.has(dk)) {
+            staleTargets.push(`${r.checker} @ ${r.target}（外部依赖文件已变）`);
+            toMarkNudged.push(dk);
+          }
+        }
+      }
+    }
+  }
+
+  const parts = [];
+  if (missingRequired.length) parts.push(`已登记但尚未验证：${missingRequired.join(' | ')}。`);
+  if (unresolvedFailures.length) parts.push(`校验未通过：${unresolvedFailures.join(' | ')}。`);
+  if (staleTargets.length) parts.push(`验后文件/依赖已变化，原回执失效：${staleTargets.join(' | ')}。`);
+  if (budgetWarnings.length) parts.push(`目标过大无法即时确认未变：${budgetWarnings.join(' | ')}（请确认最新校验）。`);
+
+  if (!parts.length) return {};
+
+  if (deps.markNudged) {
+    for (const k of toMarkNudged) {
+      try { deps.markNudged(convId, k, { receiptDir: deps.receiptDir }); } catch {}
+    }
+  }
+
+  const mode = deps.mode || process.env.AGY_QUALITY_GATE_MODE || 'enforce';
+  if (mode === 'observe') return {};
+
+  return {
+    decision: 'continue',
+    reason: `[quality-gate v2.1 回执核验] ${parts.join(' ')}请修复并重跑对应 auto-verify.mjs，或向用户如实汇报未通过/未验证状态。`,
+  };
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+if (isMain) {
+  const receiptsModPath = resolveReceiptsModule();
+  Promise.all([
+    readStdin(),
+    receiptsModPath ? import(pathToFileURL(receiptsModPath).href) : Promise.resolve(null),
+  ]).then(([raw, mod]) => {
+    try {
+      const payload = raw.trim() ? JSON.parse(raw) : {};
+      if (!mod) { process.stdout.write('{}'); return; }
+      const out = evaluateStopPayload(payload, {
+        loadState: mod.loadConversationState,
+        computeDigest: mod.computeTargetDigest,
+        computeDepsDigest: mod.computeDependenciesDigest,
+        markNudged: mod.markRunNudged,
+      });
+      process.stdout.write(JSON.stringify(out));
+    } catch {
+      process.stdout.write('{}');
+    }
+  });
+}

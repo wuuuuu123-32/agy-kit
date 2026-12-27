@@ -407,6 +407,20 @@ if (Test-Path -LiteralPath $wfSkillSrc -PathType Leaf) {
     }
 }
 
+# 安装自主验证闭环 Skill（autonomous-verify-loop：结构化回执 + fail-closed 机械校验）
+$avSkillSrcDir = Join-Path $repoRoot "skills\autonomous-verify-loop"
+if (Test-Path -LiteralPath $avSkillSrcDir -PathType Container) {
+    $avSkillDstDir = Join-Path $skillsDst "autonomous-verify-loop"
+    Get-ChildItem -LiteralPath $avSkillSrcDir -Recurse -File | Sort-Object FullName | ForEach-Object {
+        $rel = $_.FullName.Substring($avSkillSrcDir.Length + 1)
+        if ($_.Name -like 'test-*.mjs' -or $_.Name -like '*.bak*') { return }
+        Copy-ManagedFile -Src $_.FullName -Dst (Join-Path $avSkillDstDir $rel) -RelKey ("skills/autonomous-verify-loop/" + ($rel -replace '\\', '/'))
+    }
+    if (-not $DryRun) {
+        Write-Host "[autonomous-verify-loop] Installed skill & scripts -> $avSkillDstDir" -ForegroundColor Green
+    }
+}
+
 # 清理已移出公共仓库的旧个人模块（仅移除原受管清单内登记的 study.mjs / case.mjs，不动用户数据）
 if (-not $DryRun) {
     foreach ($retiredRel in @("scripts/work/study.mjs", "scripts/work/case.mjs")) {
@@ -544,6 +558,12 @@ if (-not $SkipGemlatch) {
 $wfSkillCheck = Join-Path $repoRoot "skills\agy-workflow\SKILL.md"
 if (Test-Path -LiteralPath $wfSkillCheck -PathType Leaf) {
     $requiredChecks.Add((Join-Path $skillsDst "agy-workflow\SKILL.md"))
+}
+$avSkillCheckDir = Join-Path $repoRoot "skills\autonomous-verify-loop"
+if (Test-Path -LiteralPath $avSkillCheckDir -PathType Container) {
+    foreach ($avf in @("SKILL.md", "scripts\auto-verify.mjs", "scripts\receipts.mjs", "references\feature-maps.md", "references\human-boundary.md", "references\eval-playbook.md")) {
+        $requiredChecks.Add((Join-Path $skillsDst ("autonomous-verify-loop\" + $avf)))
+    }
 }
 foreach ($pName in $installedPlugins) {
     $requiredChecks.Add((Join-Path $pluginsDst ($pName + "\plugin.json")))

@@ -7,11 +7,17 @@ const groups=[
   ['course-check',['--test','tests/course-check.mjs','tests/p1-acceptance.mjs','tests/p1-contracts.mjs']],
   ['agy-map',['tests/agy-map.mjs','scripts/agy-map.mjs']],
   ['agy-brief',['tests/brief.mjs','scripts/agy-brief.mjs']],
+  ['autonomous-verify',['--test','tests/autonomous-verify.mjs','tests/quality-gate.mjs']],
 ];
 const routes=new Map([
   ['scripts/course-check.mjs',0],['scripts/diagnose.ps1',0],['tests/course-check.mjs',0],
   ['scripts/agy-map.mjs',1],['tests/agy-map.mjs',1],
   ['scripts/agy-brief.mjs',2],['tests/brief.mjs',2],
+  ['skills/autonomous-verify-loop/scripts/auto-verify.mjs',3],
+  ['skills/autonomous-verify-loop/scripts/receipts.mjs',3],
+  ['plugins/quality-gate/scripts/hook.mjs',3],
+  ['tests/autonomous-verify.mjs',3],
+  ['tests/quality-gate.mjs',3],
 ]);
 const full=['powershell.exe','pwsh.exe'].map(shell=>[shell,'-NoProfile','-ExecutionPolicy','Bypass','-File','tests/check.ps1']);
 export function plan(files,release=false){
