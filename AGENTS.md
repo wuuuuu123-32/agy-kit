@@ -21,7 +21,7 @@
 
 | 模块/路径 | 说明 | 关键入口与备注 |
 |---|---|---|
-| `plugins/token-guard` | 本仓库原生 Hook | 仅挂 `PreInvocation`，增量读取 transcript 尾部，提示上下文阈值与静默间隔 |
+| `plugins/token-guard` | 本仓库原生 Hook | `PreInvocation` 增量提醒上下文；`Stop` 有界读取尾部，仅留交付定位，不触发续轮 |
 | `plugins/desktop-control` | 本仓库原生 MCP+Skill | `scripts/mcp-server.mjs` + `helper-client.mjs` + `win32-helper.ps1`（PS 5.1 按需常驻，空闲 90s 回收） |
 | `plugins/personal-memory` | 本仓库原生 MCP+Skill | 读写插件内 `notes/`，只读 `~/.mnemon/`；UUID 独占防同名覆盖，中文子串匹配 |
 | `plugins/personal-skills` | 本仓库原生 Rule+同步 | `rules/AGENTS.md` + `sync-skills.mjs` |

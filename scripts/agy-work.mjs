@@ -38,7 +38,7 @@ function readStdinJsonSync(explicitStdin) {
     if (!raw) return {};
     return JSON.parse(raw);
   } catch (err) {
-    throw new Error(`无效的标准输入 JSON: ${err?.message || err}`);
+    throw new Error('无效的标准输入 JSON');
   }
 }
 
@@ -92,6 +92,10 @@ async function dispatch(argv) {
   if (group === 'proposal') {
     const { handleProposalCommand } = await import('./work/proposals.mjs');
     return handleProposalCommand(action, payload, opts);
+  }
+  if (group === 'task' && ['checkpoint','pickup','expand','claim','release'].includes(action)) {
+    const { continuity } = await import('./work/continuity.mjs');
+    return continuity(action, payload, opts);
   }
   if (group === 'task') return handleTaskCommand(action, payload, opts);
   if (group === 'prefs') return handlePrefsCommand(action, payload, opts);

@@ -24,7 +24,7 @@ function makeTaskId(prefix = 'T') {
   return `${prefix}-${randomUUID().slice(0, 8)}`;
 }
 
-function detectWorkspaceMeta(rawPath = '', explicitKey = '') {
+export function detectWorkspaceMeta(rawPath = '', explicitKey = '') {
   if (!rawPath && explicitKey) {
     return {
       workspaceKey: String(explicitKey),
@@ -78,7 +78,7 @@ function detectWorkspaceMeta(rawPath = '', explicitKey = '') {
   };
 }
 
-function hydrateTask(db, row) {
+export function hydrateTask(db, row) {
   if (!row) return null;
   const evidence = db.prepare('SELECT ref, digest, meta_json, updated_at FROM task_evidence WHERE task_id = ? ORDER BY ref')
     .all(row.task_id)
@@ -179,7 +179,7 @@ function saveOperation(db, input, taskId, action, result) {
     .run(String(input.operationId), taskId, action, JSON.stringify(stored), nowMs());
 }
 
-function upsertEvidence(db, taskId, items = []) {
+export function upsertEvidence(db, taskId, items = []) {
   const ts = nowMs();
   const stmt = db.prepare(`
     INSERT INTO task_evidence (task_id, ref, digest, meta_json, updated_at)
@@ -195,7 +195,7 @@ function upsertEvidence(db, taskId, items = []) {
   }
 }
 
-function upsertJobRefs(db, taskId, items = []) {
+export function upsertJobRefs(db, taskId, items = []) {
   const ts = nowMs();
   const stmt = db.prepare(`
     INSERT INTO task_job_refs (task_id, backend, job_id, request_id, state, last_seen, payload_json, updated_at)

@@ -47,6 +47,10 @@ node scripts/agy-map.mjs publishRelay restartReason
 
 见 [技术方案与验收](MODEL-QUIET-v1.7.md)。单路网页启用 Helium / Neon 自动选模，独立核对 High。桌面任务模式不显示思考等级，仅核验模型。桌面允许选择 isolated，在单独的 Win32 桌面内驱动 Gemini。普通桌面已有 Gemini 时不会强制退出或抢占。
 
+### 在新聊天继续项目
+
+回到同一项目，新开对话说“继续上次的工作”，只想了解进度就说“上次做到哪了”。多项未完时点名任务。使用全局规则受管段和 agy-workflow 技能时，代理会按规则在重要节点调用 task checkpoint，恢复时先用 task pickup 只读查找。没有进度记录时定位旧交付或查项目材料，不能保证还原未曾落盘的要求。见[接续用法和限制](CONTINUITY.md)。
+
 ### 桌面静默交接
 
 [更新方案](UPDATE-PLAN-v1.7.0.md) · [验收流程](ACCEPTANCE-v1.7.0.md)。旧命令默认 web。以下命令在仓库根目录运行，仅用无敏感内容的合成任务。专用目录应为空且独立于工程。首次在 Gemini 任务模式手工连接该目录。
@@ -88,7 +92,7 @@ v1.6.0 演进中（P0–P3 已完成并验证，P4–P5 待评估），见 [GemL
   - 省额与冷重算审计：`node scripts/bench/agy-audit.cjs [from] [until] [--since <YYYY-MM-DD|ISO>]`
   - 端到端速度复核：`node scripts/bench/agy-speed.cjs [start] [until] [--since <YYYY-MM-DD|ISO>]`（仅在 `qc.mismatch == 0` 时采信）
   - 钩子耗时与行为验证：`node scripts/bench/agy-hook-bench.cjs [--hook <path>]`
-- **`token-guard` v2.2** 仅注册 PreInvocation。在 120K、160K、220K、阶段缓存读取累计 1M（当前至少 80K）或 120K 后静默十分钟时结合最近四轮给出建议，不自动压缩或换模型。阶段回落重置，无变化跳过写盘。见[上下文与分组选模](MODEL-QUIET-v1.7.md#上下文与分组选模)。
+- **`token-guard`** 注册 PreInvocation 和 Stop。后者仅为单工作区主会话中有写文件记录的回复留本地定位，不存正文，不发起续轮。在 120K、160K、220K、阶段缓存读取累计 1M（当前至少 80K）或 120K 后静默十分钟时结合最近四轮给出建议，不自动压缩或换模型。阶段回落重置，无变化跳过写盘。见[上下文与分组选模](MODEL-QUIET-v1.7.md#上下文与分组选模)。
 - **回归测试**：在 Windows PowerShell 5.1 或 PowerShell 7 下运行 `powershell -NoProfile -ExecutionPolicy Bypass -File tests/check.ps1`。
 
 ### 2. 本地省 Token 工具栈与按需调度（`v1.1.0` 起）

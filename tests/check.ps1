@@ -292,7 +292,7 @@ if ($LASTEXITCODE) { throw 'model policy tests failed' }
 node --test tests/codex-bridge.mjs
 if ($LASTEXITCODE) { throw 'codex-bridge tests failed' }
 
-node --test tests/seven-upgrades.mjs tests/work-foundation.mjs
+node --test tests/seven-upgrades.mjs tests/work-foundation.mjs tests/continuity.mjs
 if ($LASTEXITCODE) { throw 'seven-upgrades tests failed' }
 
 node --test tests/memory-and-quota.mjs

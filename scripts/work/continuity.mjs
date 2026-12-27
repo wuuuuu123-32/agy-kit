@@ -1,0 +1,192 @@
+// 短进度与只读接续。复用任务库，外部工作一律只返回记录。
+import fs from 'node:fs';
+import path from 'node:path';
+import {randomUUID,createHash} from 'node:crypto';
+import {withReadOnlyWorkDb,withWorkDb} from './db.mjs';
+import {detectWorkspaceMeta,hydrateTask,upsertEvidence,upsertJobRefs} from './tasks.mjs';
+import {observeFile} from './evidence.mjs';
+import {redactText,envelope,isModuleEnabled} from './redact.mjs';
+
+const ok=data=>envelope({data});
+const fail=(code,data=null)=>envelope({ok:false,code,data});
+const check=(b,code='INVALID_INPUT')=>{if(!b)throw Object.assign(Error(),{reason:code});};
+const bytes=x=>Buffer.byteLength(JSON.stringify(x));
+const hash=x=>createHash('sha256').update(x).digest('hex');
+const id=x=>typeof x==='string'&&/^[a-zA-Z0-9_-]{1,96}$/.test(x);
+const clean=(s,n=160)=>{
+  check(typeof s==='string'&&s.trim()&&s.length<=n&&!/[\x00-\x1f]/.test(s));
+  return redactText(s.trim());
+};
+const lines=a=>{check(Array.isArray(a)&&a.length<=12);return a.map(x=>clean(x,100));};
+const closed=s=>['done','cancelled'].includes(s);
+const stamp=root=>{const s=fs.statSync(root);check(s.isDirectory());return hash([s.dev,s.ino,s.birthtimeMs].join('|'));};
+const meta=(db,k)=>db.prepare('SELECT value FROM meta WHERE key=?').get(k)?.value;
+const put=(db,k,v)=>db.prepare('INSERT OR REPLACE INTO meta(key,value,updated_at) VALUES(?,?,?)').run(k,v,Date.now());
+const scope=(db,ws,taskId)=>db.prepare('SELECT * FROM tasks WHERE workspace_key=? AND task_id=?').get(ws.workspaceKey,taskId);
+const marker=(ws,branch)=>'last:'+ws.workspaceKey+':'+hash(branch||'');
+function sameBranch(row,ws){
+  return !!row.is_git===ws.isGit && (row.git_branch||null)===(ws.gitBranch||null);
+}
+function refOk(ref){
+  return typeof ref==='string'&&ref.length<=320&&ref===redactText(ref)&&!path.isAbsolute(ref)&&
+    !/[:\x00-\x1f]/.test(ref)&&ref.split(/[\\/]/).every(x=>x&&!/^(?:\.{1,2}|\.git|\.env.*|notes|secret\.key|skills-map\.json|config\.json)$/i.test(x));
+}
+function observe(root,ref){
+  if(!refOk(ref))return {status:'unknown'};
+  try{
+    const file=path.resolve(root,ref);
+    const real=fs.realpathSync(file);
+    if(path.relative(root,real).startsWith('..')||path.isAbsolute(path.relative(root,real))||fs.statSync(real).size>33554432)return {status:'unknown'};
+  }catch(e){return {status:e.code==='ENOENT'?'missing':'unknown'};}
+  return observeFile(root,ref);
+}
+function review(t,ws){
+  const problems=[],counts={same:0,changed:0,unknown:0,missing:0};
+  for(const [i,item] of t.evidence.entries()){
+    const obs=i<256?observe(ws.realPath,item.ref):{status:'unknown'};
+    const status=obs.status==='observed'?(obs.digest===item.digest?'same':'changed'):obs.status;
+    counts[status]++;
+    if(status!=='same')problems.push({status,ref:refOk(item.ref)?item.ref:'[不可用]'});
+  }
+  return {counts,problems};
+}
+function preview(db,x,ws,action){
+  if(!db)return fail('NO_HISTORY');
+  let row;
+  if(x.taskId){
+    row=scope(db,ws,x.taskId);
+    if(!row)return fail('TASK_NOT_FOUND');
+  }else{
+    const candidates=db.prepare("SELECT * FROM tasks WHERE workspace_key=? AND state NOT IN ('done','cancelled') ORDER BY updated_at DESC").all(ws.workspaceKey)
+      .filter(r=>sameBranch(r,ws)&&(!x.title||r.title===x.title));
+    if(!candidates.length){
+      const last=meta(db,marker(ws,ws.gitBranch));
+      const prior=db.prepare("SELECT task_id,git_branch,is_git FROM tasks WHERE workspace_key=? AND state='done' ORDER BY updated_at DESC").all(ws.workspaceKey).find(r=>sameBranch(r,ws));
+      return fail('NO_HISTORY',{lastDelivery:last&&JSON.parse(last).rootStamp===stamp(ws.realPath)?JSON.parse(last):undefined,finished:prior?.task_id||null});
+    }
+    if(candidates.length>1)return fail('NEEDS_SELECTION',{count:candidates.length,candidates:candidates.slice(0,3).map(r=>({id:r.task_id,title:redactText(r.title||'').slice(0,40),state:r.state}))});
+    row=candidates[0];
+  }
+  if(!sameBranch(row,ws))return fail('BRANCH_CHANGED');
+  const t=hydrateTask(db,row),c=t.cursor||{},v=t.revision;
+  if(x.expectedRevision!=null&&Number(x.expectedRevision)!==v)return fail('REVISION_CONFLICT');
+  if(c.rootStamp&&c.rootStamp!==stamp(ws.realPath))return fail('ROOT_CHANGED');
+  const {counts,problems}=review(t,ws);
+  const jobs=t.jobRefs.map(j=>({backend:redactText(j.backend),jobId:redactText(j.jobId),recorded:j.state,live:'unknown'}));
+  const state=closed(t.state)?'CLOSED':t.state==='blocked'?'BLOCKED':jobs.some(j=>!['validated','adopted'].includes(j.recorded))||t.state==='waiting'?'CHECK_JOB':
+    !c.rootStamp||!t.goal||!c.step||!t.evidence.length?'INCOMPLETE':
+    problems.length||ws.gitHead!==t.gitHead?'RECHECK':'UNCHANGED';
+  const key={taskId:t.taskId,revision:v,branch:t.gitBranch?redactText(t.gitBranch):null,headChanged:t.gitHead!==ws.gitHead,state,recordedAt:t.updatedAt,files:counts,jobs:jobs.length};
+  const details={goal:[t.goal,c.step,t.next].filter(Boolean).map(z=>redactText(z)),constraints:t.constraints.map(z=>redactText(z)),
+    decisions:Array.isArray(c.decisions)?c.decisions.map(z=>redactText(z)):[],unresolved:t.unresolved.map(z=>redactText(z)),
+    changes:problems,jobs,files:t.evidence.map(e=>refOk(e.ref)?e.ref:'[不可用]')};
+  if(action==='expand'){
+    check(x.taskId&&Number(x.expectedRevision)===v&&Object.hasOwn(details,x.section));
+    const offset=Number(x.offset||0);check(Number.isSafeInteger(offset)&&offset>=0);
+    const list=details[x.section],items=[];
+    for(const item of list.slice(offset,offset+8)){
+      if(bytes([...items,item])>1150)break;
+      items.push(item);
+    }
+    if(!items.length&&offset<list.length)return fail('ITEM_TOO_LARGE');
+    return ok({...key,items,more:offset+items.length<list.length});
+  }
+  const card={...key,goal:redactText(t.goal||''),step:redactText(c.step||''),next:redactText(t.next),
+    constraints:details.constraints,decisions:details.decisions,unresolved:details.unresolved,
+    issues:problems.slice(0,2),jobRefs:jobs.slice(0,2),more:jobs.length>2||problems.length>2};
+  return bytes(ok(card))<=1536?ok(card):ok({...key,more:true,expand:['goal','constraints','decisions','unresolved','changes','jobs']});
+}
+function mutate(db,x,ws,action){
+  const now=Date.now(),rootStamp=stamp(ws.realPath);
+  if(action==='bookmark'){
+    check(/^[0-9a-f-]{36}$/i.test(x.conversationId)&&Number.isSafeInteger(x.step));
+    put(db,marker(ws,ws.gitBranch),JSON.stringify({conversationId:x.conversationId,step:x.step,at:now,rootStamp}));
+    return ok({saved:true});
+  }
+  const op=x.operationId;
+  check(id(op));
+  const opKey='checkpoint:'+ws.workspaceKey+':'+hash(op);
+  const digest=hash(JSON.stringify([action,x,rootStamp,ws.gitBranch]));
+  const old=meta(db,opKey);
+  if(old){
+    const prior=JSON.parse(old);
+    return prior.digest===digest?ok({...prior.result,replayed:true}):fail('OPERATION_CONFLICT');
+  }
+  const taskId=x.taskId||'T-'+randomUUID().slice(0,12);
+  const row=scope(db,ws,taskId);
+  if(x.taskId&&!row)return fail('TASK_NOT_FOUND');
+  if(!row&&action!=='checkpoint')return fail('TASK_NOT_FOUND');
+  if(row){
+    if(!sameBranch(row,ws))return fail('BRANCH_CHANGED');
+    if(Number(x.expectedRevision)!==row.revision)return fail('REVISION_CONFLICT');
+    if(closed(row.state)||row.state==='blocked')return fail('NOT_ACTIVE');
+  }
+  const saved=JSON.parse(row?.cursor_json||'{}')||{};
+  const cursor=saved.rootStamp?saved:{};
+  if(row&&!saved.rootStamp&&action==='checkpoint')check(x.adopt===true&&x.step,'LEGACY_REVIEW_REQUIRED');
+  if(cursor.rootStamp&&cursor.rootStamp!==rootStamp)return fail('ROOT_CHANGED');
+  check(x.owner===undefined||id(x.owner));
+  const owner=x.owner?hash(x.owner):null;
+  if(cursor.until>now&&cursor.owner!==owner)return fail('OTHER_WRITER');
+  if(action==='claim'){
+    check(owner&&id(x.owner));
+    const card=preview(db,x,ws,'pickup');
+    if(card.data?.state!=='UNCHANGED'||(card.data.more&&x.reviewedRevision!==v))return fail('REVIEW_REQUIRED');
+    cursor.owner=owner;cursor.until=now+900000;
+  }else if(action==='release'){
+    check(owner&&cursor.owner===owner);delete cursor.owner;delete cursor.until;
+  }else{
+    if(!row){
+      const title=clean(x.title,48);
+      if(db.prepare("SELECT task_id FROM tasks WHERE workspace_key=? AND title=? AND git_branch IS ? AND state NOT IN ('done','cancelled')").get(ws.workspaceKey,title,ws.gitBranch))return fail('TITLE_IN_USE');
+      db.prepare("INSERT INTO tasks(task_id,workspace_key,workspace_ref,git_branch,git_head,is_git,title,goal,state,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'active',0,?,?)")
+        .run(taskId,ws.workspaceKey,redactText(ws.workspaceRef),ws.gitBranch,ws.gitHead,+ws.isGit,title,clean(x.goal),now,now);
+    }
+    check(!row||cursor.rootStamp||x.adopt===true,'LEGACY_REVIEW_REQUIRED');
+    check(!row||ws.gitHead===row.git_head||x.reviewedHead===ws.gitHead,'HEAD_CHANGED');
+    cursor.rootStamp=rootStamp;
+    if(!row||x.step!==undefined)cursor.step=clean(x.step);
+    if(x.decisions!==undefined)cursor.decisions=lines(x.decisions);
+    const refs=x.files??[];check(Array.isArray(refs)&&refs.length<=256);
+    const evidence=refs.map(ref=>{
+      const seen=observe(ws.realPath,ref);check(seen.status==='observed','UNOBSERVED_FILE');
+      return {ref,digest:seen.digest,meta:{kind:'observed'}};
+    });
+    upsertEvidence(db,taskId,evidence);
+    check(db.prepare('SELECT COUNT(*) n FROM task_evidence WHERE task_id=?').get(taskId).n<=256,'EVIDENCE_LIMIT');
+    if(x.jobs){
+      check(Array.isArray(x.jobs)&&x.jobs.length<=16);
+      upsertJobRefs(db,taskId,x.jobs.map(j=>{
+        check(['local','gemlatch','codex'].includes(j.backend)&&id(j.jobId)&&
+          ['submitted','running','completed','failed','uncertain'].includes(j.state));
+        return {backend:j.backend,jobId:j.jobId,state:j.state};
+      }));
+    }
+    const fields={goal:x.goal===undefined?null:clean(x.goal),constraints_json:x.constraints===undefined?null:JSON.stringify(lines(x.constraints)),
+      unresolved_json:x.unresolved===undefined?null:JSON.stringify(lines(x.unresolved)),next_action:x.next===undefined?null:clean(x.next)};
+    for(const [key,value] of Object.entries(fields))if(value!==null)db.prepare('UPDATE tasks SET '+key+'=? WHERE task_id=?').run(value,taskId);
+  }
+  db.prepare('UPDATE tasks SET cursor_json=?,revision=revision+1,updated_at=?,git_head=? WHERE task_id=?')
+    .run(JSON.stringify(cursor),now,action==='checkpoint'?ws.gitHead:row.git_head,taskId);
+  const result={taskId,revision:(row?.revision||0)+1,saved:true};
+  put(db,opKey,JSON.stringify({digest,result}));
+  return ok(result);
+}
+export function continuity(action,x,opts={}){
+  try{
+    if(!isModuleEnabled('tasks',opts.env,opts.configPath)||!isModuleEnabled('continuity',opts.env,opts.configPath))return fail('MODULE_DISABLED');
+    check(typeof x.workspace==='string'&&path.isAbsolute(x.workspace)&&(!x.taskId||id(x.taskId)));
+    const root=fs.realpathSync(x.workspace);
+    const ws=detectWorkspaceMeta(root);stamp(root);
+    if(['pickup','expand'].includes(action))return withReadOnlyWorkDb(opts.dbPath,db=>preview(db,x,ws,action));
+    check(['checkpoint','claim','release','bookmark'].includes(action));
+    return withWorkDb({dbPath:opts.dbPath,create:true},db=>{
+      if(db.readOnlyNewerSchema)return fail('SCHEMA_NEWER_READONLY');
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        const result=mutate(db,x,ws,action);
+        db.exec(result.ok?'COMMIT':'ROLLBACK');return result;
+      }catch(e){db.exec('ROLLBACK');throw e;}
+    });
+  }catch(e){return fail(e.reason||'STATE_UNAVAILABLE');}
+}

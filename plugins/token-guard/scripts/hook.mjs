@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
@@ -308,6 +308,37 @@ function handlePreInvocation(input) {
   return {};
 }
 
+// 只保存交付位置，绝不复制正文或触发续轮。单根主会话且本轮有文件写入才记录。
+async function bookmark(input) {
+  const {conversationId,rootConversationId,workspacePaths,transcriptPath}=input;
+  if (!conversationId || (rootConversationId && rootConversationId!==conversationId) ||
+      workspacePaths?.length!==1 || !transcriptPath || input.continuationActive) return;
+  const fd=fs.openSync(transcriptPath,'r');
+  let raw;
+  try {
+    const size=fs.fstatSync(fd).size;
+    const buf=Buffer.alloc(Math.min(131072,size));
+    raw=buf.subarray(0,fs.readSync(fd,buf,0,buf.length,size-buf.length)).toString('utf8');
+  } finally { fs.closeSync(fd); }
+  let step=null;
+  for (const line of raw.trimEnd().split('\n').reverse()) {
+    let event;
+    try { event=JSON.parse(line); } catch { break; }
+    if (event.type==='USER_INPUT'||event.type==='CHECKPOINT') break;
+    if (event.type!=='PLANNER_RESPONSE') continue;
+    if (step===null) {
+      if (event.tool_calls?.length || !event.content) return;
+      step=event.step_index;
+    }
+    if (event.tool_calls?.some(t=>['edit_file','write_file'].includes(t.name))) {
+      const module=path.resolve(PLUGIN_ROOT,'../../scripts/work/continuity.mjs');
+      const {continuity}=await import(pathToFileURL(module));
+      continuity('bookmark',{workspace:workspacePaths[0],conversationId,step});
+      return;
+    }
+  }
+}
+
 async function main() {
   let event = '';
   try {
@@ -325,6 +356,8 @@ async function main() {
       out = { decision: 'allow' };
     } else if (event === 'PreInvocation') {
       out = handlePreInvocation(input);
+    } else if (event === 'Stop') {
+      await bookmark(input);
     }
 
     process.stdout.write(JSON.stringify(out));
