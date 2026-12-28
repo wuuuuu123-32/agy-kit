@@ -1,12 +1,11 @@
 // ① 主任务、插曲与可靠恢复（非 Git 课程 + Git 工作树通用，零外部依赖）
 import { reconcileTask, isRegression } from './reconcile.mjs';
 import { scopedKey, workspaceKeyFor } from './evidence.mjs';
-import { withReadOnlyWorkDb } from './db.mjs';
+import { gitContext } from './git-context.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { ensureWritableDb, parseJsonSafe, withWorkDb } from './db.mjs';
+import { ensureWritableDb, parseJsonSafe, withWorkDb, withReadOnlyWorkDb } from './db.mjs';
 import { envelope, isModuleEnabled, redactObject, redactText } from './redact.mjs';
 
 const VALID_STATES = new Set(['active', 'paused', 'waiting', 'blocked', 'done', 'cancelled']);
@@ -43,24 +42,10 @@ export function detectWorkspaceMeta(rawPath = '', explicitKey = '') {
   let gitHead = null;
   if (fs.existsSync(realPath)) {
     try {
-      const top = execFileSync('git', ['--no-optional-locks', '-C', realPath, 'rev-parse', '--show-toplevel'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        windowsHide: true,
-      }).trim();
-      if (top) {
-        isGit = true;
-        gitHead = execFileSync('git', ['--no-optional-locks', '-C', realPath, 'rev-parse', '--verify', 'HEAD'], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-          windowsHide: true,
-        }).trim() || null;
-        gitBranch = execFileSync('git', ['--no-optional-locks', '-C', realPath, 'branch', '--show-current'], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-          windowsHide: true,
-        }).trim() || (gitHead ? `@${gitHead.slice(0, 8)}` : null);
-      }
+      const ctx = gitContext(realPath);
+      gitHead = ctx.head;
+      gitBranch = ctx.branch || `@${gitHead.slice(0, 8)}`;
+      isGit = true;
     } catch {
       isGit = false;
     }

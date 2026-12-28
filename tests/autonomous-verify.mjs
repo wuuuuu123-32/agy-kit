@@ -190,6 +190,23 @@ test('T14: ship verify-install catches drift and normalizes CRLF/LF on text file
   fs.writeFileSync(mPath, JSON.stringify({ files: [{ src: 'scripts/foo.mjs', dst: 'scripts/foo.mjs' }] }));
   try {
     assert.equal(runCli(['ship', 'verify-install', '--repo', repo, '--installed', inst, '--manifest', mPath, '--no-receipt']).status, 0);
+    const native = path.join(inst, '.state', 'agy-install-manifest.json');
+    fs.mkdirSync(path.dirname(native));
+    const check = () => runCli(['ship', 'verify-install', '--repo', repo, '--installed', inst, '--no-receipt']);
+    const manifest = { files: { 'scripts/foo.mjs': 'a'.repeat(64) }, install_ready: true };
+    fs.writeFileSync(native, JSON.stringify(manifest));
+    assert.equal(check().status, 0);
+    fs.renameSync(path.join(inst, 'scripts/foo.mjs'), path.join(inst, 'scripts/foo.off'));
+    const removed = check();
+    assert.equal(removed.status, 1);
+    assert.equal(removed.json.metrics.missing, 1);
+    fs.writeFileSync(native, '{');
+    assert.equal(check().status, 2);
+    fs.writeFileSync(native, JSON.stringify({ files: {} }));
+    assert.equal(check().status, 2);
+    fs.writeFileSync(native, JSON.stringify({ ...manifest, install_ready: false }));
+    fs.renameSync(path.join(inst, 'scripts/foo.off'), path.join(inst, 'scripts/foo.mjs'));
+    assert.equal(check().status, 1);
     fs.writeFileSync(path.join(inst, 'scripts', 'foo.mjs'), 'drifted!\n');
     assert.equal(runCli(['ship', 'verify-install', '--repo', repo, '--installed', inst, '--manifest', mPath, '--no-receipt']).status, 1);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }

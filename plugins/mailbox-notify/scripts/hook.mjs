@@ -141,7 +141,7 @@ let fallback = {};
 async function main() {
   const raw = await readStdin();
   let input = {};
-  try { input = raw.trim() ? JSON.parse(raw) : {}; } catch {}
+  try { input = JSON.parse(raw.trim() || '{}'); } catch {}
 
   const event = input.hookEventName || '';
   if (event === 'PreToolUse') fallback = {decision:'allow'};

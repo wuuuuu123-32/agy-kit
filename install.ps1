@@ -142,6 +142,9 @@ if (-not $TargetRoot) {
     $TargetRoot = Join-Path $env:USERPROFILE ".gemini\config"
 }
 
+if ($DryRun -and ($RollbackRules -or $RollbackInstall)) {
+    throw "DryRun cannot be combined with rollback. No changes made."
+}
 if ($RollbackRules) {
     $ruleDst = Join-Path $TargetRoot "GEMINI.md"
     Restore-GlobalRulesBackup $ruleDst $TargetRoot $BackupFile
@@ -244,13 +247,14 @@ function Load-InstallManifest([string]$ManifestPath) {
     return $map
 }
 
-function Save-InstallManifest([string]$ManifestPath, [hashtable]$FilesMap, [string]$ReleaseVersion = "v1.9.4", [bool]$InstallReady = $true, [string[]]$DriftedSkippedList = @(), [string]$LastBackupDir = "") {
+function Save-InstallManifest([string]$ManifestPath, [hashtable]$FilesMap, [string]$ReleaseVersion = "v1.9.6", [bool]$InstallReady = $true, [string[]]$DriftedSkippedList = @(), [string]$LastBackupDir = "") {
     $sorted = [ordered]@{}
     foreach ($k in ($FilesMap.Keys | Sort-Object)) {
         $sorted[$k] = [string]$FilesMap[$k]
     }
     $payload = [ordered]@{
         schema_version  = 2
+        gemlatch_managed = (-not $SkipGemlatch -or $FilesMap.ContainsKey("skills/gemlatch-web/SKILL.md"))
         release_version = $ReleaseVersion
         install_ready   = $InstallReady
         drifted_skipped = @($DriftedSkippedList)
@@ -273,6 +277,7 @@ $overwrittenRelKeys = New-Object System.Collections.Generic.List[string]
 $addedRelKeys = New-Object System.Collections.Generic.List[string]
 $driftedSkipped = New-Object System.Collections.Generic.List[string]
 $driftedOverwritten = New-Object System.Collections.Generic.List[string]
+$dryPlanRetire = New-Object System.Collections.Generic.List[string]
 $dryPlanNew = New-Object System.Collections.Generic.List[string]
 $dryPlanUpdate = New-Object System.Collections.Generic.List[string]
 $dryPlanDrifted = New-Object System.Collections.Generic.List[string]
@@ -358,7 +363,11 @@ if (-not $DryRun) {
     }
 }
 
-foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-work.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "course-check.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
+$scriptFiles = @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-work.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "course-check.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")
+$benchFiles = @("agy-pairs.mjs", "agy-delivery.mjs", "agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")
+$gemlatchFiles = @("run-gemlatch.ps1", "run-background-batch.ps1", "run-swarm.ps1", "plan-swarm.mjs", "model-policy.mjs", "isolated.ps1", "quiet-browser.ps1", "web-auth.mjs", "web-circuit.mjs", "recover-chat.mjs", "batch-ledger.mjs", "batch-runner.mjs", "extract-core.mjs", "progress-state.mjs", "background-text.mjs", "desktop.mjs", "desktop-relay.mjs", "relay-journal.mjs", "relay-policy.mjs", "relay-scan.mjs", "relay-watch.mjs", "relay-host.mjs", "relay-account.mjs", "serve-host.ps1", "relay-win-uia.ps1", "relay-window-watch.ps1", "relay-window-audit.mjs", "relay-win-ui.mjs", "relay-cost.mjs", "relay-await-guard.mjs", "relay-delivery.mjs", "relay-brief.mjs", "relay-raw.mjs", "relay-ui.mjs", "relay-oneshot.mjs", "relay-t3.mjs", "diagnose-ttft.mjs", "verify-office.ps1", "dispatch-desktop.ps1", "handoff.mjs", "gemlatch-cli.mjs", "mcp-server.mjs", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")
+
+foreach ($sf in $scriptFiles) {
     $srcScript = Join-Path $repoRoot ("scripts\" + $sf)
     if (Test-Path -LiteralPath $srcScript) {
         Copy-ManagedFile -Src $srcScript -Dst (Join-Path $scriptsDst $sf) -RelKey ("scripts/" + $sf)
@@ -370,7 +379,7 @@ if (Test-Path -LiteralPath $workSrcDir -PathType Container) {
         Copy-ManagedFile -Src $_.FullName -Dst (Join-Path $workDst $_.Name) -RelKey ("scripts/work/" + $_.Name)
     }
 }
-foreach ($bf in @("agy-pairs.mjs", "agy-delivery.mjs", "agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
+foreach ($bf in $benchFiles) {
     $srcBench = Join-Path $repoRoot ("scripts\bench\" + $bf)
     if (Test-Path -LiteralPath $srcBench) {
         Copy-ManagedFile -Src $srcBench -Dst (Join-Path $benchDst $bf) -RelKey ("scripts/bench/" + $bf)
@@ -383,7 +392,7 @@ if (-not $SkipGemlatch) {
     if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $glScriptsDst | Out-Null }
 
     Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\skill\SKILL.md") -Dst (Join-Path $glSkillDst "SKILL.md") -RelKey "skills/gemlatch-web/SKILL.md"
-    foreach ($f in @("run-gemlatch.ps1", "run-background-batch.ps1", "run-swarm.ps1", "plan-swarm.mjs", "model-policy.mjs", "isolated.ps1", "quiet-browser.ps1", "web-auth.mjs", "web-circuit.mjs", "recover-chat.mjs", "batch-ledger.mjs", "batch-runner.mjs", "extract-core.mjs", "progress-state.mjs", "background-text.mjs", "desktop.mjs", "desktop-relay.mjs", "relay-journal.mjs", "relay-policy.mjs", "relay-scan.mjs", "relay-watch.mjs", "relay-host.mjs", "relay-account.mjs", "serve-host.ps1", "relay-win-uia.ps1", "relay-window-watch.ps1", "relay-window-audit.mjs", "relay-win-ui.mjs", "relay-cost.mjs", "relay-await-guard.mjs", "relay-delivery.mjs", "relay-brief.mjs", "relay-raw.mjs", "relay-ui.mjs", "relay-oneshot.mjs", "relay-t3.mjs", "diagnose-ttft.mjs", "verify-office.ps1", "dispatch-desktop.ps1", "handoff.mjs", "gemlatch-cli.mjs", "mcp-server.mjs", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")) {
+    foreach ($f in $gemlatchFiles) {
         Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\$f") -Dst (Join-Path $glScriptsDst $f) -RelKey ("skills/gemlatch-web/scripts/" + $f)
     }
 
@@ -421,18 +430,23 @@ if (Test-Path -LiteralPath $avSkillSrcDir -PathType Container) {
     }
 }
 
-# 清理已移出公共仓库的旧个人模块（仅移除原受管清单内登记的 study.mjs / case.mjs，不动用户数据）
-if (-not $DryRun) {
-    foreach ($retiredRel in @("scripts/work/study.mjs", "scripts/work/case.mjs")) {
-        if ($manifestFiles.ContainsKey($retiredRel)) {
-            $retiredDst = Join-Path $TargetRoot ($retiredRel -replace '/', '\')
-            if (Test-Path -LiteralPath $retiredDst -PathType Leaf) {
-                Remove-Item -LiteralPath $retiredDst -Force
-                Write-Host "[cleanup] Removed retired module moved to private skill: $retiredRel" -ForegroundColor Yellow
-            }
-            $manifestFiles.Remove($retiredRel)
+# Only retire unmodified managed files. Preserve local edits even on forced upgrades.
+foreach ($retiredRel in @("scripts/work/study.mjs", "scripts/work/case.mjs")) {
+    if (-not $manifestFiles.ContainsKey($retiredRel)) { continue }
+    $retiredDst = Join-Path $TargetRoot $retiredRel
+    if (Test-Path -LiteralPath $retiredDst -PathType Leaf) {
+        if ((Get-FileSha256Hex $retiredDst) -ne $manifestFiles[$retiredRel]) {
+            if ($DryRun) { $dryPlanDrifted.Add($retiredRel) }
+            else { $driftedSkipped.Add($retiredRel) }
+            continue
         }
+        if ($DryRun) { $dryPlanRetire.Add($retiredRel); continue }
+        Record-ReleaseBackupFile -Dst $retiredDst -RelKey $retiredRel
+        $overwrittenRelKeys.Add($retiredRel)
+        Remove-Item -LiteralPath $retiredDst -Force
+        Write-Host "[cleanup] Retired managed module: $retiredRel" -ForegroundColor Yellow
     }
+    if (-not $DryRun) { $manifestFiles.Remove($retiredRel) }
 }
 
 $installedPlugins = @()
@@ -441,14 +455,18 @@ if (-not $SkipPlugins) {
     $allPlugins = Get-ChildItem $pluginsSrc -Directory | ForEach-Object { $_.Name }
     $selected = if ($Plugins.Count -gt 0) { $Plugins -split "," } elseif ($Profile -eq "core") { @("token-guard") } else { $allPlugins }
 
-    foreach ($name in $selected) {
+    $framesCopied = $false
+    foreach ($requested in $selected) {
+        $name = $requested.Trim()
+        if ($installedPlugins -contains $name) { continue }
         if ($SkipMailboxNotify -and $name -eq "mailbox-notify") { continue }
         $src = Join-Path $pluginsSrc $name
-        if (-not (Test-Path $src)) {
+        if ($name -notin $allPlugins) {
             Write-Warning "Unknown plugin: $name (skipped)"
             continue
         }
-        if (Test-Path -LiteralPath (Join-Path $src "scripts/mcp-server.mjs")) {
+        if (-not $framesCopied -and (Test-Path -LiteralPath (Join-Path $src "scripts/mcp-server.mjs"))) {
+            $framesCopied = $true
             Copy-ManagedFile -Src (Join-Path $pluginsSrc "mcp-frames.mjs") -Dst (Join-Path $pluginsDst "mcp-frames.mjs") -RelKey "plugins/mcp-frames.mjs"
         }
         $dst = Join-Path $pluginsDst $name
@@ -483,8 +501,9 @@ if ($DryRun) {
         ok             = $true
         dry_run        = $true
         target_root    = $TargetRoot
-        release        = "v1.9.4"
+        release        = "v1.9.6"
         would_be_ready = ($dryPlanDrifted.Count -eq 0)
+        retire_files   = @($dryPlanRetire)
         new_files      = @($dryPlanNew)
         update_files   = @($dryPlanUpdate)
         drifted_skip   = @($dryPlanDrifted)
@@ -538,7 +557,7 @@ if ($RegisterGemlatchMcp -and -not $SkipGemlatch) {
 }
 
 $requiredChecks = New-Object System.Collections.Generic.List[string]
-foreach ($sf in @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-work.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "course-check.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")) {
+foreach ($sf in $scriptFiles) {
     $requiredChecks.Add((Join-Path $scriptsDst $sf))
 }
 $workSrcCheckDir = Join-Path $repoRoot "scripts\work"
@@ -547,12 +566,13 @@ if (Test-Path -LiteralPath $workSrcCheckDir -PathType Container) {
         $requiredChecks.Add((Join-Path $workDst $_.Name))
     }
 }
-foreach ($bf in @("agy-pairs.mjs", "agy-delivery.mjs", "agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")) {
+foreach ($bf in $benchFiles) {
     $requiredChecks.Add((Join-Path $benchDst $bf))
 }
 if (-not $SkipGemlatch) {
-    foreach ($f in @("SKILL.md", "scripts\run-gemlatch.ps1", "scripts\run-background-batch.ps1", "scripts\run-swarm.ps1", "scripts\plan-swarm.mjs", "scripts\model-policy.mjs", "scripts\isolated.ps1", "scripts\quiet-browser.ps1", "scripts\web-auth.mjs", "scripts\recover-chat.mjs", "scripts\batch-ledger.mjs", "scripts\batch-runner.mjs", "scripts\extract-core.mjs", "scripts\progress-state.mjs", "scripts\background-text.mjs", "scripts\desktop.mjs", "scripts\verify-office.ps1", "scripts\dispatch-desktop.ps1", "scripts\handoff.mjs", "scripts\relay-host.mjs", "scripts\relay-await-guard.mjs", "scripts\relay-delivery.mjs", "scripts\relay-cost.mjs", "scripts\relay-raw.mjs", "scripts\gemlatch-cli.mjs", "scripts\mcp-server.mjs", "scripts\extract-last-reply.mjs", "scripts\prepare-web.mjs", "scripts\cleanup-chat.mjs", "scripts\ensure-gemlatch.ps1")) {
-        $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\" + $f)))
+    $requiredChecks.Add((Join-Path $skillsDst "gemlatch-web\SKILL.md"))
+    foreach ($f in $gemlatchFiles) {
+        $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\scripts\" + $f)))
     }
 }
 $wfSkillCheck = Join-Path $repoRoot "skills\agy-workflow\SKILL.md"
@@ -589,7 +609,7 @@ if ($overwrittenRelKeys.Count -gt 0 -or $addedRelKeys.Count -gt 0 -or $releaseMa
     New-Item -ItemType Directory -Force -Path $releaseBackupRoot | Out-Null
     $rbMeta = [ordered]@{
         schema_version    = 1
-        release_version   = "v1.9.4"
+        release_version   = "v1.9.6"
         created_at        = (Get-Date).ToString("o")
         overwritten_files = @($overwrittenRelKeys)
         added_files       = @($addedRelKeys)
@@ -600,9 +620,9 @@ if ($overwrittenRelKeys.Count -gt 0 -or $addedRelKeys.Count -gt 0 -or $releaseMa
     $savedBackupDir = $releaseBackupRoot
 }
 
-Save-InstallManifest -ManifestPath $manifestPath -FilesMap $manifestFiles -ReleaseVersion "v1.9.4" -InstallReady $installReady -DriftedSkippedList @($driftedSkipped) -LastBackupDir $savedBackupDir
+Save-InstallManifest -ManifestPath $manifestPath -FilesMap $manifestFiles -ReleaseVersion "v1.9.6" -InstallReady $installReady -DriftedSkippedList @($driftedSkipped) -LastBackupDir $savedBackupDir
 if ($driftedSkipped.Count -gt 0) {
-    Write-Host ("[drift] SUMMARY: skipped " + $driftedSkipped.Count + " drifted file(s): " + ($driftedSkipped -join ', ') + " | backup: " + $driftBackupRoot) -ForegroundColor Yellow
+    Write-Host ("[drift] SUMMARY: skipped " + $driftedSkipped.Count + " drifted file(s): " + ($driftedSkipped -join ', ') + " | retained in place") -ForegroundColor Yellow
     Write-Host ("[install] NOT READY (mixed version): " + $driftedSkipped.Count + " drifted file(s) skipped") -ForegroundColor Yellow
 }
 if ($driftedOverwritten.Count -gt 0) {

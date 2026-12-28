@@ -6,26 +6,26 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 # agy-workflow（公共工作流入口）
 
 ## 边界说明
-- 本 Skill 只覆盖 **①②③⑤⑦ 五项公共能力**，底层入口为 `node ~/.gemini/config/scripts/agy-work.mjs` 和 `node ~/.gemini/config/scripts/agy-health.mjs --explain-task`。
+- 本 Skill 只覆盖 **①②③⑤⑦ 五项公共能力**，底层入口为 `node "$HOME/.gemini/config/scripts/agy-work.mjs"` 和 `node "$HOME/.gemini/config/scripts/agy-health.mjs" --explain-task`。
 - **个人业务已分离**：学习资料自动验收在私有 Skill `zero-base-motivation-explainer`；个人电脑维护档案在私有 Skill `pc-maintenance`。
 
 ## 触发词与执行动作（所有带 JSON 参数的命令必须显式传 `--stdin`）
 
 | 用户说 | 执行命令 |
 |---|---|
-| “现在有哪些事等我 / 查看本项目进度” | `node ~/.gemini/config/scripts/agy-work.mjs snapshot control-center --workspace "<授权工作目录>"`（或 `snapshot show`）；只展示优先级文字摘要，注明上次记录时间，绝不自动查额度或写库。无记录不代表外部没运行。 |
+| “现在有哪些事等我 / 查看本项目进度” | `node "$HOME/.gemini/config/scripts/agy-work.mjs" snapshot control-center --short --workspace "<授权工作目录>"`。按优先级展示摘要和记录时间，保留无法核实、显示不全等提示。需要编号用 `snapshot show --short`，需要详情用 `snapshot show <编号>`，两者都传相同的工作目录。无记录不代表外部没运行，不自动查额度或写库。 |
 | “先看能不能继续，不要切换” | `task preview --stdin` 传 workspace、taskId。reconcile.unknown/missing/recheck 有值先补查，不自动覆盖。 |
-| “记录进度 / 开始追踪这个任务” | `$json \| node ~/.gemini/config/scripts/agy-work.mjs task start --stdin` |
+| “记录进度 / 开始追踪这个任务” | `$json \| node "$HOME/.gemini/config/scripts/agy-work.mjs" task start --stdin` |
 | “先暂停这个，帮我看另一个问题” | 优先 `task pause-branch --stdin` 单事务原子保存父任务位置/证据并创建子任务（支持跨项目插曲不复制父任务私有文件）且切换单会话焦点；后台已提交作业不会因暂停自动取消 |
 | “处理完了，继续原来的任务” | `task finish --stdin`（仅回传简短结论，不灌回调试日志）→ 再按文件摘要与在途作业对账恢复；旧 `blocked` 必须显式传 `unblockConfirmed: true` 方可解锁 |
 | “以后更新说明带上我怎么用” | 先 `proposal classify --stdin` 判意图（纯解释/临时偏好/单次待复测/规则提案），确需长期变更时 `proposal create --stdin` 生成最小差异提案等待确认（拒绝后不再重复打扰；手改过基线拒绝覆盖） |
 | “新对话接着干” | 先用下方 task pickup（无唯一匹配时返回 `NEEDS_SELECTION` 让你选，绝不乱猜） |
-| “这个窗口用上新功能了吗？为什么没用上？” | `node ~/.gemini/config/scripts/agy-health.mjs --explain-task <id> --pretty`（只读、零生成；拿不到原连接必答 `unknown`） |
+| “这个窗口用上新功能了吗？为什么没用上？” | `node "$HOME/.gemini/config/scripts/agy-health.mjs" --explain-task <id> --pretty`（只读、零生成；拿不到原连接必答 `unknown`） |
 | “这次别弹窗 / 今晚别抢前台 / 这个项目以后都…” | `prefs set --stdin`（只接收用户可信输入；临时要求用 `scope: "turn"/"task"/"session"` 并设过期时间） |
 | “为什么这次这么做 / 撤销刚才的偏好” | `prefs explain --stdin` / `prefs reset --stdin` / `prefs undo --stdin` |
 | “把 Codex 复验结果和本地证据对一下” | `review plan --stdin` / `review collect --stdin` / `review verify --stdin`（缺真实证据的 `pass` 强降 `insufficient`） |
 | “刚才到底问了几次？哪步最慢？” | `trace show --stdin` / `trace summary --stdin`（`qc.mismatch > 0` 时禁用提速/省额宣称） |
-| “检查一下这份资料 / 看看缺哪份 / 哪些文件改过了 / 有没有手改过” | `node ~/.gemini/config/scripts/course-check.mjs --root "<目录>" --brief`（有清单/基线时加 `--manifest` / `--baseline`）；无清单绝不判全部完成，有缺项/待复核/手改保护返回退出码 `2` |
+| “检查一下这份资料 / 看看缺哪份 / 哪些文件改过了 / 有没有手改过” | `node "$HOME/.gemini/config/scripts/course-check.mjs" --root "<目录>" --brief`（有清单/基线时加 `--manifest` / `--baseline`）；无清单绝不判全部完成，有缺项/待复核/手改保护返回退出码 `2` |
 | “看看电脑最近报什么错 / 查下系统日志 / 看看剩多少空间（别漏隐私）” | `powershell -NoProfile -ExecutionPolicy Bypass -File ~/.gemini/config/scripts/diagnose.ps1 -Hours 6 -Redact`（纯只读脱敏，无权限标 `unknown`，不含修复或删除动作） |
 
 ## 项目跨天接续（同一 agy-work.mjs，工作区传绝对根）

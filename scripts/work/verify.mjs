@@ -1,7 +1,7 @@
 // ③ 更新、安装、加载与实际使用的五层验证引擎（严格只读，零生成、零杀进程）
 import fs from 'node:fs';
 import path from 'node:path';
-import { withWorkDb } from './db.mjs';
+import { withReadOnlyWorkDb } from './db.mjs';
 import { compareManagedWithTemplate, computeComponentBuildId } from './build-id.mjs';
 import { envelope } from './redact.mjs';
 import { ROUTE_REASON_LABELS } from './trace.mjs';
@@ -47,8 +47,10 @@ export function explainTaskEffective({
   let installedMatch = null;
   if (resolvedCodeBuild && resolvedInstalledBuild) {
     installedMatch = resolvedCodeBuild === resolvedInstalledBuild;
-  } else if (driftInfo) {
-    installedMatch = driftInfo.managedDriftCount === 0;
+  } else if (driftInfo?.managedDriftCount) {
+    installedMatch = false;
+  } else if (templateCheck && (driftInfo?.matchedCount || driftInfo?.templateMatch)) {
+    installedMatch = true;
   }
   const installedLayer = {
     layer: 'installed',
@@ -67,7 +69,7 @@ export function explainTaskEffective({
   const sessionStates = {};
   if (Array.isArray(hostProbes) && hostProbes.length > 0) {
     const targetRef = resolvedInstalledBuild || resolvedCodeBuild;
-    let allCurrent = true;
+    let allCurrent = Boolean(targetRef);
     let anyStale = false;
     for (const p of hostProbes) {
       const sid = String(p.sessionId || p.hostId || 'default');
@@ -82,7 +84,7 @@ export function explainTaskEffective({
         anyStale = true;
         allCurrent = false;
       } else {
-        sessionStates[sid] = b;
+        sessionStates[sid] = 'observed';
       }
     }
     loadedBuild = hostProbes.length === 1 ? (hostProbes[0].buildId || 'unknown') : 'multi';
@@ -105,8 +107,9 @@ export function explainTaskEffective({
   // 第 4 层：调用 & 第 5 层：结果
   let inv = taskEvidence?.invocation || null;
   let res = taskEvidence?.result || null;
+  let evidenceWarning = null;
   if ((!inv || !res) && taskId) {
-    withWorkDb({ create: false, dbPath }, (db) => {
+    const readEvidence = db => {
       if (!db) return;
       const evRows = db.prepare('SELECT event_type, reason_code FROM trace_events WHERE task_id = ? ORDER BY at_utc ASC')
         .all(String(taskId));
@@ -141,21 +144,28 @@ export function explainTaskEffective({
           status: completed ? (adopted ? 'adopted' : 'completed_adoption_unknown') : 'unknown',
         };
       }
-    });
+    };
+    try { withReadOnlyWorkDb(dbPath, readEvidence); }
+    catch {
+      // 活跃库切换或读取失败时不沿用未完成的事务结果。
+      inv = taskEvidence?.invocation || null;
+      res = taskEvidence?.result || null;
+      evidenceWarning = '工作库暂时无法核实，调用和交付状态需复查。';
+    }
   }
   inv = inv || { status: 'unknown', reason: null, reportedFailure: false, submits: 0, resubmits: 0 };
   res = res || { completed: false, retrieved: false, validated: false, adopted: 'unknown', status: 'unknown' };
 
   const invocationLayer = {
+    ...inv,
     layer: 'invocation',
     proven: inv.status === 'accepted' || inv.status === 'skipped',
-    ...inv,
     reasonLabel: inv.reason ? (ROUTE_REASON_LABELS[inv.reason] || inv.reason) : null,
   };
   const resultLayer = {
-    layer: 'result',
-    proven: Boolean(res.completed && res.retrieved && res.adopted === true),
     ...res,
+    layer: 'result',
+    proven: inv.status === 'accepted' && res.completed === true && res.retrieved === true && res.adopted === true,
   };
 
   // 总状态上限规则：不得高于五层连续证实的最高层级
@@ -167,7 +177,9 @@ export function explainTaskEffective({
   if (highestProvenLayer === 'L4_invocation' && resultLayer.proven) highestProvenLayer = 'L5_result';
 
   let oneLine = '';
-  if (installedLayer.installedMatch === false) {
+  if (installedLayer.installedMatch === null) {
+    oneLine = '缺少可比对的安装版本，无法确认当前窗口是否使用了更新。';
+  } else if (installedLayer.installedMatch === false) {
     oneLine = `磁盘版本（${installedLayer.buildId}）与源码（${codeLayer.buildId}）不一致，当前窗口运行 ${loadedLayer.loaded}。`;
   } else if (loadedLayer.status === 'stale') {
     oneLine = '新版已安装，但原窗口仍是旧进程；等待在途任务结束后在新会话验证。';
@@ -175,16 +187,20 @@ export function explainTaskEffective({
     oneLine = '安装文件已核验，无法取得原连接版本证据（加载待证实，零测试生成）。';
   } else if (inv.status === 'skipped') {
     oneLine = `当前版本已加载；本次未派单，原因是${inv.reasonLabel || inv.reason}（属正常路由）。`;
-  } else if (inv.status === 'unknown') {
+  } else if (inv.reason === 'UNCONFIRMED_SUBMIT') {
     oneLine = '存在提交意图但无后端确认回执，禁止重发，仅允许只读对账。';
+  } else if (inv.status === 'unknown') {
+    oneLine = '缺少本次调用记录，无法确认是否派单。';
   } else if (res.completed && res.retrieved && res.adopted === 'unknown') {
     oneLine = '答案已取回但交付物尚未引用，采纳状态标为 unknown。';
   } else {
     oneLine = `已证实最高层级：${highestProvenLayer}。`;
   }
 
+  if (evidenceWarning) oneLine += evidenceWarning;
   return envelope({
     ok: true,
+    warnings: evidenceWarning ? [evidenceWarning] : [],
     code: 'OK',
     evidenceLevel: highestProvenLayer,
     data: {

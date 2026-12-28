@@ -22,7 +22,8 @@ const DEFAULT_CAPABILITIES_GUIDE = Object.freeze([
 
 export function buildControlCenterSnapshot(input = {}, opts = {}) {
   // 仅消费只读 showSnapshot，绝不调用 resume / inspectDesktopRelayJob / queryCodexQuota
-  const base = showSnapshot(input, opts);
+  // 先对完整记录分组。简版只在 CLI 输出时裁剪，不能在排序前丢弃告警。
+  const base = showSnapshot({ ...input, short: false }, opts);
   const data = base.data || { asOf: Date.now(), scope: null, tasks: [], sources: [], unknowns: [] };
   const tasks = Array.isArray(data.tasks) ? data.tasks : [];
 
@@ -32,15 +33,17 @@ export function buildControlCenterSnapshot(input = {}, opts = {}) {
     inProgress: [],
     resumable: [],
     recentlyDone: [],
+    cancelled: [],
   };
 
   for (const t of tasks) {
     const hasAwaitingJob = Array.isArray(t.jobs) && t.jobs.some((j) => j.state === 'queued' && j.backend === 'desktop');
-    if (hasAwaitingJob) groups.awaitingUser.push(t);
+    if (t.state === 'cancelled') groups.cancelled.push(t);
+    else if (hasAwaitingJob) groups.awaitingUser.push(t);
     else if (t.state === 'blocked' || (Array.isArray(t.attention) && t.attention.length > 0)) groups.needsAttention.push(t);
     else if (t.state === 'active' || t.state === 'waiting') groups.inProgress.push(t);
     else if (t.state === 'paused') groups.resumable.push(t);
-    else if (t.state === 'done' || t.state === 'cancelled') groups.recentlyDone.push(t);
+    else if (t.state === 'done') groups.recentlyDone.push(t);
     else groups.needsAttention.push(t);
   }
 
@@ -48,9 +51,21 @@ export function buildControlCenterSnapshot(input = {}, opts = {}) {
   const extraAwaiting = Array.isArray(opts.pendingProposals) ? opts.pendingProposals.length : 0;
   const privateSummaries = Array.isArray(opts.privateSummaries) ? opts.privateSummaries.map((s) => redactText(String(s)).slice(0, 120)) : [];
 
+  const notes = [];
+  const lastRecordAt = Math.max(0, ...tasks.map(t => Number(t.updatedAt) || 0));
+  if (!base.ok) notes.push(base.code === 'WORKSPACE_MISMATCH'
+    ? '工作区与任务索引不匹配，未读取记录。' : '当前工作库无法核实，未修改记录。');
+  else if (!tasks.length && !extraAwaiting && !privateSummaries.length && !data.unknowns.length) {
+    notes.push(data.summary || '当前工作区暂无任务记录。');
+  }
+  if (lastRecordAt) notes.push('本地记录更新至 ' + new Date(lastRecordAt).toLocaleString('zh-CN') + '。');
+  if (data.truncated) notes.push('仅核对优先级最高的 50 项，请按任务编号查其余记录。');
+  if (data.unknowns.length || data.sources.some(s => ['degraded', 'unknown'].includes(s.status))) {
+    if (base.ok) notes.push('部分记录或外部来源无法核实，请复查原单。');
+  }
   const lines = [];
   if (groups.awaitingUser.length || extraAwaiting) {
-    lines.push(`**等你处理 ${groups.awaitingUser.length + extraAwaiting} 件**　${groups.awaitingUser.map((t) => t.summary).concat(extraAwaiting ? [`${extraAwaiting} 条规则提案待确认`] : []).join('；')}`);
+    lines.push(`**等你处理 ${groups.awaitingUser.length + extraAwaiting} 件**　${groups.awaitingUser.slice(0, 3).map((t) => t.summary).concat(extraAwaiting ? [`${extraAwaiting} 条规则提案待确认`] : []).join('；')}`);
   }
   if (groups.needsAttention.length) {
     lines.push(`**阻塞或需核对 ${groups.needsAttention.length} 件**　${groups.needsAttention.slice(0, 3).map((t) => t.summary).join('；')}`);
@@ -67,9 +82,8 @@ export function buildControlCenterSnapshot(input = {}, opts = {}) {
   for (const ps of privateSummaries.slice(0, 3)) {
     lines.push(`**授权摘要**　${ps}`);
   }
-  if (!tasks.length && !extraAwaiting && !privateSummaries.length) {
-    lines.push('当前工作区暂无任务记录。');
-  }
+  if (groups.cancelled.length) lines.push(`**已取消 ${groups.cancelled.length} 件**　${groups.cancelled.slice(0, 2).map(t => t.title).join('、')}`);
+  lines.push(...notes);
   lines.push('**额度**　尚未查询。需要时说“查一下额度”。');
 
   const controlCenterText = lines.join('\n');
@@ -78,6 +92,9 @@ export function buildControlCenterSnapshot(input = {}, opts = {}) {
     code: base.code,
     data: {
       asOf: data.asOf,
+      lastRecordAt: lastRecordAt || null,
+      truncated: Boolean(data.truncated),
+      notes,
       scope: data.scope,
       readOnly: true,
       writes: 0,
@@ -140,7 +157,7 @@ export function renderControlCenterView(snapshotResult, { clientCapabilities = n
     const items = Array.isArray(list) ? list : [];
     if (!items.length) return '';
     const rows = items.map((t) =>
-      `<li class="item"><span class="title">${escapeHtml(t.title || t.taskId)}</span> <span class="summary">${escapeHtml(t.summary || '')}</span></li>`
+      `<li class="item"><span class="title">${escapeHtml(t.taskId)}</span> <span class="summary">${escapeHtml(t.summary || t.title)}</span></li>`
     ).join('');
     return `<section><h3>${escapeHtml(label)} (${items.length})</h3><ul>${rows}</ul></section>`;
   };
@@ -164,6 +181,8 @@ export function renderControlCenterView(snapshotResult, { clientCapabilities = n
     sectionHtml('进行中', g.inProgress),
     sectionHtml('可继续', g.resumable),
     sectionHtml('最近完成', g.recentlyDone),
+    sectionHtml('已取消', g.cancelled),
+    ...(data.notes || []).map(note => `<p class="meta">${escapeHtml(note)}</p>`),
     '<button type="button" data-copy="现在有哪些事等我？">复制查询说法</button>',
     '</main>',
     `<script type="application/json" id="cc-data">${safeDataJson}</script>`,

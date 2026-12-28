@@ -19,6 +19,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   canonicalPath,
   clearTask,
@@ -638,11 +639,28 @@ function runShipCheck(sub, flags) {
       if (sha256File(srcFile, true) !== sha256File(dstFile, true)) mismatched.push(`内容漂移: ${label}`);
     };
 
-    if (flags.manifest) {
-      const mp = path.resolve(flags.manifest);
-      if (!fs.existsSync(mp)) { addCheck(report, 'deploy_manifest', 'env_error', `部署清单不存在: ${mp}`); return finalizeAndEmit(report, flags, repo); }
-      const m = JSON.parse(fs.readFileSync(mp, 'utf8'));
-      for (const item of m.files || []) compareFile(path.resolve(repo, item.src), path.resolve(installed, item.dst), item.dst);
+    const nativePath = path.join(installed, '.state', 'agy-install-manifest.json');
+    if (flags.manifest || fs.existsSync(nativePath)) {
+      const mp = flags.manifest ? path.resolve(flags.manifest) : nativePath;
+      try {
+        const m = JSON.parse(fs.readFileSync(mp, 'utf8').replace(/^\uFEFF/, ''));
+        // 兼容显式部署对照表与安装器生成的受管路径表。两者都以源文件为准，保留换行归一化。
+        const explicitPairs = Array.isArray(m.files);
+        const items = explicitPairs ? m.files : Object.keys(m.files || {}).map(dst => {
+          if (!/^(scripts|skills|plugins)\//.test(dst) || !/^[a-f0-9]{64}$/i.test(m.files[dst])) throw Error();
+          const src = dst === 'skills/gemlatch-web/SKILL.md' ? 'gemlatch-web/skill/SKILL.md'
+            : dst.replace(/^skills\/gemlatch-web\/scripts\//, 'gemlatch-web/');
+          return { src, dst };
+        });
+        const safeRel = p => typeof p === 'string' && p.length > 0 && !path.isAbsolute(p) &&
+          !/[:\x00-\x1f]/.test(p) && !p.split(/[\\/]/).includes('..');
+        if (!items.length || items.some(item => !safeRel(item?.src) || !safeRel(item?.dst))) throw Error();
+        if (m.install_ready === false || m.drifted_skipped?.length) mismatched.push('安装器报告存在未解决的版本差异');
+        for (const { src, dst } of items) compareFile(path.resolve(repo, src), path.resolve(installed, dst), dst);
+      } catch {
+        addCheck(report, 'deploy_manifest', 'env_error', '无法读取有效部署清单或受管文件，请先核对目录与清单格式');
+        return finalizeAndEmit(report, flags, repo);
+      }
     } else {
       if (fs.existsSync(path.join(repo, 'scripts')) && fs.existsSync(path.join(installed, 'scripts'))) {
         for (const sf of walkFiles(path.join(repo, 'scripts'))) {
@@ -650,7 +668,7 @@ function runShipCheck(sub, flags) {
           const rel = path.relative(path.join(repo, 'scripts'), sf);
           if (rel === 'install-token-tools.ps1' || rel === 'agy-regress.mjs') continue;
           const dst = path.join(installed, 'scripts', rel);
-          if (fs.existsSync(dst)) compareFile(sf, dst, `scripts/${rel}`);
+          compareFile(sf, dst, `scripts/${rel}`);
         }
       }
       if (fs.existsSync(path.join(repo, 'skills'))) {
@@ -1064,7 +1082,7 @@ function runHygieneCheck(flags) {
 /* ============================================================================
  * Main dispatch
  * ==========================================================================*/
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const { cmd, sub, flags } = parseArgs(process.argv.slice(2));
   const convId = flags['conversation-id'] || process.env.ANTIGRAVITY_CONVERSATION_ID || null;
@@ -1079,7 +1097,13 @@ if (isMain) {
         console.error('Usage: auto-verify.mjs register --checker <study|audio|ship:...> --target <path> [--task <id>] [--conversation-id <id>]');
         process.exit(2);
       }
-      const p = registerRequiredCheck(convId, { taskId: flags.task || 'default', checker: flags.checker, target: flags.target, policyDigest: flags['policy-digest'] || null }, { receiptDir: flags['receipt-dir'] });
+      let p;
+      try {
+        p = registerRequiredCheck(convId, { taskId: flags.task || 'default', checker: flags.checker, target: flags.target, policyDigest: flags['policy-digest'] || null }, { receiptDir: flags['receipt-dir'] });
+      } catch {
+        console.error('登记失败，请检查回执目录和原登记表。');
+        process.exit(2);
+      }
       console.log(JSON.stringify({ ok: true, registry: p }));
       process.exit(0);
     }
@@ -1088,7 +1112,11 @@ if (isMain) {
         console.error('Usage: auto-verify.mjs clear-task --task <id> [--conversation-id <id>]');
         process.exit(2);
       }
-      clearTask(convId, flags.task, { receiptDir: flags['receipt-dir'] });
+      try { clearTask(convId, flags.task, { receiptDir: flags['receipt-dir'] }); }
+      catch {
+        console.error('清除失败，请检查回执目录和原登记表。');
+        process.exit(2);
+      }
       console.log(JSON.stringify({ ok: true, cleared: flags.task }));
       process.exit(0);
     }

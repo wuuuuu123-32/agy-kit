@@ -1,5 +1,32 @@
 # agy-kit — Antigravity 自动化套件与个人插件合集
 
+在 Windows 上用 AGY 接续项目、核对交付、管理插件和按需派单。基础脚本使用 Node.js 24+ 和 Windows PowerShell 5.1 或 PowerShell 7。项目定位和旧交接另需 Git。
+
+## 从这里开始
+
+| 我想做什么 | 最短路径 |
+| --- | --- |
+| 首次安装或升级 | 在仓库根目录运行 `& .\install.ps1 -DryRun` 预览，再按[安装步骤](#二快速安装windows)选择档位。已有本地修改先对比差异。 |
+| 查项目进度 | 在项目目录问“现在有哪些事等我？”或用下方命令。优先看需确认、受阻和待取回项。 |
+| 换聊天接着做 | 说“继续上次的工作”。[只读预览](CONTINUITY.md)遇到多个候选时，先看编号再选。 |
+| 派单后超时 | [按原编号核实](DELIVERY.md)。先区分运行、完成、取回和内容验收，避免重复派发。 |
+| 核对升级 | 在源码根目录运行 `node scripts/agy-health.mjs --effective --pretty`，查看缺件、版本差异和使用证据。 |
+| 开发和维护 | [模块边界与测试入口](docs/maintenance.md) · [仓库约定](AGENTS.md) |
+
+安装后在**登记任务时的项目目录**执行下列只读命令。只需运行符合当前目的的一条。查询不会激活任务或重派作业。
+
+```powershell
+$work = "$HOME/.gemini/config/scripts/agy-work.mjs"
+node $work snapshot control-center --short --workspace $PWD.Path
+node $work snapshot show --short --workspace $PWD.Path
+node $work task pickup --short --workspace $PWD.Path
+node $work --help
+```
+
+第一条按优先级总结，第二条列出任务编号，第三条核对能否接续。没有记录时，先检查工作目录。若提示无法核实，保留原记录并排查工作库。源码试用可把 `$work` 指向仓库里的 `scripts/agy-work.mjs`。
+
+### 相关手册
+
 [公共工作流核心与只读概览](WORK-FOUNDATION.md) · 查看本项目记录、预览续作、区分外部完成和实际取回、按原设计核对测试回执。
 
 [v1.8.0 更新方案](UPDATE-PLAN-v1.8.0.md) · [分阶段验收](ACCEPTANCE-v1.8.0.md) · [续作、任务中心、Token 仪表盘与免打扰](USAGE-v1.8.md)
@@ -8,7 +35,24 @@
 
 [未来优化方向与验收目标](FUTURE-OPTIMIZATIONS.md)
 
-### v1.8.0 开发中 · 长输出精简
+## 日常工具
+
+### 查大文件与代码差异
+
+在仓库根目录运行下面的例子。只读一个声明或区间时，可直接指定名称或行号。改过预算或上下文后，`--if-unchanged` 会按新范围重新读取。
+
+```powershell
+node scripts/agy-read.mjs scripts/agy-health.mjs --symbol runHealthAudit
+node scripts/agy-read.mjs scripts/agy-health.mjs --pattern bundle_ready --context 0
+node scripts/agy-read.mjs scripts/agy-health.mjs --range 10:40 --if-unchanged
+node scripts/agy-read.mjs scripts/agy-health.mjs --mode diff
+```
+
+Git 差异分列已暂存和未暂存的修改，未跟踪文件会单独提示。非 Git 模式在本地状态目录保存文件摘要与最多 128 KiB 的开头预览，首次运行建立基线，后续与上一份比较。对不适合缓存正文的文件，避免使用非 Git 差异模式。工作区之外的文件不读取。
+
+只需概览安装状态时用 `node scripts/agy-health.mjs --effective --short`。需要定位具体缺件再将 `--short` 换为 `--pretty`。跳过版本探测可加 `--skip-version`。
+
+### 长输出精简
 
 在仓库根目录执行示例。已安装时可换用 `~/.gemini/config/scripts/agy-brief.mjs`。安装器保留已有全局规则，按需合并 [规则模板](rules/GEMINI.example.md) 中的精简建议。
 
@@ -41,7 +85,7 @@ node scripts/agy-map.mjs publishRelay restartReason
 
 首轮本机交替测 10 对，排除一对预热。分步执行文件清单、已跟踪状态、两次字面搜索，对照上述一次查询。101 个文件、3 个改动、两组命中数 2 和 10 均一致。中位耗时从 370 ms 降到 264 ms，P95 从 384 ms 降到 303 ms。原始输出 4210 字符，摘要 721 字符。摘要省略正文及部分路径，按需补读。此处测量本地命令，未测模型轮次和端到端交付时间。
 
-### v1.7.0 · 静默与选模
+### 静默与选模
 
 可以保持 Gemini App 打开。AGY 在独立的无窗口 Chrome 中执行网页任务。用 `--backend auto` 派发独立文本，用 `--backend background` 显式附带少量非敏感文本。需要仓库工具时选 `web`。原生任务模式仍受实例保护限制。见 [共存方案与实测](COEXIST-v1.7.md)。
 
@@ -70,9 +114,7 @@ node $cli status $r.job.job_id
 - 配好桌面目录后，auto 对 Office 或显式 isolated 且至少两份材料的单路任务选择桌面。Office 缺环境时拒绝。--local-only 在准备前拒绝云交接。--dry-run 桌面只验证输入并生成台账。
 - 每单最多 16 个工作区相对文件（单份 8 MiB，合计 16 MiB）。共享目录的任务可互见，禁止放入隐私资料。文件存放在任务子目录，未自动删除。任务交给 Gemini 后可能上传云端并经 Drive 中转。
 
-v1.6.0 演进中（P0–P3 已完成并验证，P4–P5 待评估），见 [GemLatch 0.7.2 升级方案](UPDATE-PLAN-v1.6.0.md) 与 [分阶段验收](ACCEPTANCE-v1.6.0.md)。已支持只读双路并发派单（`plan-swarm.mjs` + `run-swarm.ps1`）。
-
-围绕 **默认 High 主导 + 本地确定性脚本优先 + 按需调用 Flash / GemLatch 网页端** 的 Antigravity（AGY）省额配置与 8 个高频 Windows 插件整合库。
+早期网页方案见 [GemLatch 0.7.2 升级方案](UPDATE-PLAN-v1.6.0.md) 与 [分阶段验收](ACCEPTANCE-v1.6.0.md)。已支持只读双路并发派单（`plan-swarm.mjs` + `run-swarm.ps1`）。
 
 > 所有本机路径、代理端口、静态隧道域名与邮箱凭据均已脱敏并改为 `config.json` / 环境变量配置，不含私钥、Token 或运行日志。
 
@@ -80,7 +122,7 @@ v1.6.0 演进中（P0–P3 已完成并验证，P4–P5 待评估），见 [GemL
 
 ## 一、核心模块一览
 
-### 1. v1.5.0 使用说明
+### 1. 使用说明
 
 开发者先读 [AGENTS.md](AGENTS.md)。升级前查看 [验收记录](ACCEPTANCE.md)。
 
@@ -129,16 +171,20 @@ v1.6.0 演进中（P0–P3 已完成并验证，P4–P5 待评估），见 [GemL
 git clone https://github.com/wuuuuu123-32/agy-kit.git
 cd agy-kit
 
-# 1. 一键安装全部插件（8 个）、gemlatch-web 与 scripts/ 到 ~/.gemini/config/
-#    （可选 -Profile core 仅安装 token-guard + gemlatch-web + scripts/）
+# 先预演，查看 new_files、update_files、retire_files、drifted_skip
+& .\install.ps1 -DryRun
+
+# 默认安装 9 个插件、三个公共技能及脚本。只装 token-guard 插件可追加 -Profile core
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 
-# 2. 一键安装并配置本地省 Token MCP（context-mode + codegraph，可选指定 -Proxy）
-powershell -ExecutionPolicy Bypass -File .\scripts\install-token-tools.ps1
+# 可选扩展，需要联网。安装并配置本地省 Token MCP（context-mode + codegraph，可选指定 -Proxy）
+# powershell -ExecutionPolicy Bypass -File .\scripts\install-token-tools.ps1
 
 # 可选：如果还没有全局 GEMINI.md，可追加 -InstallGlobalRuleTemplate
 # 可选：只装指定插件，例如 -Plugins open-artifacts,desktop-control,token-guard
 ```
+
+预演仅列程序文件计划，未执行规则合并、注册或回滚。选择 `core` 不会卸载以前装过的插件。升级时可加 `-StrictBundle`，遇到漂移会保留相应文件并以 2 退出，其他文件可能已更新。先查看差异和备份，再决定如何合并。回退范围见[维护说明](docs/maintenance.md)。
 
 重装会保留安装目录中已有的 `mcp_config.json`。如果改过安装位置，请核对其中的脚本路径。桥接插件可在安装副本的对应服务下设置 `env`，用 `tools/list` 核对上游是否加载。请勿把本机配置写回仓库模板。
 

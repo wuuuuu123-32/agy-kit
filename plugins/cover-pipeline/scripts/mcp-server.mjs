@@ -59,7 +59,7 @@ async function ensureBooted() {
     const upstreamDir = process.env.AGY_COVER_PIPELINE_DIR || path.resolve(PLUGIN_ROOT, '..', 'dsh-cover-pipeline');
     const upstreamEntry = path.join(upstreamDir, 'src', 'index.js');
     if (!fs.existsSync(upstreamEntry)) {
-      throw new Error(`Missing dsh-cover-pipeline/src/index.js at ${upstreamEntry}. Set AGY_COVER_PIPELINE_DIR to your dsh-cover-pipeline directory.`);
+      throw Object.assign(new Error('upstream_missing'), { code: 'UPSTREAM_MISSING' });
     }
     const mod = await import(pathToFileURL(upstreamEntry).href);
     await mod.apply(makeCordisMockCtx(), {});
@@ -100,7 +100,9 @@ async function handleMessage(raw) {
     send({
       jsonrpc: '2.0',
       id,
-      error: { code: -32603, message: `cover-pipeline boot failed: ${e?.stack || e?.message || e}` },
+      error: { code: -32603, message: e?.code === 'UPSTREAM_MISSING'
+        ? '未找到可选组件。请核对 AGY_COVER_PIPELINE_DIR 指向的目录是否含 src/index.js，再重启服务。'
+        : '可选组件加载失败。请核对 AGY_COVER_PIPELINE_DIR、依赖和组件版本后重启服务。' },
     });
     return;
   }

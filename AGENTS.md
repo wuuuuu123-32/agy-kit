@@ -12,7 +12,7 @@
 ## 一、核心设计哲学
 
 1. **三层按需调度，默认 High 主导**：**High** 负责复杂推导、架构决策、疑难根因定位与终审；原生 `flash`/`flash_lite` 仅做批量视觉抽检、秒级信息过滤与规格冻结的机械改写（回传简短结论）；`gemlatch-web` 仅用于预计新增 `≥ 8,000 字` 独立长稿或过滤后仍需跨材料大综合且允许等待的场景（`≤ 5 页` 短交付、快改与精细排版禁走网页端）；确定性任务优先用本地脚本，不耗模型额度。
-2. **零外部 npm 依赖**：仓库根目录无 `package.json`/`node_modules`，全部 8 个插件与核心脚本仅依赖 Node.js 24+ 内置库（`node:fs`、`node:sqlite`、`node:test` 等）及 Windows PowerShell 5.1/7。唯一外部 CLI 工具为 `scripts/install-token-tools.ps1` 单独安装的 `context-mode` 与 `@colbymchenry/codegraph`。
+2. **零外部 npm 依赖**：仓库根目录无 `package.json`/`node_modules`，全部 9 个插件与核心脚本仅依赖 Node.js 24+ 内置库（`node:fs`、`node:sqlite`、`node:test` 等）及 Windows PowerShell 5.1/7。唯一外部 CLI 工具为 `scripts/install-token-tools.ps1` 单独安装的 `context-mode` 与 `@colbymchenry/codegraph`。
 3. **拒绝高频热路径钩子**：Windows 每次触发 Hook 都会冷启动 Node 进程（约 60–100 ms）。严禁注册 `PreToolUse: "*"` 或 `PostToolUse: "*"`；观测统计统一下沉至 `scripts/bench/` 离线脚本。
 
 ## 二、源码、安装目录与模块映射
@@ -21,6 +21,7 @@
 
 | 模块/路径 | 说明 | 关键入口与备注 |
 |---|---|---|
+| `plugins/quality-gate` | 本仓库原生 Hook | Stop 读取自主验收回执，检查缺项、失效和失败，按会话去重 |
 | `plugins/token-guard` | 本仓库原生 Hook | `PreInvocation` 增量提醒上下文；`Stop` 有界读取尾部，仅留交付定位，不触发续轮 |
 | `plugins/desktop-control` | 本仓库原生 MCP+Skill | `scripts/mcp-server.mjs` + `helper-client.mjs` + `win32-helper.ps1`（PS 5.1 按需常驻，空闲 90s 回收） |
 | `plugins/personal-memory` | 本仓库原生 MCP+Skill | 读写插件内 `notes/`，只读 `~/.mnemon/`；UUID 独占防同名覆盖，中文子串匹配 |
@@ -73,4 +74,4 @@ node scripts/bench/agy-speed.cjs --since 2026-12-01  # 仅当 qc.mismatch == 0 �
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-**验证基线提醒**：改 `plugins/` 桥接插件需按安装 `env` 核查 `tools/list`；`install.ps1` 保持 `core=1 / full=8` 插件数；不要用真实邮箱、已登录网页或有写入副作用的动作做默认回归。在 `agy-kit` 完成更新、通过双 Shell 回归测试与脱敏核查后，**默认直接运行 `install.ps1` 更新本地配置（保留个人配置），并 `git commit` 且推送 `origin/main`**（无需重复确认；仍严禁提交敏感/未追踪隐私文件；打 Git tag 按需确认）。
+**验证基线提醒**：改 `plugins/` 桥接插件需按安装 `env` 核查 `tools/list`；`install.ps1` 保持 `core=1 / full=9` 插件数；不要用真实邮箱、已登录网页或有写入副作用的动作做默认回归。在 `agy-kit` 完成更新、通过双 Shell 回归测试与脱敏核查后，**默认直接运行 `install.ps1` 更新本地配置（保留个人配置），并 `git commit` 且推送 `origin/main`**（无需重复确认；仍严禁提交敏感/未追踪隐私文件；打 Git tag 按需确认）。

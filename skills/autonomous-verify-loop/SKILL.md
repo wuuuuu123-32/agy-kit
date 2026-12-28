@@ -39,7 +39,7 @@ description: Agent 自主执行、机械验证、定向修复与重验闭环协�
 - 对照 [`references/human-boundary.md`](./references/human-boundary.md)：绿区小事直接做完不反问；黄区自主做完并附校验回执；红区（删用户文件/改注册表/付费登录/目标取舍）停下请人拍板。
 
 ### 3. 跑真实机械验证（自动写结构化回执；纯只读体检可加 `--no-receipt`）
-统一入口：`node ~/.gemini/config/skills/autonomous-verify-loop/scripts/auto-verify.mjs <子命令> [参数]`
+统一入口：`node "$HOME/.gemini/config/skills/autonomous-verify-loop/scripts/auto-verify.mjs" <子命令> [参数]`
 
 | 场景 | 机械校验命令 | 硬门禁（exit 1）vs 软线索（warn） |
 |---|---|---|

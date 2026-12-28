@@ -39,7 +39,7 @@ import {
   recordDesktopRelayRevision,
   runDesktopRelayDoctor,
 } from './desktop-relay.mjs';
-import { loadJobMeta, makeJobId, validateSafeRelativeFiles } from './handoff.mjs';
+import { classifyErrorCode, loadJobMeta, makeJobId, validateSafeRelativeFiles } from './handoff.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, lstatSync, writeFileSync, unlinkSync } from 'node:fs';
 import net from 'node:net';
@@ -258,11 +258,21 @@ function parseLastJsonLine(text) {
 
 export function formatShortReceipt(res) {
   if (!res || typeof res !== 'object') return res;
-  const maxBytes = res.ok === false ? 4096 : 1024;
+  const maxBytes = res.ok === false ? 4095 : 1023; // CLI 末尾另有换行
+  const job = res.job_id || res.job?.job_id || res.jobId || (typeof res.job === 'string' ? res.job : null);
+  const status = res.status || res.state || res.job?.status || null;
+  const reason = res.error || res.reason || res.error_reason || res.error_code || res.job?.error_reason;
+  const recovery = classifyErrorCode(status, typeof reason === 'string' ? reason : reason?.code);
+  const action = res.next_action || res.job?.next_action || recovery?.action;
+  const blocked = Boolean(res.neverRedispatch || res.never_redispatch || res.forbid_redispatch ||
+    res.job?.forbid_redispatch || res.exit_code === 22 || res.job?.exit_code === 22 ||
+    action === 'forbid_redispatch' || recovery?.code === 'send_unknown');
+  const rawError = typeof reason === 'string' ? reason : reason?.code || reason?.message;
+  const error = rawError ? redactText(rawError, 240) : null;
   const base = {
     ok: Boolean(res.ok),
-    job: res.job_id || res.job?.job_id || res.jobId || res.job || null,
-    status: res.status || res.state || null,
+    job: typeof job === 'string' ? job : null,
+    status: typeof status === 'string' ? status : null,
     backend: res.backend || res.job?.backend || null,
     mode: res.mode || res.job?.mode || null,
     monitor: res.monitor || null,
@@ -276,10 +286,12 @@ export function formatShortReceipt(res) {
     content_verified: false,
     reused: Boolean(res.reused || res.reusedJob),
     relay_cleaned: res.relay_cleaned ?? res.relayCleaned ?? null,
-    error: res.error || res.reason || res.error_reason || null,
-    never_redispatch: Boolean(res.neverRedispatch || res.forbid_redispatch),
-    truncated: false,
+    error,
+    never_redispatch: blocked,
+    truncated: Boolean(rawError && String(rawError).length > 240),
   };
+  if (typeof action === 'string' && /^[a-z_]{1,64}$/.test(action)) base.next_action = action;
+  if (res.can_recover === true || res.job?.can_recover === true) base.can_recover = true;
   if (res.trigger_text && !res.reused && !res.reusedJob) base.trigger = res.trigger_text;
   if (res.resume_trigger_text) base.resume_trigger = res.resume_trigger_text;
   let encoded = JSON.stringify(base);
@@ -292,9 +304,13 @@ export function formatShortReceipt(res) {
   if (Buffer.byteLength(encoded, 'utf8') <= maxBytes) return base;
   return {
     ok: Boolean(res.ok),
-    job: base.job,
-    status: base.status,
-    error: base.error ? String(base.error).slice(0, 60) : null,
+    job: base.job && /^[a-z0-9_-]{1,128}$/i.test(base.job) ? base.job : null,
+    status: base.status && /^[a-z0-9_-]{1,64}$/i.test(base.status) ? base.status : null,
+    error: base.error ? base.error.slice(0, 60) : null,
+    next_action: base.next_action,
+    can_recover: base.can_recover,
+    never_redispatch: blocked,
+    content_verified: false,
     truncated: true,
   };
 }
@@ -1370,6 +1386,18 @@ async function handleBatchCommand(action, opts, jobsDir) {
 }
 
 export async function runCli(argv) {
+  if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
+    return {
+      ok: true, readOnly: true,
+      usage: 'gemlatch-cli.mjs <命令> [选项]',
+      readOnlyCommands: [
+        'jobs [--limit 20]  列出本地记录',
+        'status <job_id> [--short]  查单，不重派',
+        'relay status  查接力队列状态',
+      ],
+      hint: '使用 --jobs-dir <目录> 指定记录位置。超时先核对原任务与产物，避免重复派发。完成、取回与内容验收是不同状态。',
+    };
+  }
   const { command, positional, opts } = parseCliArgs(argv);
   if(opts.inlineHost&&command!=='host')return {ok:false,reason:'param_conflict',neverRedispatch:true};
   const jobsDir = opts.jobsDir

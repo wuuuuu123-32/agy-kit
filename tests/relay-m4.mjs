@@ -9,6 +9,25 @@ import { usageReport } from '../gemlatch-web/relay-brief.mjs';
 import { journal } from '../gemlatch-web/relay-journal.mjs';
 import { drainOutbox, reconcileAfterRestart, sanitizeT3Notice } from '../gemlatch-web/relay-t3.mjs';
 
+test('短回执保留禁止重派和只读恢复提示，不携带整个任务对象', () => {
+  const pending = formatShortReceipt({ ok: true, job: { status: 'send_unknown', body: 'private-fixture' } });
+  assert.ok(pending.never_redispatch);
+  assert.equal(pending.next_action, 'forbid_redispatch');
+  assert.doesNotMatch(JSON.stringify(pending), /private-fixture/);
+  const review = formatShortReceipt({ ok: false, job: { job_id: 'J', exit_code: 22, can_recover: true },
+    status: 'needs_review', next_action: 'read_only_recover', backend: 'x'.repeat(5000) });
+  assert.equal(review.job, 'J');
+  assert.ok(review.truncated && review.can_recover && review.never_redispatch);
+  assert.equal(review.next_action, 'read_only_recover');
+  assert.equal(review.content_verified, false);
+  for (const ok of [true, false]) {
+    const huge = formatShortReceipt({ ok, never_redispatch: true, job_id: '字'.repeat(5000),
+      status: 'x'.repeat(5000), error: 'E'.repeat(8000) });
+    assert.ok(huge.truncated && huge.never_redispatch);
+    assert.ok(Buffer.byteLength(JSON.stringify(huge) + '\n') <= (ok ? 1024 : 4096));
+  }
+});
+
 test('M4-01) formatShortReceipt 常规 <= 1 KiB、异常 <= 4 KiB 且带 truncated 标记', () => {
   const normal = formatShortReceipt({
     ok: true,

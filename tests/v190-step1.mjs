@@ -52,7 +52,7 @@ test('install.ps1 -SyncGlobalRules 首次安装、保留自定义内容更新、
   assert.ok(afterSync.includes('个人规则 A：永远保留'));
   assert.ok(afterSync.includes('个人尾注 B：也必须保留'));
   assert.equal(afterSync.includes('旧的受管内容'), false);
-  assert.match(afterSync, /agy-health\.mjs --effective/);
+  assert.match(afterSync, /agy-health\.mjs["']?\s+--effective/);
 
   const baks1 = fs.readdirSync(target).filter((f) => f.startsWith('GEMINI.md.bak.'));
   assert.equal(baks1.length, 1);

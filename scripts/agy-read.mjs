@@ -210,7 +210,7 @@ async function readOutline(realPath, lang, budget) {
   }
   let text = items.join('\n');
   if (truncated) {
-    text += `\n... [已按预算 ${budget} 截断，可用 --mode range ${nextLine}:${totalLines} 续读]`;
+    text += `\n... [已按预算 ${budget} 截断，可用 --mode range --range ${nextLine}:${totalLines} 续读]`;
   }
   return { mode: 'outline', lang, total_lines: totalLines, items: items.length, truncated, text };
 }
@@ -223,6 +223,7 @@ async function readRange(realPath, startLine, endLine, budget) {
   let used = 0;
   let truncated = false;
   let lastShown = start - 1;
+  let partialLine = false;
   const stream = fs.createReadStream(realPath, { encoding: 'utf8' });
   const rl = createInterface({ input: stream, crlfDelay: Infinity });
   for await (const line of rl) {
@@ -246,6 +247,7 @@ async function readRange(realPath, startLine, endLine, budget) {
     lastShown = lineNo;
     if (chunk.length < formatted.length) {
       truncated = true;
+      partialLine = true;
       rl.close();
       stream.destroy();
       break;
@@ -254,7 +256,9 @@ async function readRange(realPath, startLine, endLine, budget) {
   let text = out.join('\n');
   if (truncated) {
     const endHint = Number.isFinite(reqEnd) ? reqEnd : '';
-    text += `\n... [已按预算 ${budget} 截断，可用 --mode range ${lastShown + 1}:${endHint} 续读]`;
+    const hint = partialLine ? `第 ${lastShown} 行过长，请增大 --budget 或按列查看`
+      : `可用 --mode range --range ${lastShown + 1}:${endHint} 续读`;
+    text += `\n... [已按预算 ${budget} 截断，${hint}]`;
   }
   return {
     mode: 'range',
@@ -288,7 +292,7 @@ async function readSymbol(realPath, lang, symbolName, budget) {
       ambiguous: true,
       candidates: matches.length,
       matches: matches.slice(0, 30),
-      text: `符号 ${symbolName} 存在 ${matches.length} 个候选定义，请用 --mode range <起:止> 精确读取:\n${list}`,
+      text: `符号 ${symbolName} 存在 ${matches.length} 个候选定义，请用 --mode range --range <起:止> 精确读取:\n${list}`,
     };
   }
 
@@ -360,7 +364,7 @@ async function readSymbol(realPath, lang, symbolName, budget) {
   const end = start + Math.max(0, lines.length - 1);
   let text = lines.join('\n');
   if (degraded) {
-    text += `\n... [边界未完全闭合或超限(degraded)，可用 --mode range ${end + 1}:${end + 120} 续读]`;
+    text += `\n... [边界未完全闭合或超限(degraded)，可用 --mode range --range ${end + 1}:${end + 120} 续读]`;
   }
   return {
     mode: 'symbol',
@@ -377,7 +381,7 @@ async function readSymbol(realPath, lang, symbolName, budget) {
 
 async function readSearch(realPath, pattern, contextLines, budget) {
   if (!pattern) return { ok: false, error: 'missing_pattern' };
-  const ctx = Math.max(0, Math.min(8, Number(contextLines) || 2));
+  const ctx = Number.isFinite(Number(contextLines)) ? Math.max(0, Math.min(8, Math.floor(Number(contextLines)))) : 2;
   let matcher;
   try {
     const re = new RegExp(pattern, 'i');
@@ -388,136 +392,110 @@ async function readSearch(realPath, pattern, contextLines, budget) {
   }
 
   const ring = [];
-  const intervals = [];
-  let totalMatches = 0;
-  let lineNo = 0;
-  const lineCache = new Map();
+  let totalMatches = 0, totalRanges = 0, shownRanges = 0;
+  let lineNo = 0, through = 0, lastShown = 0, nextLine = null;
+  let text = '';
+  function show(no, line) {
+    if (no <= lastShown || nextLine !== null) return;
+    const separate = !lastShown || no > lastShown + 1;
+    const sep = !lastShown ? '' : separate ? '\n---\n' : '\n';
+    const entry = no + ': ' + line;
+    if (text && text.length + sep.length + entry.length > budget) {
+      nextLine = no;
+      return;
+    }
+    if (separate) shownRanges++;
+    text += sep + entry.slice(0, budget);
+    lastShown = no;
+    if (entry.length > budget) nextLine = no;
+  }
 
+  // 预算用完后继续统计命中，不保留全文或无限增长的区间表。
   const rl = createInterface({ input: fs.createReadStream(realPath, { encoding: 'utf8' }), crlfDelay: Infinity });
   for await (const line of rl) {
     lineNo++;
     if (matcher(line)) {
       totalMatches++;
-      const s = Math.max(1, lineNo - ctx);
-      const e = lineNo + ctx;
-      if (intervals.length && s <= intervals[intervals.length - 1].end + 1) {
-        intervals[intervals.length - 1].end = Math.max(intervals[intervals.length - 1].end, e);
-      } else {
-        intervals.push({ start: s, end: e });
-      }
-      if (lineCache.size < 2000) {
-        for (const r of ring) lineCache.set(r.no, r.text);
-        lineCache.set(lineNo, line);
-      }
-    } else if (intervals.length && lineNo <= intervals[intervals.length - 1].end && lineCache.size < 2000) {
-      lineCache.set(lineNo, line);
+      if (!through || lineNo - ctx > through + 1) totalRanges++;
+      through = lineNo + ctx;
+      for (const item of ring) show(item.no, item.line);
     }
-    ring.push({ no: lineNo, text: line });
-    if (ring.length > ctx + 1) ring.shift();
-  }
-
-  if (!totalMatches) {
-    return { mode: 'search', pattern, total_matches: 0, shown_matches: 0, text: `未命中: ${pattern}` };
-  }
-
-  const blocks = [];
-  let used = 0;
-  let truncated = false;
-  let shownRanges = 0;
-  let lastLine = 0;
-  for (const iv of intervals) {
-    const chunkLines = [];
-    for (let ln = iv.start; ln <= Math.min(iv.end, lineNo); ln++) {
-      if (lineCache.has(ln)) {
-        chunkLines.push(`${ln}: ${lineCache.get(ln)}`);
-        lastLine = ln;
-      }
-    }
-    if (!chunkLines.length) continue;
-    const block = chunkLines.join('\n');
-    const sep = blocks.length ? '\n---\n' : '';
-    if (blocks.length > 0 && used + sep.length + block.length > budget) {
-      truncated = true;
-      break;
-    }
-    const piece = block.length > budget ? block.slice(0, budget) : block;
-    blocks.push(piece);
-    used += sep.length + piece.length;
-    shownRanges++;
-    if (piece.length < block.length) {
-      truncated = true;
-      break;
+    if (lineNo <= through) show(lineNo, line);
+    if (ctx && nextLine === null) {
+      ring.push({ no: lineNo, line: line.slice(0, budget + 1) });
+      if (ring.length > ctx) ring.shift();
     }
   }
-  let text = blocks.join('\n---\n');
+  if (!totalMatches) return { mode: 'search', pattern, total_matches: 0, shown_matches: 0, text: `未命中: ${pattern}` };
+  const truncated = nextLine !== null;
   if (truncated) {
-    text += `\n... [已按预算 ${budget} 截断，总命中 ${totalMatches} 处，可用 --mode range ${lastLine + 1}:${lineNo} 续读]`;
+    const hint = nextLine === lastShown ? '单行超长，请增大 --budget' : `可用 --mode range --range --range ${nextLine}:${lineNo} 续读`;
+    text += `\n... [已按预算 ${budget} 截断，总命中 ${totalMatches} 处，${hint}]`;
   }
-  return {
-    mode: 'search',
-    pattern,
-    total_matches: totalMatches,
-    shown_ranges: shownRanges,
-    total_ranges: intervals.length,
-    truncated,
-    text,
-  };
+  return { mode: 'search', pattern, total_matches: totalMatches, shown_ranges: shownRanges, total_ranges: totalRanges, truncated, text };
 }
 
-function readDiff(realWs, realPath, relPath, stateDir, budget) {
+function readDiff(realWs, realPath, relPath, stateDir, budget, digest) {
+  const git = (...args) => execFileSync('git', ['--no-optional-locks', '--literal-pathspecs', ...args], {
+    cwd: realWs, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    timeout: 8000, maxBuffer: 4 * 1024 * 1024,
+  });
   let inGit = false;
   try {
-    const out = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
-      cwd: realWs,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-    });
-    inGit = out.trim() === 'true';
-  } catch {}
+    inGit = git('rev-parse', '--is-inside-work-tree').trim() === 'true';
+  } catch (err) {
+    if (err.code !== 'ENOENT' && !/not a git repository/i.test(String(err.stderr))) {
+      return { ok: false, error: 'git_status_unavailable' };
+    }
+  }
 
   if (inGit) {
-    let diffText = '';
     try {
-      diffText = execFileSync('git', ['diff', '-U3', '--', relPath], {
-        cwd: realWs,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        windowsHide: true,
-      });
-      if (!diffText.trim()) {
-        diffText = execFileSync('git', ['diff', '--cached', '-U3', '--', relPath], {
-          cwd: realWs,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-          windowsHide: true,
-        });
+      const args = ['--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--', relPath];
+      const unstaged = git('diff', ...args);
+      const staged = git('diff', '--cached', ...args);
+      const sections = [];
+      if (staged.trim()) sections.push('[已暂存]\n' + staged.trimEnd());
+      if (unstaged.trim()) sections.push('[未暂存]\n' + unstaged.trimEnd());
+      if (!sections.length) {
+        if (!git('ls-files', '-z', '--', relPath)) {
+          return { mode: 'diff', source: 'git', changed: null, reason: 'untracked',
+            text: `[UNTRACKED] ${relPath} 未跟踪，无法确定相对基线的变化` };
+        }
+        return { mode: 'diff', source: 'git', changed: false, truncated: false, text: `[NO_DIFF] ${relPath} 当前无未提交差异` };
       }
-    } catch {}
-    if (!diffText.trim()) {
-      return { mode: 'diff', source: 'git', changed: false, truncated: false, text: `[NO_DIFF] ${relPath} 当前无未提交差异` };
+      const diffText = sections.join('\n');
+      const truncated = diffText.length > budget;
+      return {
+        mode: 'diff', source: 'git', changed: true, staged: Boolean(staged.trim()), unstaged: Boolean(unstaged.trim()),
+        truncated, text: truncated ? `${diffText.slice(0, budget)}\n... [diff 已按预算 ${budget} 截断]` : diffText,
+      };
+    } catch {
+      return { ok: false, error: 'git_diff_unavailable' };
     }
-    const truncated = diffText.length > budget;
-    return {
-      mode: 'diff',
-      source: 'git',
-      changed: true,
-      truncated,
-      text: truncated ? `${diffText.slice(0, budget)}\n... [diff 已按预算 ${budget} 截断]` : diffText.trimEnd(),
-    };
   }
 
-  // 非 Git 仓库回退本地基线对比
-  const baseFile = stateFileFor(stateDir, realPath, 'baseline', 'snapshot');
-  const current = fs.readFileSync(realPath, 'utf8').slice(0, 128 * 1024);
-  if (!fs.existsSync(baseFile)) {
-    fs.mkdirSync(path.dirname(baseFile), { recursive: true });
-    fs.writeFileSync(baseFile, current, 'utf8');
+  // 非 Git 文件只保留有限预览，用完整摘要判断尾部是否有变动。
+  const baseFile = stateFileFor(stateDir, realPath, 'baseline', 'snapshot-v2');
+  const previous = readJsonSafe(baseFile);
+  const fd = fs.openSync(realPath, 'r');
+  const buf = Buffer.alloc(128 * 1024);
+  let current;
+  try { current = buf.toString('utf8', 0, fs.readSync(fd, buf, 0, buf.length, 0)); }
+  finally { fs.closeSync(fd); }
+  if (previous?.sha256 !== digest.sha256 || typeof previous?.preview !== 'string') {
+    writeJsonAtomic(baseFile, { sha256: digest.sha256, preview: current });
+  }
+  if (!previous || typeof previous.preview !== 'string' || !previous.sha256) {
     return { mode: 'diff', source: 'baseline', changed: false, reason: 'no_diff_baseline', text: `[NO_DIFF_BASELINE] 已记录 ${relPath} 基线快照` };
   }
-  const prev = fs.readFileSync(baseFile, 'utf8');
-  if (prev === current) {
+  if (previous.sha256 === digest.sha256) {
     return { mode: 'diff', source: 'baseline', changed: false, truncated: false, text: `[NO_DIFF] ${relPath} 与本地基线一致` };
+  }
+  const prev = previous.preview;
+  if (prev === current) {
+    return { mode: 'diff', source: 'baseline', changed: true, truncated: true,
+      text: '[CHANGED] 文件摘要已变化，前 128 KiB 预览相同。请指定范围复核后续内容。' };
   }
   const prevLines = prev.split(/\r?\n/);
   const curLines = current.split(/\r?\n/);
@@ -529,15 +507,16 @@ function readDiff(realWs, realPath, relPath, stateDir, budget) {
       if (i < curLines.length) changes.push(`+${i + 1}: ${curLines[i]}`);
     }
   }
-  fs.writeFileSync(baseFile, current, 'utf8');
-  const joined = changes.join('\n');
-  const truncated = joined.length > budget;
+  const joined = changes.join('\n') || '[CHANGED] 文件摘要已变化，请核对换行或编码。';
+  const partial = fs.statSync(realPath).size > buf.length || Buffer.byteLength(prev) >= buf.length;
+  const truncated = joined.length > budget || partial;
   return {
     mode: 'diff',
     source: 'baseline',
     changed: true,
     truncated,
-    text: truncated ? `${joined.slice(0, budget)}\n... [diff 已按预算 ${budget} 截断]` : joined,
+    text: joined.slice(0, budget) + (joined.length > budget ? `\n... [diff 已按预算 ${budget} 截断]` : '') +
+      (partial ? '\n[仅比较前 128 KiB 的内容，后续仍可能有其他差异]' : ''),
   };
 }
 
@@ -584,10 +563,11 @@ export async function readSmartFile(options = {}) {
     : mode === 'search' ? String(options.pattern || '')
     : mode === 'range' ? String(options.range || '')
     : '';
-  const stFile = stateFileFor(stateDir, realPath, mode, selector);
+  const view = JSON.stringify([selector, budget, mode === 'search' ? options.context ?? 2 : null]);
+  const stFile = stateFileFor(stateDir, realPath, mode, view);
   const digest = await computeFileDigest(realPath);
 
-  if (options.ifUnchanged) {
+  if (options.ifUnchanged && mode !== 'diff') {
     const prev = readJsonSafe(stFile);
     if (prev && prev.size === stat.size && prev.sha256 === digest.sha256) {
       return {
@@ -613,11 +593,15 @@ export async function readSmartFile(options = {}) {
     res = await readSearch(realPath, options.pattern, options.context, budget);
   } else if (mode === 'range') {
     const m = String(options.range || '1:120').match(/^(\d+)(?::(\d*))?$/);
-    const s = m ? Number(m[1]) : 1;
+    if (!m || !Number.isSafeInteger(Number(m[1])) || Number(m[1]) < 1 ||
+        (m[2] && (!Number.isSafeInteger(Number(m[2])) || Number(m[2]) < Number(m[1])))) {
+      return { ok: false, error: 'invalid_range' };
+    }
+    const s = Number(m[1]);
     const e = m && m[2] ? Number(m[2]) : null;
     res = await readRange(realPath, s, e, budget);
   } else if (mode === 'diff') {
-    res = readDiff(realWs, realPath, relPath, stateDir, budget);
+    res = readDiff(realWs, realPath, relPath, stateDir, budget, digest);
   } else {
     return { ok: false, error: 'unknown_mode', mode };
   }
@@ -643,6 +627,8 @@ function parseCliArgs(argv) {
   const opts = { file: '', mode: '', symbol: '', pattern: '', range: '', context: 2, budget: DEFAULT_BUDGET, ifUnchanged: false, workspace: '', stateDir: '', json: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (['--mode', '--symbol', '--pattern', '--range', '--context', '--budget', '--workspace', '--state-dir'].includes(a)
+        && !argv[i + 1]) throw Error('选项缺少参数，请使用 --help 核对用法');
     if (a === '--mode') opts.mode = argv[++i] || '';
     else if (a === '--symbol') opts.symbol = argv[++i] || '';
     else if (a === '--pattern') opts.pattern = argv[++i] || '';
@@ -654,12 +640,27 @@ function parseCliArgs(argv) {
     else if (a === '--if-unchanged') opts.ifUnchanged = true;
     else if (a === '--json') opts.json = true;
     else if (!a.startsWith('--') && !opts.file) opts.file = a;
+    else if (opts.mode === 'range' && !opts.range && /^\d+(:\d*)?$/.test(a)) opts.range = a;
+    else throw Error('未知参数，请使用 --help 核对用法');
   }
   return opts;
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
-  const opts = parseCliArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(JSON.stringify({usage:'agy-read.mjs <文件> [--mode outline|symbol|search|range|diff] [--budget 500..24000] [--json]\n' +
+      '定位用 --symbol <名称> 或 --pattern <表达式> [--context 0..8]。按行读取用 --range 10:50。\n' +
+      '--if-unchanged 按视图跳过重复内容。diff 每次重查，非 Git 文件会保存本地基线预览。'}));
+    process.exit(0);
+  }
+  let opts;
+  try { opts = parseCliArgs(argv); }
+  catch (err) {
+    if (argv.includes('--json')) console.log(JSON.stringify({ ok: false, error: 'invalid_argument' }));
+    else console.error('[agy-read] ' + err.message);
+    process.exit(2);
+  }
   readSmartFile(opts)
     .then((res) => {
       if (opts.json) {

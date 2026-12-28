@@ -17,11 +17,18 @@
 
 ```powershell
 $cli = '.\scripts\agy-work.mjs'
+node $cli snapshot control-center --short --workspace "$PWD"
+node $cli snapshot show --short --workspace "$PWD"
 node $cli snapshot show --workspace "$PWD"
 node $cli task preview --workspace "$PWD" --taskId T-example
 ```
 
-带 JSON 的调用仍需显式 --stdin，测试时用独立 --db。CLI 默认写出 JSON，文字界面取 data.summary。返回的记录时间与本次读取时间不同。快照仅聚合本地任务、关键文件和作业引用；没有任务记录时，不能据此判断外部作业不存在。工作区最多取 50 项，文字优先显示需核对的 5 项。已知任务可再按 taskId 查看。
+带 JSON 的调用仍需显式 `--stdin`，测试时用独立 `--db`。CLI 默认写出 JSON。工作区最多取 50 项，记录时间与本次读取时间不同。没有任务记录时，不能据此判断外部作业不存在。
+
+- `snapshot control-center --short` 返回 `data.controlCenterText` 和各组计数。按完整快照分组，受阻、取消和已完成分列。需要所有明细时去掉 `--short`。
+- `snapshot show --short` 返回 `data.summary` 和前五项的编号、状态与修订号。检查 `truncated` 和 `unknowns`，按需用 `snapshot show <任务编号>` 核对文件、作业与时间。指定编号无匹配只代表本项目未找到该编号。
+- 遇到 `WORKSPACE_MISMATCH` 核对工作目录与工作区键。遇到 `SNAPSHOT_UNAVAILABLE` 或 `SCHEMA_UNSUPPORTED` 保留工作库，先核对读取权限、写入活动与软件版本。
+- `--db 路径` 和 `--db=路径` 均可指定工作库。`task clear` 会清空所选工作库的整个任务索引。带编号或工作区筛选时会拒绝执行，避免误清除其他项目。
 
 |入口|读取与副作用|
 |---|---|

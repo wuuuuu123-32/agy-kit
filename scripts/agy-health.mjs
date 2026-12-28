@@ -63,6 +63,7 @@ function checkVersions({ skipVersion = false } = {}) {
     ].join('; ');
     const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], {
       encoding: 'utf8',
+      windowsHide: true,
       timeout: 5000,
     });
     if (r.status === 0 && r.stdout) {
@@ -92,6 +93,7 @@ function checkVersions({ skipVersion = false } = {}) {
     process.platform === 'win32'
       ? spawnSync('cmd.exe', ['/d', '/s', '/c', 'agy --version'], {
           encoding: 'utf8',
+          windowsHide: true,
           timeout: 3000,
         })
       : spawnSync('agy', ['--version'], {
@@ -739,29 +741,44 @@ function scanInstallDrift(configDir, resolvedRepo) {
     'skills/gemlatch-web/scripts/desktop-relay.mjs',
     'skills/gemlatch-web/scripts/diagnose-ttft.mjs',
   ];
-  const missingRequired = requiredModules.filter((rel) => !existsSync(join(configDir, rel)));
-  if (!manifest || !manifest.files || typeof manifest.files !== 'object') {
+  // 旧清单沿用固定模块检查。明确跳过网页组件的新安装不应被判为混装。
+  const missingRequired = manifest?.gemlatch_managed === false ? []
+    : requiredModules.filter((rel) => !existsSync(join(configDir, rel)));
+  if (!manifest?.files || typeof manifest.files !== 'object' ||
+      Array.isArray(manifest.files) || !Object.keys(manifest.files).length) {
+    const present = existsSync(manifestPath);
     return {
-      manifest_exists: false,
+      manifest_exists: present,
       release_version: null,
       install_ready: false,
       bundle_ready: false,
-      status_bucket: missingRequired.length > 0 ? 'mixed_not_ready' : 'unknown',
+      status_bucket: present ? 'invalid_manifest' : missingRequired.length > 0 ? 'mixed_not_ready' : 'unknown',
       drifted_skipped: [],
       missing_required: missingRequired,
       checked: 0,
-      drifted,
+      drifted: present ? [{ file: '安装清单', reason: 'invalid_manifest' }] : drifted,
     };
   }
   const driftedSkipped = Array.isArray(manifest.drifted_skipped) ? manifest.drifted_skipped : [];
   let checked = 0;
   for (const [relKey, deployedHash] of Object.entries(manifest.files)) {
+    if (!/^(scripts|skills|plugins)\//.test(relKey) ||
+        /[\\:\x00-\x1f]/.test(relKey) || relKey.split('/').some(p => !p || p === '.' || p === '..')) {
+      drifted.push({ file: '[无效清单项]', reason: 'invalid_path' });
+      continue;
+    }
     const absDst = join(configDir, relKey);
-    if (!existsSync(absDst)) continue;
-    checked += 1;
+    if (!existsSync(absDst)) {
+      if (!missingRequired.includes(relKey)) missingRequired.push(relKey);
+      continue;
+    }
     try {
+      if (!statSync(absDst).isFile()) throw new Error('not_file');
       const curHash = createHash('sha256').update(readFileSync(absDst)).digest('hex').toLowerCase();
-      if (deployedHash && curHash !== String(deployedHash).toLowerCase()) {
+      checked += 1;
+      if (!/^[a-f0-9]{64}$/i.test(deployedHash || '')) {
+        drifted.push({ file: relKey, reason: 'invalid_hash' });
+      } else if (curHash !== String(deployedHash).toLowerCase()) {
         drifted.push({ file: relKey, reason: 'local_modified_since_install' });
       } else if (resolvedRepo) {
         const repoMap = relKey.startsWith('skills/gemlatch-web/scripts/')
@@ -774,7 +791,9 @@ function scanInstallDrift(configDir, resolvedRepo) {
           }
         }
       }
-    } catch {}
+    } catch {
+      drifted.push({ file: relKey, reason: 'comparison_failed' });
+    }
   }
   const installReady = manifest.install_ready !== false && driftedSkipped.length === 0;
   const bundleReady = installReady && missingRequired.length === 0 && drifted.length === 0;
@@ -944,7 +963,7 @@ export function checkEffective({
     const ruleSizeOk = ruleExists && ruleBytes <= WARN_RULE_BYTES;
     const l2 = ruleExists && ruleMarkerCheck.valid && ruleSizeOk;
     const l3 = l2;
-    const l4 = l3 && (manualVerifyOk('global_rules_managed') || (ruleHasKeyword(/高上下文保模|缓存/) && ruleHasKeyword(/agy-health\.mjs --effective/)));
+    const l4 = l3 && (manualVerifyOk('global_rules_managed') || (ruleHasKeyword(/高上下文保模|缓存/) && ruleHasKeyword(/agy-health\.mjs["']?\s+--effective/)));
     const gaps = [];
     if (!ruleExists) gaps.push('缺少全局 GEMINI.md');
     else if (!ruleMarkerCheck.valid) gaps.push(`受管区块标记异常(${ruleMarkerCheck.reason})，可用 install.ps1 -SyncGlobalRules 同步`);
@@ -1346,8 +1365,35 @@ export function runHealthAudit({
       days,
       env,
     });
+    if (result.effective.install_drift.manifest_exists && !result.effective.summary.bundle_ready &&
+        result.overall_status === 'ok') result.overall_status = 'warn';
   }
   return result;
+}
+
+// 快速判断是否需要展开。不要把工作区路径、日志内容或作业标识带入简版。
+export function summarizeHealthAudit(report) {
+  const summary = {
+    ok: report.ok, read_only: true, overall_status: report.overall_status,
+    checks: Object.fromEntries(['versions', 'rules', 'ecosystem', 'task_logs', 'channels']
+      .map(key => [key, report[key].skipped ? 'skipped' : report[key].status])),
+  };
+  if (report.effective) {
+    const { install_drift: bundle, summary: s, modules } = report.effective;
+    summary.bundle = {
+      status: bundle.status_bucket, ready: bundle.bundle_ready, release: bundle.release_version,
+      manifest: bundle.manifest_exists, checked: bundle.checked,
+      missing: bundle.missing_required.length, drifted: bundle.drifted.length, skipped: bundle.drifted_skipped.length,
+    };
+    summary.modules = {
+      total: s.total, installed: s.installed_count, used: s.used_count,
+      attention: modules.filter(m => m.gap).map(m => m.id),
+    };
+  }
+  if (summary.overall_status !== 'ok' || summary.bundle?.ready === false || summary.modules?.attention.length) {
+    summary.hint = '去掉 --short，加 --pretty 查看具体缺口。安装前用 -DryRun 预览。';
+  }
+  return summary;
 }
 
 function badge(status) {
@@ -1440,6 +1486,16 @@ export function formatPrettyReport(rep) {
     lines.push(
       `   - 汇总: 总计=${s.total}, 已安装=${s.installed_count}, 已配置=${s.configured_count}, 已加载=${s.loaded_count}, 已验证=${s.verified_count}, 已使用=${s.used_count}, 缺规则=${s.missing_rule_count}, 待修复=${s.needs_attention_count}, 未安装=${s.not_installed_count}, 漂移=${s.drift_count || 0}, 套件就绪=${s.bundle_ready === true ? '是' : s.bundle_ready === false ? '否' : '未知'}(${s.release_version || '未知'}), 排除模拟单=${s.synthetic_jobs_excluded || 0}`
     );
+    const drift = ef.install_drift;
+    if (drift?.manifest_exists && !drift.bundle_ready) {
+      for (const [label, files] of [
+        ['缺失', drift.missing_required], ['保留本地修改', drift.drifted_skipped],
+        ['差异或无法比对', drift.drifted.map(d => d.file)],
+      ]) {
+        if (files.length) lines.push(`   - ${label} ${files.length} 项：${files.slice(0, 3).join('、')}${files.length > 3 ? ' 等' : ''}`);
+      }
+      lines.push('   - 先在仓库运行 .\\install.ps1 -DryRun 核对安装目标和差异，保留本地修改后再修复。');
+    }
     if (ef.desktop_compliance) {
       const dc = ef.desktop_compliance;
       lines.push(
@@ -1477,6 +1533,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--pretty') opts.pretty = true;
+    else if (a === '--short') opts.short = true;
     else if (a === '--skip-version') opts.skipVersion = true;
     else if (a === '--effective') opts.effective = true;
     else if (a === '--explain-task' && i + 1 < argv.length) opts.explainTask = argv[++i];
@@ -1495,7 +1552,17 @@ function parseArgs(argv) {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   (async () => {
     try {
-      const opts = parseArgs(process.argv.slice(2));
+      const argv = process.argv.slice(2);
+      if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
+        console.log(JSON.stringify({
+          ok: true, read_only: true,
+          usage: 'agy-health.mjs [--short | --pretty] [--skip-version] [--workspace <路径>] [--gemini-home <目录>]',
+          effective: '--effective [--days 7] [--repo-root <源码目录>]  核对安装、差异与近期使用证据',
+          task: '--explain-task <任务编号> [--work-db <路径>] [--target-root <安装目录>]  解释任务证据',
+        }));
+        return;
+      }
+      const opts = parseArgs(argv);
       if (opts.explainTask) {
         const verifyUrl = new URL('./work/verify.mjs', import.meta.url);
         const mod = await import(verifyUrl);
@@ -1512,11 +1579,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         }
         return;
       }
+      if (opts.targetRoot || opts.workDb) throw new Error('--target-root 和 --work-db 仅用于 --explain-task。体检隔离安装请用 --gemini-home 指定 config 的父目录。');
+      if (opts.short && opts.pretty) throw new Error('--short 和 --pretty 请只选一种。');
       const report = runHealthAudit(opts);
       if (opts.pretty) {
         process.stdout.write(formatPrettyReport(report) + '\n');
       } else {
-        process.stdout.write(JSON.stringify(report) + '\n');
+        process.stdout.write(JSON.stringify(opts.short ? summarizeHealthAudit(report) : report) + '\n');
       }
     } catch (err) {
       process.stdout.write(JSON.stringify({ ok: false, error: err?.message || String(err) }) + '\n');

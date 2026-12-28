@@ -1,5 +1,28 @@
 # 更新日志
 
+## v1.9.6 (2026-12-28)
+
+- **安装、升级、体检与验收对齐（`install.ps1`、`scripts/agy-health.mjs`、`skills/autonomous-verify-loop/scripts/auto-verify.mjs`）**：
+  - 统一安装清单变量并新增 `gemlatch_managed` 标记，修复预演重复计数、`DryRun` 与回滚组合写盘、跳过网页模块误报缺件、以及升级清理误删本地手改旧模块等问题。
+  - `agy-health.mjs` 识别缺件与损坏清单（`invalid_manifest`），新增 `--short` 与 `--help`（与 `--pretty` 互斥）；`auto-verify.mjs ship verify-install` 改为默认对照安装器托管清单，移走受管入口时准确失败。
+  - 安装清单发布版本同步更新为 `v1.9.6`（此前滞留在 `v1.9.4`）。
+- **公共抽取、回归路由与维护导航**：
+  - 新增 `scripts/work/git-context.mjs`，将 Git 根目录、公共目录、`HEAD` 和分支探测合并为单次 `git rev-parse --path-format=absolute` 调用，供 `tasks.mjs` 与 `agy-resume.mjs` 复用。
+  - 重组 `scripts/agy-regress.mjs` 路由组结构（去除数字下标映射），补齐 `agy-read.mjs`、`control-center.mjs` 独立回归组及 `--help`。
+  - 新增 `docs/maintenance.md` 排障与升级回退指南；更新 `README.md`、`AGENTS.md`（修正插件数 `core=1 / full=9` 并补录 `plugins/quality-gate`）与 `WORK-FOUNDATION.md`。
+- **日常 CLI、控制中心、快照与证据判定加固**：
+  - `scripts/agy-work.mjs` 优先处理 `--help`，支持 `--flag=value` 与 `--short` 任意位置，严格校验非空字符串、布尔参数与 `--stdin` JSON 对象，拒绝带筛选条件的 `task clear`，按需动态加载任务/偏好/追踪模块。
+  - `scripts/work/control-center.mjs` 将“已取消”独立为 `cancelled` 分组，补齐更新时间与读取失败提示，先全量分组再按 `--short` 裁剪；`scripts/work/snapshot.mjs` 新增 `--short` 并在无外部路径时跳过外部查询。
+  - `scripts/work/verify.mjs` 改用只读事务读取轨迹证据，区分 `UNCONFIRMED_SUBMIT` 与缺少调用记录，无安装比对证据时不再误判已安装。
+  - `gemlatch-web/gemlatch-cli.mjs` 补 `--help`，修复 `formatShortReceipt` 在兜底截断或异常下丢失 `never_redispatch`、`next_action`、`can_recover` 等关键恢复保护标志的问题。
+- **读大文件、回执门禁、Hook 与 MCP 分帧加固**：
+  - `scripts/agy-read.mjs`、`scripts/agy-map.mjs`、`scripts/agy-brief.mjs` 修复零上下文、截断续读、连续命中漏行、缓存复用、暂存/工作区差异分列与非 Git 基线完整摘要问题（非 Git 差异基线初次使用会重建）。
+  - `plugins/quality-gate/scripts/hook.mjs` 与 `skills/autonomous-verify-loop/scripts/receipts.mjs` 细化目标缺失/不可读与依赖变更提示、合并去重写入（`markRunsNudged`），并在 `_registry.json` 损坏时改用旁文件去重避免覆盖原登记表；`mailbox-notify` 与 `open-artifacts` Hook 兼容空输入与 BOM。
+  - `plugins/mcp-frames.mjs` 与独立 `gemlatch-web/mcp-server.mjs` 改为按块消费分帧解析；`plugins/cover-pipeline/scripts/mcp-server.mjs` 缺可选组件时返回简短中文定位建议，不再输出调用栈。
+- **规则模板与测试补齐**：
+  - `rules/GEMINI.example.md`、两个公共技能与 `USAGE-v1.8.md` 改用带引号 `"$HOME/..."` 路径以兼容 Windows PowerShell 5.1。
+  - 新增 `tests/daily-cli.mjs`、`tests/install-maintenance.ps1`、`tests/installed-mcp.mjs` 并补齐多项现有回归。
+
 ## v1.9.5 (2026-12-28)
 
 - **自主验证闭环技能 `skills/autonomous-verify-loop/`（v2.1.0）**：

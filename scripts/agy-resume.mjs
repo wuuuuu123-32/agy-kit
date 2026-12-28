@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
+import {gitContext} from './work/git-context.mjs';
 
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const git=(...args)=>execFileSync('git',['--no-optional-locks',...args],{encoding:'utf8',stdio:['ignore','pipe','pipe'],windowsHide:true}).trimEnd();
@@ -18,11 +19,16 @@ function save(file,value){
 }
 async function main(){
   const [action,id,key]=process.argv.slice(2);
-  const root=fs.realpathSync(git('rev-parse','--show-toplevel'));
+  if(process.argv.slice(2).includes('--help') || action==='help') return {
+    usage:'agy-resume.mjs list | resume <会话> | facts',
+    hint:'在已有提交的 Git 项目中只读查询。save、remember 读入 JSON，clear、forget 删除指定记录。'
+  };
+  const context=gitContext(process.cwd());
+  const root=fs.realpathSync(context.root);
   process.chdir(root);
-  const repo=fs.realpathSync(git('rev-parse','--git-common-dir'));
-  const head=git('rev-parse','--verify','HEAD');
-  const branch=git('branch','--show-current')||'@'+head;
+  const repo=fs.realpathSync(context.repo);
+  const head=context.head;
+  const branch=context.branch||'@'+head;
   const base=path.join(process.env.AGY_RESUME_HOME||path.join(os.homedir(),'.gemini','agy-resume'),hash(JSON.stringify([repo,root,branch])));
   const names=dir=>fs.existsSync(dir)?fs.readdirSync(dir).filter(f=>/^[a-f0-9]{64}\.json$/.test(f)):[];
   const facts=path.join(base,'facts');

@@ -196,14 +196,30 @@ export function saveReceipt(receipt, opts = {}) {
   return { filePath, receipt: fullReceipt, skippedStaleRace: false };
 }
 
+function validateRegistry(reg, conversationId) {
+  if (reg?.schemaVersion !== RECEIPT_SCHEMA_VERSION || reg.conversationId !== conversationId ||
+      !Array.isArray(reg.requiredChecks) || !Array.isArray(reg.nudgedRunIds) ||
+      reg.requiredChecks.some(r => !r?.checker || !r?.target)) {
+    throw Error('invalid_registry');
+  }
+  return reg;
+}
+
+function readRegistry(file, conversationId) {
+  try {
+    const raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    return validateRegistry(JSON.parse(raw), conversationId);
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw Error('invalid_registry');
+    return { schemaVersion: RECEIPT_SCHEMA_VERSION, conversationId, requiredChecks: [], nudgedRunIds: [] };
+  }
+}
+
 export function registerRequiredCheck(conversationId, entry, opts = {}) {
   if (!conversationId) throw new Error('conversationId required');
   const dir = getReceiptDir(opts.receiptDir);
   const regPath = path.join(dir, convBucketName(conversationId), '_registry.json');
-  let reg = { schemaVersion: RECEIPT_SCHEMA_VERSION, conversationId, requiredChecks: [], nudgedRunIds: [] };
-  if (fs.existsSync(regPath)) {
-    try { reg = JSON.parse(fs.readFileSync(regPath, 'utf8')); } catch {}
-  }
+  const reg = readRegistry(regPath, conversationId);
   const norm = {
     taskId: entry.taskId || 'default',
     checker: String(entry.checker || '').toLowerCase(),
@@ -225,24 +241,30 @@ export function clearTask(conversationId, taskId, opts = {}) {
   const bucketDir = path.join(dir, convBucketName(conversationId));
   const regPath = path.join(bucketDir, '_registry.json');
   if (fs.existsSync(regPath)) {
-    try {
-      const reg = JSON.parse(fs.readFileSync(regPath, 'utf8'));
-      reg.requiredChecks = (reg.requiredChecks || []).filter(r => r.taskId !== taskId);
-      writeJsonAtomic(regPath, reg);
-    } catch {}
+    const reg = readRegistry(regPath, conversationId);
+    reg.requiredChecks = reg.requiredChecks.filter(r => r.taskId !== taskId);
+    writeJsonAtomic(regPath, reg);
   }
 }
 
 export function markRunNudged(conversationId, runId, opts = {}) {
   if (!conversationId || !runId) return;
+  markRunsNudged(conversationId, [runId], opts);
+}
+
+export function markRunsNudged(conversationId, runIds, opts = {}) {
+  if (!conversationId || !runIds.length) return;
   const dir = getReceiptDir(opts.receiptDir);
-  const regPath = path.join(dir, convBucketName(conversationId), '_registry.json');
-  let reg = { schemaVersion: RECEIPT_SCHEMA_VERSION, conversationId, requiredChecks: [], nudgedRunIds: [] };
-  if (fs.existsSync(regPath)) {
-    try { reg = JSON.parse(fs.readFileSync(regPath, 'utf8')); } catch {}
+  let regPath = path.join(dir, convBucketName(conversationId), '_registry.json');
+  let reg;
+  try { reg = readRegistry(regPath, conversationId); }
+  catch {
+    // 登记表损坏时只在旁文件去重，不用空登记表覆盖原任务。
+    regPath += '.nudges';
+    reg = readRegistry(regPath, conversationId);
   }
-  const set = new Set(reg.nudgedRunIds || []);
-  set.add(runId);
+  const set = new Set(reg.nudgedRunIds);
+  for (const runId of runIds) set.add(runId);
   reg.nudgedRunIds = [...set].slice(-200);
   writeJsonAtomic(regPath, reg);
 }
@@ -262,14 +284,15 @@ export function loadConversationState(conversationId, opts = {}) {
     if (!name.endsWith('.json')) continue;
     const full = path.join(bucketDir, name);
     try {
-      const parsed = JSON.parse(fs.readFileSync(full, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(full, 'utf8').replace(/^\uFEFF/, ''));
       if (!parsed || parsed.schemaVersion !== RECEIPT_SCHEMA_VERSION) {
         corruptFiles.push(`${name}: unknown_schema_version`);
         continue;
       }
       if (name === '_registry.json') {
-        requiredChecks = Array.isArray(parsed.requiredChecks) ? parsed.requiredChecks : [];
-        nudgedRunIds = new Set(Array.isArray(parsed.nudgedRunIds) ? parsed.nudgedRunIds : []);
+        validateRegistry(parsed, conversationId);
+        requiredChecks = parsed.requiredChecks;
+        nudgedRunIds = new Set(parsed.nudgedRunIds);
         continue;
       }
       if (parsed.conversationId !== conversationId) {
@@ -282,8 +305,14 @@ export function loadConversationState(conversationId, opts = {}) {
       }
       receipts.push(parsed);
     } catch {
-      corruptFiles.push(`${name}: json_parse_error`);
+      corruptFiles.push(`${name}: ${name === '_registry.json' ? 'invalid_registry' : 'json_parse_error'}`);
     }
+  }
+  if (corruptFiles.some(s => s.startsWith('_registry.json:'))) {
+    try {
+      const fallback = readRegistry(path.join(bucketDir, '_registry.json.nudges'), conversationId);
+      nudgedRunIds = new Set(fallback.nudgedRunIds);
+    } catch {}
   }
   receipts.sort((a, b) => Number(a.startedAtMs || 0) - Number(b.startedAtMs || 0));
   return { receipts, requiredChecks, nudgedRunIds, corruptFiles };

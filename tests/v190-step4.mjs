@@ -124,6 +124,54 @@ test('agy-read diff 模式（Git 仓库内精确输出修改）与安全边界�
   assert.equal(diffRes.source, 'git');
   assert.equal(diffRes.changed, true);
   assert.match(diffRes.text, /\+const b = 42;/);
+  const git = (...args) => execFileSync('git', args, { cwd: repo, windowsHide: true, stdio: 'pipe' });
+  const diff = file => readSmartFile({ workspace: repo, file, mode: 'diff', stateDir: st, ifUnchanged: true });
+  git('add', 'app.js');
+  const staged = await diff('app.js');
+  assert.ok(staged.staged && !staged.unstaged);
+  fs.writeFileSync(target, 'const b = 99;\n');
+  const both = await diff('app.js');
+  assert.ok(both.staged && both.unstaged);
+  assert.match(both.text, /已暂存[\s\S]*42[\s\S]*未暂存[\s\S]*99/);
+  fs.writeFileSync(path.join(repo, 'untracked.js'), 'test');
+  assert.equal((await diff('untracked.js')).reason, 'untracked');
+});
+
+test('搜索尊重零上下文、视图缓存和实际截断位置，续读指令可执行', async t => {
+  const workspace = makeTmp(t);
+  const file = 'lines.txt', stateDir = path.join(workspace, 'state');
+  fs.writeFileSync(path.join(workspace, file), ['one', 'hit', 'three', ...Array(3000).fill('hit repeated')].join('\n'));
+  const opts = { workspace, stateDir, file, mode: 'search', pattern: 'hit', context: 0, budget: 500, ifUnchanged: true };
+  const first = await readSmartFile(opts);
+  assert.equal(first.total_matches, 3001);
+  assert.equal(first.total_ranges, 2);
+  assert.doesNotMatch(first.text, /one|three/);
+  const end = Number([...first.text.matchAll(/^(\d+): /gm)].at(-1)[1]);
+  assert.ok(first.text.includes('--range ' + (end + 1) + ':3003'));
+  assert.ok((await readSmartFile(opts)).unchanged);
+  assert.match((await readSmartFile({ ...opts, context: 1 })).text, /one/);
+  assert.equal((await readSmartFile({ ...opts, budget: 1000 })).unchanged, false);
+  assert.equal((await readSmartFile({ ...opts, mode: 'range', range: '7:2' })).error, 'invalid_range');
+  const cli = path.resolve('scripts/agy-read.mjs');
+  for (const args of [['--range', '2:2'], ['2:2']]) {
+    const out = execFileSync(process.execPath, [cli, file, '--mode', 'range', ...args, '--state-dir', stateDir], {
+      cwd: workspace, windowsHide: true, encoding: 'utf8',
+    });
+    assert.equal(out.trim(), '2: hit');
+  }
+});
+
+test('非 Git 基线检测超出预览范围的等长尾部修改', async t => {
+  const workspace = makeTmp(t);
+  const file = 'sample.txt', stateDir = path.join(workspace, 'state');
+  const read = () => readSmartFile({ workspace, stateDir, file, mode: 'diff' });
+  const put = end => fs.writeFileSync(path.join(workspace, file), 'x'.repeat(140000) + end);
+  put('a');
+  assert.equal((await read()).reason, 'no_diff_baseline');
+  put('b');
+  const res = await read();
+  assert.ok(res.changed && res.truncated);
+  assert.equal((await read()).changed, false);
 });
 
 test('agy-read 基准回放：对 scripts/agy-health.mjs 节省 ≥50% 字符', async (t) => {

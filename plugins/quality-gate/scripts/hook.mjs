@@ -114,8 +114,16 @@ export function evaluateStopPayload(payload, deps = {}) {
       if (live.status === 'budget_exceeded') {
         const bk = `budget:${runKey}`;
         if (!nudgedRunIds.has(bk)) {
-          budgetWarnings.push(`${r.checker} @ ${r.target}（${live.reason}，无法快速确认未变更）`);
+          budgetWarnings.push(`${r.checker} @ ${r.target}（目标过大或核查超时，${live.reason}）`);
           toMarkNudged.push(bk);
+        }
+        continue;
+      }
+      if (live.status === 'missing' || live.status === 'unreadable') {
+        const key = `target:${runKey}:${live.status}`;
+        if (!nudgedRunIds.has(key)) {
+          staleTargets.push(`${r.checker} @ ${r.target}（产物缺失或不可读）`);
+          toMarkNudged.push(key);
         }
         continue;
       }
@@ -132,7 +140,14 @@ export function evaluateStopPayload(payload, deps = {}) {
           receiptDir: deps.receiptDir,
           timeBudgetMs: deps.timeBudgetMs ?? 200,
         });
-        if (liveDep.status === 'ok' && liveDep.digest !== r.dependencyDigest) {
+        if (liveDep.status !== 'ok') {
+          const key = `depcheck:${runKey}:${liveDep.status}`;
+          if (!nudgedRunIds.has(key)) {
+            const label = liveDep.status === 'budget_exceeded' ? '依赖核查超出预算' : '外部依赖缺失或不可读';
+            budgetWarnings.push(`${r.checker} @ ${r.target}（${label}）`);
+            toMarkNudged.push(key);
+          }
+        } else if (liveDep.digest !== r.dependencyDigest) {
           const dk = `depstale:${runKey}:${liveDep.digest}`;
           if (!nudgedRunIds.has(dk)) {
             staleTargets.push(`${r.checker} @ ${r.target}（外部依赖文件已变）`);
@@ -147,18 +162,21 @@ export function evaluateStopPayload(payload, deps = {}) {
   if (missingRequired.length) parts.push(`已登记但尚未验证：${missingRequired.join(' | ')}。`);
   if (unresolvedFailures.length) parts.push(`校验未通过：${unresolvedFailures.join(' | ')}。`);
   if (staleTargets.length) parts.push(`验后文件/依赖已变化，原回执失效：${staleTargets.join(' | ')}。`);
-  if (budgetWarnings.length) parts.push(`目标过大无法即时确认未变：${budgetWarnings.join(' | ')}（请确认最新校验）。`);
+  if (budgetWarnings.length) parts.push(`无法即时确认未变：${budgetWarnings.join(' | ')}（请确认最新校验）。`);
 
   if (!parts.length) return {};
 
-  if (deps.markNudged) {
+  const mode = deps.mode || process.env.AGY_QUALITY_GATE_MODE || 'enforce';
+  if (mode === 'observe') return {};
+
+  if (deps.markMany) {
+    try { deps.markMany(convId, toMarkNudged, { receiptDir: deps.receiptDir }); }
+    catch { return {}; } // 无法持久化去重时，不启动无界续轮
+  } else if (deps.markNudged) {
     for (const k of toMarkNudged) {
       try { deps.markNudged(convId, k, { receiptDir: deps.receiptDir }); } catch {}
     }
   }
-
-  const mode = deps.mode || process.env.AGY_QUALITY_GATE_MODE || 'enforce';
-  if (mode === 'observe') return {};
 
   return {
     decision: 'continue',
@@ -166,20 +184,24 @@ export function evaluateStopPayload(payload, deps = {}) {
   };
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const receiptsModPath = resolveReceiptsModule();
-  Promise.all([
-    readStdin(),
-    receiptsModPath ? import(pathToFileURL(receiptsModPath).href) : Promise.resolve(null),
-  ]).then(([raw, mod]) => {
+  readStdin().then(async raw => {
     try {
-      const payload = raw.trim() ? JSON.parse(raw) : {};
-      if (!mod) { process.stdout.write('{}'); return; }
+      const payload = JSON.parse(raw.trim() || '{}');
+      if (payload?.hookEventName !== 'Stop' || !payload.conversationId ||
+          payload.continuationActive === true || process.env.AGY_QUALITY_GATE_DISABLE === '1') {
+        process.stdout.write('{}');
+        return;
+      }
+      const receiptsModPath = resolveReceiptsModule();
+      if (!receiptsModPath) { process.stdout.write('{}'); return; }
+      const mod = await import(pathToFileURL(receiptsModPath).href);
       const out = evaluateStopPayload(payload, {
         loadState: mod.loadConversationState,
         computeDigest: mod.computeTargetDigest,
         computeDepsDigest: mod.computeDependenciesDigest,
+        markMany: mod.markRunsNudged,
         markNudged: mod.markRunNudged,
       });
       process.stdout.write(JSON.stringify(out));

@@ -34,7 +34,6 @@ function describeTask(db, row, workspaceRoot, externalReceipts = null) {
   const backends = [...new Set(status.jobs.map(j => short(j.backend)))];
   const message = [title, labels[row.state] || '状态未知'];
   if (backends.length) message.push(backends.join('、'));
-  message.push(...attention);
   if (status.active.length) message.push('上次记录有 ' + status.active.length + ' 单在途');
   if (status.retrieved.length) message.push('已取回 ' + status.retrieved.length + ' 单');
   const jobDetails = status.jobs.map((j, i) => {
@@ -68,6 +67,7 @@ function describeTask(db, row, workspaceRoot, externalReceipts = null) {
     };
   });
   if (row.state === 'blocked' && !attention.length) attention.push('等待核实');
+  message.push(...attention);
   if (next && !attention.length && !['done','cancelled'].includes(row.state)) message.push('下一步 ' + next);
   return {
     taskId: short(id), title, state: row.state, next, revision: row.revision, updatedAt: row.updated_at,
@@ -82,6 +82,7 @@ function collectExternalReceipts(db, rows, { bridgeDbPath, relayJobsDir, account
   const sources = [];
   const unknowns = [];
   let queriedExternal = false;
+  if (!bridgeDbPath && !relayJobsDir) return { receipts: null, sources, unknowns, queriedExternal };
 
   const taskIds = rows.map(r => r.task_id);
   const allRefs = [];
@@ -164,7 +165,7 @@ export function showSnapshot(input = {}, opts = {}) {
   if (!scope) return envelope({ ok: false, code: 'WORKSPACE_MISMATCH' });
   const asOf = Date.now();
   const data = { asOf, scope: short(scope), tasks: [], sources: [], unknowns: [],
-    summary: '当前工作区暂无任务记录。' };
+    summary: input.taskId ? '当前工作区未找到指定任务。' : '当前工作区暂无任务记录。' };
   try {
     return withReadOnlyWorkDb(opts.dbPath, db => {
       if (!db) return envelope({ data: { ...data, sources: [{ name: 'work', status: 'absent' }] } });
@@ -193,7 +194,8 @@ export function showSnapshot(input = {}, opts = {}) {
         } catch { data.unknowns.push('有一条任务记录无法核实'); }
       }
       data.tasks.sort((a,b) => Number(!!b.attention.length) - Number(!!a.attention.length));
-      const lines = data.tasks.slice(0,5).map(t => t.summary);
+      const compact = input.short === true;
+      const lines = data.tasks.slice(0,5).map(t => compact ? `[${t.taskId}] ${t.summary}` : t.summary);
       if (data.tasks.length) {
         const last = Math.max(...data.tasks.map(t => t.updatedAt));
         lines.push('本地记录更新至 ' + new Date(last).toLocaleString('zh-CN') + (ext.queriedExternal ? '，已只读核对登记的外部来源。' : '，未查询外部服务。'));
@@ -201,6 +203,12 @@ export function showSnapshot(input = {}, opts = {}) {
       if (data.truncated || data.tasks.length > 5) lines.push('仅展示前五项，可按任务编号查看。');
       if (data.unknowns.length) lines.push('有 ' + data.unknowns.length + ' 条任务详情无法读取。');
       if (lines.length) data.summary = lines.join('\n');
+      if (compact) {
+        data.scanned = slice.length;
+        data.needsAttention = data.tasks.filter(t => t.attention.length).length;
+        data.tasks = data.tasks.slice(0, 5).map(({ taskId, state, revision }) => ({ taskId, state, revision }));
+        data.truncated ||= slice.length > 5;
+      }
       return envelope({ data });
     });
   } catch (err) {

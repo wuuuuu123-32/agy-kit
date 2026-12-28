@@ -79,7 +79,14 @@ async function outline(args) {
 }
 
 async function main() {
+  if (terms.length === 1 && terms[0] === '--help') {
+    console.log(JSON.stringify({usage:'agy-map.mjs [词1 ... 词6]  在 Git 项目根目录定位已跟踪文件，按输入顺序返回命中数和前六处位置。\n' +
+      'agy-map.mjs --outline [--from 行号] 文件...  提取声明候选，限 1–4 个源码文件。\n' +
+      '如需搜索字面量 --help，请使用 -- --help。'}));
+    return;
+  }
   if(terms[0]==='--outline' && terms.length>1)return outline(terms.slice(1));
+  if (terms[0] === '--' && terms.length > 1) terms.shift();
   if(terms.length>6 || terms.some(t=>!t.trim() || t.length>100 || /[\r\n]/.test(t)))
     throw Error();
   const [files,status,matches] = await Promise.all([
@@ -91,13 +98,18 @@ async function main() {
   const paths=files.split('\0').filter(Boolean).filter(allowed);
   const roots=[...new Set(paths.map(p=>p.replace(/\/.*$/, '/')))].sort((a,b)=>Number(b.endsWith('/'))-Number(a.endsWith('/')));
   const changes=status.split('\0').filter(s=>s && allowed(s.slice(3)));
-  const hits=terms.map(()=>[]);
+  // 高频词只保存前六处。总数仍来自全部匹配行。
+  const hits=terms.map(()=>({ count: 0, items: [] }));
   for(const [,path,line,body] of matches.matchAll(/([^\0]+)\0(\d+)\0([^\n]*)\n/g)){
     if(!allowed(path)) continue;
-    terms.forEach((t,i)=>{if(body.includes(t)) hits[i].push(path+':'+line);});
+    terms.forEach((t,i)=>{
+      if(!body.includes(t)) return;
+      hits[i].count++;
+      if(hits[i].items.length < 6) hits[i].items.push(path+':'+line);
+    });
   }
   console.log(JSON.stringify({scope:'仅已跟踪文件，过滤敏感路径，按参数顺序列出命中，每组仅展示前几项',
-    files:paths.length,top:preview(roots,16),changed:preview(changes,10),hits:hits.map(h=>preview(h,6))}));
+    files:paths.length,top:preview(roots,16),changed:preview(changes,10),hits}));
 }
 main().catch(()=>{
   if(terms[0]==='--outline') console.error('声明定位失败。使用 --outline [--from 行号] 已跟踪的相对路径，限 JS/TS、Python 或 PowerShell 普通 UTF-8 源码。');

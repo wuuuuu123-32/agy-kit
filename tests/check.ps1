@@ -45,6 +45,8 @@ Assert-True ([IO.File]::ReadAllText($localMcp) -eq '{"mcpServers":{},"local":tru
 Assert-True ([IO.File]::ReadAllText("$noteDir/keep.md") -eq 'preserve') 'note lost on reinstall'
 '{"jsonrpc":"2.0","method":"initialize","id":7}' | node "$d/selected/plugins/personal-memory/scripts/mcp-server.mjs" | ConvertFrom-Json | ForEach-Object { Assert-True ($_.id -eq 7) 'installed plugin failed' }
 Assert-True ($LASTEXITCODE -eq 0) 'installed plugin startup'
+node tests/installed-mcp.mjs "$d/full"
+Assert-True ($LASTEXITCODE -eq 0) 'installed MCP discovery failed'
 node tests/tasks.mjs "$d/full/plugins/open-artifacts/scripts/tasks.mjs"
 Assert-True ($LASTEXITCODE -eq 0) 'tasks failed'
 node tests/resume.mjs "$d/full/scripts/agy-resume.mjs"
@@ -87,6 +89,8 @@ Assert-True ($LASTEXITCODE -eq 0) 'v194 desktop relay tests failed'
 node --test tests/relay-watch.mjs tests/relay-host.mjs tests/relay-continue.mjs tests/relay-m1.mjs tests/relay-m2.mjs tests/relay-m3.mjs tests/relay-m4.mjs tests/relay-r2.mjs tests/relay-window.mjs tests/p0.mjs tests/relay-raw.mjs tests/course-check.mjs tests/p1-acceptance.mjs tests/p1-contracts.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'relay watch failed'
 'PASS install core/full + scripts + selected'
+
+& ./tests/install-maintenance.ps1 -Root "$d/maintenance"
 
 # 2) token-guard v2: 68KB tail, dedup, phase reset (280->55 and 220->135), 1M cache, overwrite head-hash, 4MB+ cold start, RTK strict flags
 $log = "$d/data.jsonl"
@@ -298,7 +302,7 @@ if ($LASTEXITCODE) { throw 'model policy tests failed' }
 node --test tests/codex-bridge.mjs
 if ($LASTEXITCODE) { throw 'codex-bridge tests failed' }
 
-node --test tests/seven-upgrades.mjs tests/work-foundation.mjs tests/continuity.mjs
+node --test tests/daily-cli.mjs tests/seven-upgrades.mjs tests/work-foundation.mjs tests/continuity.mjs
 if ($LASTEXITCODE) { throw 'seven-upgrades tests failed' }
 
 node --test tests/memory-and-quota.mjs

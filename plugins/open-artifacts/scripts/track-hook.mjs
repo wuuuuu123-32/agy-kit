@@ -50,7 +50,7 @@ function readStdin() {
 async function main() {
   const raw = await readStdin();
   let input = {};
-  try { input = raw.trim() ? JSON.parse(raw) : {}; } catch {}
+  try { input = JSON.parse(raw.trim() || '{}'); } catch {}
 
   if (input.error) {
     process.stdout.write('{}');

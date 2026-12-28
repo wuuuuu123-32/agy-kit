@@ -28,6 +28,8 @@ try {
   assert.equal(r.hits[0].items.length,6);
   assert.equal(r.hits[1].items[0],'中文 文件.txt:1');
   assert.deepEqual(JSON.parse(query()).hits,[]);
+  assert.match(query('--help'), /--outline/);
+  assert.equal(JSON.parse(query('--','--help')).hits[0].count, 0);
   assert.equal(JSON.parse(query('缺失')).hits[0].count,0);
   assert.notEqual(spawnSync(process.execPath,[script,'bad\nline'],options).status,0);
   assert.deepEqual(readFileSync(join(cwd,'.git','index')),index);

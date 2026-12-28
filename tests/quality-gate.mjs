@@ -11,6 +11,7 @@ import {
   computeDependenciesDigest,
   computeTargetDigest,
   loadConversationState,
+  markRunsNudged,
   markRunNudged,
   registerRequiredCheck,
   saveReceipt,
@@ -19,6 +20,92 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_CLI = path.resolve(__dirname, '../plugins/quality-gate/scripts/hook.mjs');
 const VERIFY_CLI = path.resolve(__dirname, '../skills/autonomous-verify-loop/scripts/auto-verify.mjs');
+
+test('损坏的登记表保留原样，禁止覆盖或假报清除，提醒可去重', t => {
+  const receiptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-state-'));
+  t.after(() => fs.rmSync(receiptDir, { recursive: true, force: true }));
+  const conversationId = 'conv-invalid';
+  const dir = path.join(receiptDir, conversationId);
+  fs.mkdirSync(dir);
+  const registry = path.join(dir, '_registry.json');
+  fs.writeFileSync(registry, '{bad');
+  const probe = () => evaluateStopPayload({ hookEventName: 'Stop', conversationId },
+    makeDeps(receiptDir, { markMany: markRunsNudged }));
+  assert.equal(probe().decision, 'continue');
+  assert.deepEqual(probe(), {});
+  for (const cmd of ['register', 'clear-task']) {
+    const r = spawnSync(process.execPath, [VERIFY_CLI, cmd, '--conversation-id', conversationId,
+      '--task', 'test', '--checker', 'study', '--target', dir, '--receipt-dir', receiptDir],
+    { windowsHide: true, timeout: 10000, encoding: 'utf8' });
+    assert.equal(r.status, 2);
+    assert.equal(r.stdout, '');
+    assert.equal(fs.readFileSync(registry, 'utf8'), '{bad');
+  }
+});
+
+test('一次 Stop 的多条提醒只写一批，保留验收要求', t => {
+  const receiptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-many-'));
+  t.after(() => fs.rmSync(receiptDir, { recursive: true, force: true }));
+  const conversationId = 'conv-many';
+  for (let i = 0; i < 12; i++) {
+    registerRequiredCheck(conversationId, { taskId: 'T' + i, target: receiptDir, checker: 'study' }, { receiptDir });
+  }
+  let calls = 0;
+  const probe = () => evaluateStopPayload({ hookEventName: 'Stop', conversationId },
+    makeDeps(receiptDir, { markMany: (...args) => { calls++; markRunsNudged(...args); } }));
+  assert.equal(probe().decision, 'continue');
+  assert.deepEqual(probe(), {});
+  assert.equal(calls, 1);
+  const state = loadConversationState(conversationId, { receiptDir });
+  assert.equal(state.nudgedRunIds.size, 12);
+  assert.equal(state.requiredChecks.length, 12);
+});
+
+test('含中文和空格的安装路径，BOM、损坏模块与只观察模式', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), '验收 路径-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const rdir = path.join(root, 'receipts');
+  const env = { ...process.env, AGY_VERIFY_RECEIPT_DIR: rdir, AGY_QUALITY_GATE_MODE: 'enforce', AGY_QUALITY_GATE_DISABLE: '0' };
+  const cli = path.join(root, 'auto-verify.mjs');
+  const hook = path.join(root, 'hook.mjs');
+  const mod = path.join(root, 'receipts.mjs');
+  fs.copyFileSync(VERIFY_CLI, cli);
+  fs.copyFileSync(HOOK_CLI, hook);
+  fs.copyFileSync(path.join(path.dirname(VERIFY_CLI), 'receipts.mjs'), mod);
+  const input = '\uFEFF' + JSON.stringify({ hookEventName: 'Stop', conversationId: 'conv-path' });
+  function run(file, args, extra = {}) {
+    const r = spawnSync(process.execPath, [file, ...args], { input, windowsHide: true, encoding: 'utf8', timeout: 10000,
+      env: { ...env, AGY_VERIFY_RECEIPTS_MODULE: mod, ...extra } });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  }
+  assert.equal(run(cli, ['register', '--conversation-id', 'conv-path', '--checker', 'study', '--target', root]).ok, true);
+  assert.deepEqual(run(hook, [], { AGY_QUALITY_GATE_MODE: 'observe' }), {});
+  assert.equal(run(hook, []).decision, 'continue');
+  assert.deepEqual(run(hook, []), {});
+  fs.writeFileSync(mod, 'throw Error("fixture");');
+  assert.deepEqual(run(hook, []), {});
+});
+
+test('验后删除依赖和产物均需复核，同一异常不重复打扰', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qg-missing-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const rdir = path.join(root, 'receipts');
+  const target = path.join(root, 'out.txt'), dep = path.join(root, 'dep.txt');
+  for (const name of [target, dep]) fs.writeFileSync(name, 'ok');
+  const conversationId = 'conv-missing';
+  const probe = () => evaluateStopPayload({ hookEventName: 'Stop', conversationId }, makeDeps(rdir));
+  saveReceipt({ conversationId, checker: 'study', target, policyDigest: 'p', status: 'passed', exitCode: 0,
+    inputDigest: computeTargetDigest(target).digest, dependencyFiles: [dep],
+    dependencyDigest: computeDependenciesDigest([dep]).digest }, { receiptDir: rdir });
+  assert.deepEqual(probe(), {});
+  fs.unlinkSync(dep);
+  assert.match(probe().reason, /依赖缺失/);
+  assert.deepEqual(probe(), {});
+  fs.unlinkSync(target);
+  assert.match(probe().reason, /产物缺失/);
+  assert.deepEqual(probe(), {});
+});
 
 function makeDeps(receiptDir, extra = {}) {
   return {

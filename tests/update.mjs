@@ -105,14 +105,21 @@ test('同名记忆不覆盖，中文短词与外部修改可见',async t=>{
   await once(child,'exit');
 });
 
-test('单字节拆包保留中文和表情',async()=>{
-  const {readMessages}=await import('../plugins/mcp-frames.mjs');
+test('插件和独立网页端的分帧行为一致，跨块保留中文、表情和后续消息',async()=>{
   const {PassThrough}=await import('node:stream');
-  const stream=new PassThrough(),got=[];
-  readMessages(stream,x=>got.push(x));
   const body=JSON.stringify({id:'概率🌱'});
-  for(const byte of Buffer.from('Content-Length: '+Buffer.byteLength(body)+'\r\n\r\n'+body+body+'\n'))stream.write(Buffer.of(byte));
-  assert.deepEqual(got,[body,body]);
+  const frame='Content-Length: '+Buffer.byteLength(body)+'\r\nContent-Type: application/json\r\n\r\n'+body;
+  const mixed=Buffer.from('\uFEFF'+body+'\r\n'+frame+frame+'\n'+body+'\n');
+  for(const mod of ['../plugins/mcp-frames.mjs','../gemlatch-web/mcp-server.mjs']){
+    const {readMessages}=await import(mod);
+    for(const size of [1,2,3,7,27,mixed.length]){
+      const stream=new PassThrough(),got=[];
+      readMessages(stream,x=>got.push(x));
+      for(let i=0;i<mixed.length;i+=size)stream.write(mixed.subarray(i,i+size));
+      assert.deepEqual(got,[body,body,body,body]);
+      stream.end();
+    }
+  }
 });
 
 test('通知只结算本轮，多次模型调用不重置，缺失或截断日志降级',async t=>{

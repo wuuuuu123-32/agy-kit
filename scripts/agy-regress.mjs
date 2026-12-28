@@ -3,29 +3,37 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {resolve} from 'node:path';
 const root=fileURLToPath(new URL('../',import.meta.url));
+// 每组将允许触发的文件与固定命令放在一起，调换顺序不会改变映射。
+const contracts=['tests/p1-acceptance.mjs','tests/p1-contracts.mjs'];
 const groups=[
-  ['course-check',['--test','tests/course-check.mjs','tests/p1-acceptance.mjs','tests/p1-contracts.mjs']],
-  ['agy-map',['tests/agy-map.mjs','scripts/agy-map.mjs']],
-  ['agy-brief',['tests/brief.mjs','scripts/agy-brief.mjs']],
-  ['autonomous-verify',['--test','tests/autonomous-verify.mjs','tests/quality-gate.mjs']],
+  {
+    files:['scripts/course-check.mjs','scripts/diagnose.ps1','tests/course-check.mjs'],
+    args:['--test','tests/course-check.mjs',...contracts],
+  },
+  { files:['scripts/agy-map.mjs','tests/agy-map.mjs'], args:['tests/agy-map.mjs','scripts/agy-map.mjs'], contracts:true },
+  { files:['scripts/agy-brief.mjs','tests/brief.mjs'], args:['tests/brief.mjs','scripts/agy-brief.mjs'], contracts:true },
+  {
+    files:['skills/autonomous-verify-loop/scripts/auto-verify.mjs','skills/autonomous-verify-loop/scripts/receipts.mjs',
+      'plugins/quality-gate/scripts/hook.mjs','tests/autonomous-verify.mjs','tests/quality-gate.mjs'],
+    args:['--test','tests/autonomous-verify.mjs','tests/quality-gate.mjs'],
+  },
+  { files:['scripts/agy-read.mjs','tests/v190-step4.mjs'], args:['--test','tests/v190-step4.mjs'] },
+  {
+    files:['scripts/work/control-center.mjs','tests/evolution-and-control-center.mjs'],
+    args:['--test','tests/evolution-and-control-center.mjs','tests/daily-cli.mjs'],
+  },
 ];
-const routes=new Map([
-  ['scripts/course-check.mjs',0],['scripts/diagnose.ps1',0],['tests/course-check.mjs',0],
-  ['scripts/agy-map.mjs',1],['tests/agy-map.mjs',1],
-  ['scripts/agy-brief.mjs',2],['tests/brief.mjs',2],
-  ['skills/autonomous-verify-loop/scripts/auto-verify.mjs',3],
-  ['skills/autonomous-verify-loop/scripts/receipts.mjs',3],
-  ['plugins/quality-gate/scripts/hook.mjs',3],
-  ['tests/autonomous-verify.mjs',3],
-  ['tests/quality-gate.mjs',3],
-]);
+const routes=new Map(groups.flatMap(group=>group.files.map(file=>[file,group])));
 const full=['powershell.exe','pwsh.exe'].map(shell=>[shell,'-NoProfile','-ExecutionPolicy','Bypass','-File','tests/check.ps1']);
 export function plan(files,release=false){
-  const indexes=new Set(files.map(f=>routes.get(f)));
-  if(release||!files.length||indexes.has(undefined))
+  const selected=new Set(files.map(f=>routes.get(f)));
+  if(release||!files.length||selected.has(undefined))
     return {mode:'full',reason:release?'release':!files.length?'no_delta':'shared_or_unknown',commands:full};
-  const commands=[...indexes].sort().map(i=>['node',...groups[i][1]]);
-  if(!indexes.has(0)&&(indexes.has(1)||indexes.has(2)))commands.push(['node','--test','tests/p1-acceptance.mjs','tests/p1-contracts.mjs']);
+  const active=groups.filter(g=>selected.has(g));
+  const commands=active.map(g=>['node',...g.args]);
+  if(active.some(g=>g.contracts)&&!active.some(g=>g.args.includes(contracts[0]))) {
+    commands.push(['node','--test',...contracts]);
+  }
   return {mode:'focused',commands};
 }
 function changes(){
@@ -47,7 +55,12 @@ export function execute(selected,run=spawnSync){
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
   const args=process.argv.slice(2);
-  if(args.some(a=>!['--run','--release'].includes(a)))process.exitCode=2;
+  const usage='agy-regress.mjs [--release] [--run]  默认仅输出计划，--run 执行，--release 强制双 Shell 全量回归。';
+  if(args.includes('--help'))console.log(JSON.stringify({usage}));
+  else if(args.some(a=>!['--run','--release'].includes(a))){
+    console.error(usage);
+    process.exitCode=2;
+  }
   else{
     const selected=plan(changes(),args.includes('--release'));
     console.log(JSON.stringify(selected));

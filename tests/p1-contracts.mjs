@@ -89,6 +89,13 @@ test('E05 公共依赖、未知路径、发布及空差异均跑双端，保留�
   }
   assert.equal(plan(['scripts/agy-map.mjs'],true).mode,'full');
   assert.equal(plan(['scripts/agy-map.mjs']).mode,'focused');
+  assert.equal(plan(['scripts/work/git-context.mjs']).mode,'full');
+  assert.deepEqual(plan(['scripts/agy-read.mjs','tests/v190-step4.mjs']).commands,
+    [['node','--test','tests/v190-step4.mjs']]);
+  assert.deepEqual(plan(['scripts/work/control-center.mjs']).commands,
+    [['node','--test','tests/evolution-and-control-center.mjs','tests/daily-cli.mjs']]);
+  const mixed = plan(['scripts/agy-brief.mjs','scripts/agy-map.mjs','scripts/course-check.mjs']);
+  assert.equal(mixed.commands.flat().filter(x=>x==='tests/p1-contracts.mjs').length,1);
 });
 
 for(const shell of ['powershell.exe','pwsh.exe'])test('E06 '+shell+' 模拟拒绝访问，私人路径与日志正文不回显',t=>{
