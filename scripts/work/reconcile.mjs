@@ -29,9 +29,9 @@ export function resolveJob(job, receipt) {
   return stages.includes(next) || terminal.has(next) ? next : 'uncertain';
 }
 
-export function reconcileTask(task, { currentDigests, receipts, workspaceRoot } = {}) {
+export function reconcileTask(task, { currentDigests, receipts, workspaceRoot, observer } = {}) {
   const root = workspaceRoot && workspaceKeyFor(workspaceRoot) === task.workspaceKey ? workspaceRoot : null;
-  const files = compareEvidence(task.evidence, root, workspaceRoot ? null : currentDigests);
+  const files = compareEvidence(task.evidence, root, workspaceRoot ? null : currentDigests, observer);
   const result = {
     ...files, active: [], completed: [], retrieved: [], uncertain: [], failed: [], jobs: [],
     readOnlyReconcile: true, overwrites: 0, submits: 0, resubmits: 0,

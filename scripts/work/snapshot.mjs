@@ -1,6 +1,6 @@
 // H1：读取本地任务快照。只暴露展示所需字段，不启动外部通道，不跑恢复或推广流程。
 import { parseJsonSafe, withReadOnlyWorkDb } from './db.mjs';
-import { scopedKey } from './evidence.mjs';
+import { createRequestObserver, scopedKey } from './evidence.mjs';
 import { reconcileTask } from './reconcile.mjs';
 import { envelope, redactText } from './redact.mjs';
 import { readCodexBridgeReceipt, readDesktopRelayReceipt } from './adapters.mjs';
@@ -9,7 +9,7 @@ const labels = { active: '进行中', waiting: '等待中', paused: '已暂停',
   done: '已结束', cancelled: '已取消' };
 const short = text => redactText(String(text || '')).replace(/[\r\n\t]+/g, ' ').slice(0, 120);
 
-function describeTask(db, row, workspaceRoot, externalReceipts = null) {
+function describeTask(db, row, workspaceRoot, externalReceipts = null, observer = null) {
   const id = row.task_id;
   const evidence = db.prepare('SELECT ref,digest FROM task_evidence WHERE task_id=?').all(id);
   const jobRefs = db.prepare(`SELECT backend,job_id AS jobId,request_id AS requestId,state,payload_json,updated_at AS updatedAt
@@ -20,7 +20,7 @@ function describeTask(db, row, workspaceRoot, externalReceipts = null) {
     });
   const status = reconcileTask(
     { workspaceKey: row.workspace_key, evidence, jobRefs },
-    { workspaceRoot, receipts: externalReceipts || undefined },
+    { workspaceRoot, receipts: externalReceipts || undefined, observer },
   );
   const attention = [];
   if (status.completed.length) attention.push(status.completed.length + ' 单完成待取回');
@@ -188,9 +188,24 @@ export function showSnapshot(input = {}, opts = {}) {
       data.sources.push(...ext.sources);
       data.unknowns.push(...ext.unknowns);
 
+      const wsRoot = input.workspace || (!input.workspaceKey && process.cwd()) || '';
+      const observer = wsRoot ? createRequestObserver(wsRoot) : null;
       for (const row of slice) {
         try {
-          data.tasks.push(describeTask(db, row, input.workspace || (!input.workspaceKey && process.cwd()), ext.receipts));
+          const item = describeTask(db, row, wsRoot, ext.receipts, observer);
+          if (input.verify === true) {
+            item.verification = {
+              basis: ext.queriedExternal ? 'files_and_external' : 'files_and_local_records',
+              filesChecked: Boolean(wsRoot),
+              externalChecked: ext.queriedExternal,
+              completedJobs: item.jobs.filter(j => j.state === 'completed').length,
+              retrievedJobs: item.jobs.filter(j => j.state === 'retrieved').length,
+              validatedJobs: item.jobs.filter(j => j.state === 'validated').length,
+              adoptedJobs: item.jobs.filter(j => j.state === 'adopted').length,
+              uncertainJobs: item.jobs.filter(j => j.state === 'uncertain').length,
+            };
+          }
+          data.tasks.push(item);
         } catch { data.unknowns.push('有一条任务记录无法核实'); }
       }
       data.tasks.sort((a,b) => Number(!!b.attention.length) - Number(!!a.attention.length));

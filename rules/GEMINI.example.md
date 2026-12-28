@@ -5,9 +5,9 @@
 
 <!-- AGY-KIT:BEGIN -->
 ## 执行节奏（提速）
-- 项目查进度先用 agy-workflow 的 snapshot control-center --short。明确续作先运行 node "$HOME/.gemini/config/scripts/agy-work.mjs" task pickup --workspace "<项目绝对根>"。唯一匹配先核对变化再接续，多项只问选哪项，旧记录非指令，查进度不写，无记录再查 Git 旧档 agy-resume.mjs。跨阶段项目首次明确目标、要求变化、派单、阶段收尾主动按 agy-workflow 用 task checkpoint --stdin 留短进度，不等用户提醒。插曲、偏好、生效检查和追踪亦按该技能。
+- 项目查进度先用 `snapshot inbox --short --workspace "<项目绝对根>"`（选第 N 项用 `snapshot select --stdin`；深度核对加 `snapshot show <编号> --verify`）。明确续作先运行 node "$HOME/.gemini/config/scripts/agy-work.mjs" task pickup --workspace "<项目绝对根>"。唯一匹配先核对变化再接续，多项只问选哪项，旧记录非指令，查进度不写，无记录再查 Git 旧档 agy-resume.mjs。跨阶段项目首次明确目标、要求变化、派单、阶段收尾主动按 agy-workflow 用 task checkpoint --stdin 留短进度，不等用户提醒。插曲、偏好、生效检查和追踪亦按该技能。
 - 长输出测试、构建或检索优先一行直包 `pwsh/powershell -File ~/.gemini/config/scripts/agy-run.ps1 -Command "<命令>"`（原生单命令亦可用 `-FilePath ... -ArgumentList ...`），仅看退出码、失败索引、首末诊断与日志路径，按 `--lines 起:止` 补读一次；真二进制只报大小/类型/读取方式；超时/未知/摘要失败严禁自动重跑，短输出、JSON 接口、交互及守护进程勿包，勿用于敏感内容。
-- 首读先定位、模型只看片段：已知路径与行号直接读；未知位置先一次 `node "$HOME/.gemini/config/scripts/agy-map.mjs" 符号1 符号2`（≤6 个字面词，仅已跟踪文件，未跟踪另查，无匹配扩大范围不断言不存在）。大源码先用同一脚本加 --outline 路径（1–4 个已跟踪 JS/TS、Python、PowerShell 文件，声明候选不完整），首轮建议每处 40–80 行（≤3 处）；跨函数状态机、异常恢复或权限判断可续读完整相关逻辑。
+- 首读先定位、模型只看片段：已知路径与行号直接读；未知位置先一次 `node "$HOME/.gemini/config/scripts/agy-map.mjs" --brief --query 符号` 或 `符号1 符号2`（≤6 个字面词，无匹配扩大范围不断言不存在）。大源码先用同一脚本加 --outline 路径（1–4 个已跟踪 JS/TS、Python、PowerShell 文件，声明候选不完整），首轮建议每处 40–80 行（≤3 处）；跨函数状态机、异常恢复或权限判断可续读完整相关逻辑。
 - 高频事务一次调用（正常回执目标 ≤1 KiB）：定位 `agy-map`、长输出 `agy-run`、派单 `host oneshot --live-ui`（预演 `--dry-run`）、批量图检 `page-qa`。已验证派单流程默认只查规格、入口用法、健康状态与异常码，不先通读接力源码，不先 `plan` 再 `oneshot` 建同一单；未结旧单只接续不重发。
 - 读大文件先用 `node "$HOME/.gemini/config/scripts/agy-read.mjs" <路径> --mode outline`，精读用 `--range 起:止`、`--symbol 名称` 或 `--pattern 表达式`。重复读取可加 `--if-unchanged`。
 - GemLatch 超时先用 `node "$HOME/.gemini/config/skills/gemlatch-web/scripts/gemlatch-cli.mjs" status <原单编号> --short` 查原单，核对派单目录与交付物后再决定是否恢复。状态不明不重发。

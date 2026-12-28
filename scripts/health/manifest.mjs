@@ -1,0 +1,80 @@
+// 安装清单读取与单源版本元数据（严格只读、零外部依赖）
+import fs from 'node:fs';
+import path from 'node:path';
+import { readKitVersion } from '../core/digest.mjs';
+
+export function getExpectedRelease() {
+  return readKitVersion();
+}
+
+export function readInstallManifestSafe(configDir) {
+  const manifestPath = path.join(configDir, '.state', 'agy-install-manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    return { exists: false, valid: false, path: manifestPath, manifest: null, error: null };
+  }
+  try {
+    const raw = fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { exists: true, valid: false, path: manifestPath, manifest: null, error: 'manifest_not_object' };
+    }
+    return {
+      exists: true,
+      valid: true,
+      path: manifestPath,
+      manifest: {
+        schemaVersion: Number(parsed.schema_version) || 1,
+        releaseVersion: parsed.release_version || null,
+        installId: typeof parsed.install_id === 'string' && parsed.install_id.trim() ? parsed.install_id.trim() : null,
+        buildIds: parsed.build_ids && typeof parsed.build_ids === 'object' ? parsed.build_ids : {},
+        installReady: parsed.install_ready === true,
+        driftedSkipped: Array.isArray(parsed.drifted_skipped) ? parsed.drifted_skipped : [],
+        updatedAt: parsed.updated_at || null,
+        lastBackup: parsed.last_backup || '',
+        files: parsed.files && typeof parsed.files === 'object' ? parsed.files : {},
+      },
+      error: null,
+    };
+  } catch (err) {
+    return { exists: true, valid: false, path: manifestPath, manifest: null, error: err?.message || 'invalid_json' };
+  }
+}
+
+export function buildInstallEvidenceSnapshot(configDir, historicalModules = []) {
+  const info = readInstallManifestSafe(configDir);
+  if (!info.exists) {
+    return {
+      currentInstall: { status: 'no_manifest', installId: null, release: null, evidenceComplete: false, succeeded: 0, total: historicalModules.length },
+      historical: { total: historicalModules.length, used: historicalModules.filter((m) => m.levels?.l5_used).length },
+    };
+  }
+  if (!info.valid) {
+    return {
+      currentInstall: { status: 'invalid_manifest', installId: null, release: null, evidenceComplete: false, succeeded: 0, total: historicalModules.length },
+      historical: { total: historicalModules.length, used: historicalModules.filter((m) => m.levels?.l5_used).length },
+    };
+  }
+  const m = info.manifest;
+  const updatedMs = m.updatedAt ? Date.parse(m.updatedAt) : NaN;
+  const hasBatchId = Boolean(m.installId);
+  // 若旧清单缺少 install_id，标明为未核实历史观察，不冒充当前批次证据
+  const recentAfterInstall = historicalModules.filter((mod) => {
+    const t = mod.last_used_at ? Date.parse(mod.last_used_at) : NaN;
+    return Number.isFinite(updatedMs) && Number.isFinite(t) && t >= updatedMs && mod.levels?.l5_used;
+  }).length;
+  return {
+    currentInstall: {
+      status: !m.installReady ? 'not_ready' : hasBatchId ? 'verified_batch' : 'legacy_unverified',
+      installId: m.installId,
+      release: m.releaseVersion,
+      updatedAt: m.updatedAt,
+      evidenceComplete: hasBatchId && m.installReady,
+      observedAfterInstall: recentAfterInstall,
+      total: historicalModules.length,
+    },
+    historical: {
+      total: historicalModules.length,
+      used: historicalModules.filter((mod) => mod.levels?.l5_used).length,
+    },
+  };
+}

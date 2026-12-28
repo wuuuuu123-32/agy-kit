@@ -13,7 +13,11 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 
 | 用户说 | 执行命令 |
 |---|---|
-| “现在有哪些事等我 / 查看本项目进度” | `node "$HOME/.gemini/config/scripts/agy-work.mjs" snapshot control-center --short --workspace "<授权工作目录>"`。按优先级展示摘要和记录时间，保留无法核实、显示不全等提示。需要编号用 `snapshot show --short`，需要详情用 `snapshot show <编号>`，两者都传相同的工作目录。无记录不代表外部没运行，不自动查额度或写库。 |
+| “现在有哪些事等我 / 查看本项目进度” | `node "$HOME/.gemini/config/scripts/agy-work.mjs" snapshot inbox --short --workspace "<授权工作目录>"`。一次返回本项目本分支分组计数、首页 5 项、序号、风险标志和下一步（默认不查额度、账号、外部作业或文件正文）。兼容旧版可用 `snapshot control-center --short`。 |
+| “继续第三个 / 选第 N 项” | `snapshot select --stdin` 传入 `workspace`、`previous: { viewId, offset, limit }` 与 `ordinal`。仅对本会话刚展示的同一页有效；重验版本后只读返回续作卡（过期返回 `VIEW_CHANGED` 与新页）。 |
+| “核对 T-123 的交付” | `node "$HOME/.gemini/config/scripts/agy-work.mjs" snapshot show <编号> --verify --workspace "<授权工作目录>"`。深度核对文件摘要、作业来源与时间，逐项区分已完成、已取回、内容验收和采纳。 |
+| “看看项目和相关改动” | `node "$HOME/.gemini/config/scripts/agy-map.mjs" --brief [--query <符号>]`。一次汇总 Git 项目、暂存/未暂存/未跟踪、符号位置和建议验证（只读不执行）。 |
+| “更新生效了吗 / 体检安装” | `node "$HOME/.gemini/config/scripts/agy-health.mjs" --effective --short`（详细看缺口去掉 `--short` 加 `--pretty`）。区分 `currentInstall`（当前安装批次配对证据）与 `historical`（历史活动），8 个功能项与 9 个插件分开计数。 |
 | “先看能不能继续，不要切换” | `task preview --stdin` 传 workspace、taskId。reconcile.unknown/missing/recheck 有值先补查，不自动覆盖。 |
 | “记录进度 / 开始追踪这个任务” | `$json \| node "$HOME/.gemini/config/scripts/agy-work.mjs" task start --stdin` |
 | “先暂停这个，帮我看另一个问题” | 优先 `task pause-branch --stdin` 单事务原子保存父任务位置/证据并创建子任务（支持跨项目插曲不复制父任务私有文件）且切换单会话焦点；后台已提交作业不会因暂停自动取消 |

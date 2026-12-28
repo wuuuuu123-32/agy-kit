@@ -2,24 +2,27 @@
 
 在 Windows 上用 AGY 接续项目、核对交付、管理插件和按需派单。基础脚本使用 Node.js 24+ 和 Windows PowerShell 5.1 或 PowerShell 7。项目定位和旧交接另需 Git。
 
-## 从这里开始
+## 从这里开始（v2.0.0）
 
 | 我想做什么 | 最短路径 |
 | --- | --- |
-| 首次安装或升级 | 在仓库根目录运行 `& .\install.ps1 -DryRun` 预览，再按[安装步骤](#二快速安装windows)选择档位。已有本地修改先对比差异。 |
-| 查项目进度 | 在项目目录问“现在有哪些事等我？”或用下方命令。优先看需确认、受阻和待取回项。 |
-| 换聊天接着做 | 说“继续上次的工作”。[只读预览](CONTINUITY.md)遇到多个候选时，先看编号再选。 |
+| 首次安装或升级 | 在仓库根目录运行 `& .\install.ps1 -DryRun` 预览，再按[安装步骤](#二快速安装windows)选择档位。[迁移与回退](docs/v2/migration.md) |
+| 查项目进度 | 在项目目录问“现在有哪些事等我？”或运行 `snapshot inbox --short --workspace $PWD.Path`。优先看待核对、等你处理和待取回项。 |
+| 换聊天接着做 | 说“继续上次的工作”或“继续第三个”。[新版使用指南](docs/guides/quickstart-v2.md) · [只读预览](CONTINUITY.md) |
+| 核对单任务交付 | 运行 `snapshot show <编号> --verify --workspace $PWD.Path`，区分完成、取回、内容验收和采纳。 |
+| 看项目与改动 | 运行 `node scripts/agy-map.mjs --brief --query <符号>`，一次汇总 Git 状态、符号位置与建议验证。 |
 | 派单后超时 | [按原编号核实](DELIVERY.md)。先区分运行、完成、取回和内容验收，避免重复派发。 |
-| 核对升级 | 在源码根目录运行 `node scripts/agy-health.mjs --effective --pretty`，查看缺件、版本差异和使用证据。 |
-| 开发和维护 | [模块边界与测试入口](docs/maintenance.md) · [仓库约定](AGENTS.md) |
+| 核对升级 | 运行 `node scripts/agy-health.mjs --effective --short`，区分当前安装批次证据与历史活动。 |
+| 架构与错误码 | [架构与错误码](docs/architecture/overview.md) · [验收记录](docs/v2/acceptance.md) · [模块维护](docs/maintenance.md) · [仓库约定](AGENTS.md) |
 
 安装后在**登记任务时的项目目录**执行下列只读命令。只需运行符合当前目的的一条。查询不会激活任务或重派作业。
 
 ```powershell
 $work = "$HOME/.gemini/config/scripts/agy-work.mjs"
-node $work snapshot control-center --short --workspace $PWD.Path
-node $work snapshot show --short --workspace $PWD.Path
+node $work snapshot inbox --short --workspace $PWD.Path
+node $work snapshot show T-123 --verify --workspace $PWD.Path
 node $work task pickup --short --workspace $PWD.Path
+node $work snapshot control-center --short --workspace $PWD.Path
 node $work --help
 ```
 

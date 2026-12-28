@@ -41,10 +41,34 @@ function observe(root,ref){
   }catch(e){return {status:e.code==='ENOENT'?'missing':'unknown'};}
   return observeFile(root,ref);
 }
+function localDateKey(ms){
+  const d=new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
 function review(t,ws){
   const problems=[],counts={same:0,changed:0,unknown:0,missing:0};
+  const cache=new Map();
   for(const [i,item] of t.evidence.entries()){
-    const obs=i<256?observe(ws.realPath,item.ref):{status:'unknown'};
+    let obs={status:'unknown'};
+    if(i<256&&refOk(item.ref)){
+      try{
+        const file=path.resolve(ws.realPath,item.ref);
+        const real=fs.realpathSync(file);
+        if(!path.relative(ws.realPath,real).startsWith('..')&&!path.isAbsolute(path.relative(ws.realPath,real))){
+          const st=fs.statSync(real);
+          if(st.isFile()&&st.size<=33554432){
+            const identity=`${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+            const prior=cache.get(real);
+            if(prior&&prior.identity===identity){obs=prior.result;}
+            else{
+              cache.delete(real);
+              obs=observe(ws.realPath,item.ref);
+              if(obs?.status==='observed')cache.set(real,{identity,result:obs});
+            }
+          }
+        }
+      }catch(e){obs={status:e.code==='ENOENT'?'missing':'unknown'};}
+    }
     const status=obs.status==='observed'?(obs.digest===item.digest?'same':'changed'):obs.status;
     counts[status]++;
     if(status!=='same')problems.push({status,ref:refOk(item.ref)?item.ref:'[不可用]'});
@@ -58,14 +82,22 @@ function preview(db,x,ws,action,source){
     row=scope(db,ws,x.taskId);
     if(!row)return fail('TASK_NOT_FOUND');
   }else{
-    const candidates=db.prepare("SELECT * FROM tasks WHERE workspace_key=? AND state NOT IN ('done','cancelled') ORDER BY updated_at DESC").all(ws.workspaceKey)
+    const allInBranch=db.prepare("SELECT * FROM tasks WHERE workspace_key=? AND state NOT IN ('done','cancelled') ORDER BY updated_at DESC").all(ws.workspaceKey)
       .filter(r=>sameBranch(r,ws)&&(!x.title||r.title===x.title));
+    let candidates=allInBranch;
+    let dateFiltered=false;
+    if(typeof x.date==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(x.date)){
+      dateFiltered=true;
+      candidates=allInBranch.filter(r=>localDateKey(r.updated_at)===x.date);
+    }
     if(!candidates.length){
       const last=meta(db,marker(ws,ws.gitBranch));
       const prior=db.prepare("SELECT task_id,git_branch,is_git FROM tasks WHERE workspace_key=? AND state='done' ORDER BY updated_at DESC").all(ws.workspaceKey).find(r=>sameBranch(r,ws));
-      return fail('NO_HISTORY',{lastDelivery:last&&JSON.parse(last).rootStamp===stamp(ws.realPath)?JSON.parse(last):undefined,finished:prior?.task_id||null});
+      const extra={lastDelivery:last&&JSON.parse(last).rootStamp===stamp(ws.realPath)?JSON.parse(last):undefined,finished:prior?.task_id||null};
+      if(dateFiltered&&allInBranch.length){extra.expandScopeHint=`${x.date} 当天无活动任务，去掉 --date 可查看本项目共 ${allInBranch.length} 项活动任务`;}
+      return fail('NO_HISTORY',extra);
     }
-    if(candidates.length>1)return fail('NEEDS_SELECTION',{count:candidates.length,candidates:candidates.slice(0,3).map(r=>({id:r.task_id,title:redactText(r.title||'').slice(0,40),state:r.state}))});
+    if(candidates.length>1)return fail('NEEDS_SELECTION',{count:candidates.length,candidates:candidates.slice(0,5).map(r=>({id:r.task_id,title:redactText(r.title||'').slice(0,40),state:r.state}))});
     row=candidates[0];
   }
   if(!sameBranch(row,ws))return fail('BRANCH_CHANGED');
@@ -195,7 +227,9 @@ export function continuity(action,x,opts={}){
     if(!isModuleEnabled('tasks',opts.env,opts.configPath)||!isModuleEnabled('continuity',opts.env,opts.configPath))return fail('MODULE_DISABLED');
     check(typeof x.workspace==='string'&&path.isAbsolute(x.workspace)&&(!x.taskId||id(x.taskId)));
     const root=fs.realpathSync(x.workspace);
-    const ws=detectWorkspaceMeta(root);stamp(root);
+    const ws=detectWorkspaceMeta(root);
+    if(!ws.isGit && !ws.nonGitConfirmed) return fail('GIT_UNVERIFIED',{probeStatus:ws.probeStatus,reason:ws.probeReason});
+    stamp(root);
     if(['pickup','expand'].includes(action))return withReadOnlyWorkDb(opts.dbPath,db=>preview(db,x,ws,action,x.observeJobs?opts.jobSource:null));
     check(['checkpoint','claim','release','bookmark'].includes(action));
     return withWorkDb({dbPath:opts.dbPath,create:true},db=>{

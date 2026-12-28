@@ -5,6 +5,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, s
 import os from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { buildInstallEvidenceSnapshot } from './health/manifest.mjs';
 
 const WARN_RULE_BYTES = 15360; // 15 KB
 const CRITICAL_RULE_BYTES = 24576; // 24 KB 截断上限
@@ -1365,6 +1366,9 @@ export function runHealthAudit({
       days,
       env,
     });
+    const ev = buildInstallEvidenceSnapshot(join(absGeminiHome, 'config'), result.effective.modules);
+    result.effective.currentInstall = ev.currentInstall;
+    result.effective.historical = ev.historical;
     if (result.effective.install_drift.manifest_exists && !result.effective.summary.bundle_ready &&
         result.overall_status === 'ok') result.overall_status = 'warn';
   }
@@ -1389,6 +1393,12 @@ export function summarizeHealthAudit(report) {
       total: s.total, installed: s.installed_count, used: s.used_count,
       attention: modules.filter(m => m.gap).map(m => m.id),
     };
+    if (report.effective.currentInstall) {
+      summary.currentInstall = report.effective.currentInstall;
+    }
+    if (report.effective.historical) {
+      summary.historical = report.effective.historical;
+    }
   }
   if (summary.overall_status !== 'ok' || summary.bundle?.ready === false || summary.modules?.attention.length) {
     summary.hint = '去掉 --short，加 --pretty 查看具体缺口。安装前用 -DryRun 预览。';

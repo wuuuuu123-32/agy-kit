@@ -1,69 +1,208 @@
-// 仅限本仓库。路径只参与匹配，执行命令来自固定清单。
-import {spawnSync} from 'node:child_process';
-import {fileURLToPath,pathToFileURL} from 'node:url';
-import {resolve} from 'node:path';
-const root=fileURLToPath(new URL('../',import.meta.url));
-// 每组将允许触发的文件与固定命令放在一起，调换顺序不会改变映射。
-const contracts=['tests/p1-acceptance.mjs','tests/p1-contracts.mjs'];
-const groups=[
+// 仅限本仓库。路径只参与依赖路由匹配，执行命令来自固定白名单清单。
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { resolve } from 'node:path';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const contracts = ['tests/p1-acceptance.mjs', 'tests/p1-contracts.mjs'];
+
+const groups = [
   {
-    files:['scripts/course-check.mjs','scripts/diagnose.ps1','tests/course-check.mjs'],
-    args:['--test','tests/course-check.mjs',...contracts],
+    name: 'course-and-diagnose',
+    files: ['scripts/course-check.mjs', 'scripts/diagnose.ps1', 'tests/course-check.mjs'],
+    args: ['--test', 'tests/course-check.mjs', ...contracts],
   },
-  { files:['scripts/agy-map.mjs','tests/agy-map.mjs'], args:['tests/agy-map.mjs','scripts/agy-map.mjs'], contracts:true },
-  { files:['scripts/agy-brief.mjs','tests/brief.mjs'], args:['tests/brief.mjs','scripts/agy-brief.mjs'], contracts:true },
   {
-    files:['skills/autonomous-verify-loop/scripts/auto-verify.mjs','skills/autonomous-verify-loop/scripts/receipts.mjs',
-      'plugins/quality-gate/scripts/hook.mjs','tests/autonomous-verify.mjs','tests/quality-gate.mjs'],
-    args:['--test','tests/autonomous-verify.mjs','tests/quality-gate.mjs'],
+    name: 'agy-map',
+    files: ['scripts/agy-map.mjs', 'tests/agy-map.mjs'],
+    args: ['tests/agy-map.mjs', 'scripts/agy-map.mjs'],
+    contracts: true,
   },
-  { files:['scripts/agy-read.mjs','tests/v190-step4.mjs'], args:['--test','tests/v190-step4.mjs'] },
   {
-    files:['scripts/work/control-center.mjs','tests/evolution-and-control-center.mjs'],
-    args:['--test','tests/evolution-and-control-center.mjs','tests/daily-cli.mjs'],
+    name: 'agy-brief',
+    files: ['scripts/agy-brief.mjs', 'tests/brief.mjs'],
+    args: ['tests/brief.mjs', 'scripts/agy-brief.mjs'],
+    contracts: true,
+  },
+  {
+    name: 'verify-and-gate',
+    files: [
+      'skills/autonomous-verify-loop/scripts/auto-verify.mjs',
+      'skills/autonomous-verify-loop/scripts/receipts.mjs',
+      'plugins/quality-gate/scripts/hook.mjs',
+      'tests/autonomous-verify.mjs',
+      'tests/quality-gate.mjs',
+    ],
+    args: ['--test', 'tests/autonomous-verify.mjs', 'tests/quality-gate.mjs'],
+  },
+  {
+    name: 'agy-read',
+    files: ['scripts/agy-read.mjs', 'tests/v190-step4.mjs'],
+    args: ['--test', 'tests/v190-step4.mjs'],
+  },
+  {
+    name: 'control-center',
+    files: ['scripts/work/control-center.mjs', 'tests/evolution-and-control-center.mjs'],
+    args: ['--test', 'tests/evolution-and-control-center.mjs', 'tests/daily-cli.mjs'],
+  },
+  {
+    name: 'work-and-index',
+    files: [
+      'scripts/work/scope.mjs',
+      'scripts/work/index-query.mjs',
+      'scripts/work/maintenance.mjs',
+      'scripts/work/tasks.mjs',
+      'scripts/work/continuity.mjs',
+      'scripts/work/snapshot.mjs',
+      'scripts/work/evidence.mjs',
+      'scripts/work/reconcile.mjs',
+      'scripts/cli/args.mjs',
+      'scripts/agy-work.mjs',
+      'tests/daily-cli.mjs',
+      'tests/work-foundation.mjs',
+      'tests/continuity.mjs',
+      'tests/v2-contracts.mjs',
+    ],
+    args: ['--test', 'tests/daily-cli.mjs', 'tests/work-foundation.mjs', 'tests/continuity.mjs', 'tests/v2-contracts.mjs'],
+  },
+  {
+    name: 'health-and-evidence',
+    files: [
+      'scripts/agy-health.mjs',
+      'scripts/health/adoption.mjs',
+      'scripts/health/manifest.mjs',
+      'tests/handoff-health.mjs',
+      'tests/v190-step1.mjs',
+    ],
+    args: ['--test', 'tests/handoff-health.mjs', 'tests/daily-cli.mjs', 'tests/v190-step1.mjs'],
+  },
+  {
+    name: 'relay-and-receipts',
+    files: [
+      'gemlatch-web/cli/receipt.mjs',
+      'gemlatch-web/relay/meta.mjs',
+      'gemlatch-web/gemlatch-cli.mjs',
+      'gemlatch-web/desktop-relay.mjs',
+      'tests/v192-reliability-and-recovery.mjs',
+      'tests/v193-batch-and-cleanup.mjs',
+      'tests/v194-desktop-relay.mjs',
+      'tests/relay-m4.mjs',
+    ],
+    args: ['--test', 'tests/v192-reliability-and-recovery.mjs', 'tests/v193-batch-and-cleanup.mjs', 'tests/v194-desktop-relay.mjs', 'tests/relay-m4.mjs'],
+  },
+  {
+    name: 'notify-policy',
+    files: [
+      'plugins/mailbox-notify/scripts/notice-policy.mjs',
+      'plugins/mailbox-notify/scripts/digest.mjs',
+    ],
+    args: ['--test', 'tests/v2-contracts.mjs'],
+  },
+  {
+    name: 'docs-only',
+    prefixes: ['docs/'],
+    files: ['README.md', 'CHANGELOG.md'],
+    args: ['--test', 'tests/v2-links.mjs'],
+  },
+  {
+    name: 'runtime-skills-rules',
+    files: ['skills/agy-workflow/SKILL.md', 'rules/GEMINI.example.md'],
+    args: ['--test', 'tests/p1-contracts.mjs', 'tests/v2-links.mjs'],
   },
 ];
-const routes=new Map(groups.flatMap(group=>group.files.map(file=>[file,group])));
-const full=['powershell.exe','pwsh.exe'].map(shell=>[shell,'-NoProfile','-ExecutionPolicy','Bypass','-File','tests/check.ps1']);
-export function plan(files,release=false){
-  const selected=new Set(files.map(f=>routes.get(f)));
-  if(release||!files.length||selected.has(undefined))
-    return {mode:'full',reason:release?'release':!files.length?'no_delta':'shared_or_unknown',commands:full};
-  const active=groups.filter(g=>selected.has(g));
-  const commands=active.map(g=>['node',...g.args]);
-  if(active.some(g=>g.contracts)&&!active.some(g=>g.args.includes(contracts[0]))) {
-    commands.push(['node','--test',...contracts]);
+
+const exactRoutes = new Map();
+for (const group of groups) {
+  for (const file of group.files || []) {
+    if (!exactRoutes.has(file)) exactRoutes.set(file, []);
+    exactRoutes.get(file).push(group);
   }
-  return {mode:'focused',commands};
 }
-function changes(){
-  const files=new Set();
-  for(const args of [['diff','--no-renames','--name-only','-z','HEAD','--'],['ls-files','--others','--exclude-standard','-z']]){
-    const result=spawnSync('git',args,{cwd:root,windowsHide:true,encoding:'utf8'});
-    if(result.status!==0)return [];
-    for(const f of result.stdout.split('\0'))if(f)files.add(f);
+
+function matchGroups(file) {
+  const norm = String(file || '').replace(/\\/g, '/');
+  if (exactRoutes.has(norm)) return exactRoutes.get(norm);
+  // 共享底座、安装器、打包器及未知文件一律返回 null → 触发全量
+  if (/^(?:install\.ps1|scripts\/core\/|plugins\/mcp-frames\.mjs|tests\/check\.ps1|scripts\/agy-regress\.mjs)/.test(norm)) {
+    return null;
+  }
+  const byPrefix = groups.filter((g) => (g.prefixes || []).some((p) => norm.startsWith(p)) && /\.(?:md|txt)$/i.test(norm));
+  return byPrefix.length ? byPrefix : null;
+}
+
+const full = ['powershell.exe', 'pwsh.exe'].map((shell) => [
+  shell, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'tests/check.ps1',
+]);
+
+export function plan(files, release = false) {
+  if (release) return { mode: 'full', reason: 'release', commands: full };
+  if (!files || !files.length) return { mode: 'full', reason: 'no_delta', commands: full };
+
+  const activeSet = new Set();
+  for (const f of files) {
+    const matched = matchGroups(f);
+    if (!matched) {
+      return { mode: 'full', reason: 'shared_or_unknown', triggerFile: f, commands: full };
+    }
+    for (const g of matched) activeSet.add(g);
+  }
+
+  const active = groups.filter((g) => activeSet.has(g));
+  const seenCmds = new Set();
+  const commands = [];
+  const pushUnique = (cmd) => {
+    const key = JSON.stringify(cmd);
+    if (!seenCmds.has(key)) {
+      seenCmds.add(key);
+      commands.push(cmd);
+    }
+  };
+  for (const g of active) {
+    pushUnique(['node', ...g.args]);
+  }
+  if (active.some((g) => g.contracts) && !active.some((g) => g.args.includes(contracts[0]))) {
+    pushUnique(['node', '--test', ...contracts]);
+  }
+  return { mode: 'focused', groups: active.map((g) => g.name), commands };
+}
+
+function changes() {
+  const files = new Set();
+  // --no-renames 会同时列出删除的旧路径和新增的新路径，确保重命名按旧新双路径匹配。
+  for (const args of [
+    ['diff', '--no-renames', '--name-only', '-z', 'HEAD', '--'],
+    ['ls-files', '--others', '--exclude-standard', '-z'],
+  ]) {
+    const result = spawnSync('git', args, { cwd: root, windowsHide: true, encoding: 'utf8' });
+    if (result.status !== 0) return [];
+    for (const f of result.stdout.split('\0')) if (f) files.add(f);
   }
   return [...files];
 }
-export function execute(selected,run=spawnSync){
-  let exit=0;
-  for(const [command,...args] of selected.commands){
-    const r=run(command==='node'?process.execPath:command,args,{cwd:root,windowsHide:true,stdio:'inherit'});
-    if(r.status!==0&&!exit)exit=r.status??1;
+
+export function execute(selected, run = spawnSync) {
+  let exit = 0;
+  for (const [command, ...args] of selected.commands) {
+    const r = run(command === 'node' ? process.execPath : command, args, {
+      cwd: root,
+      windowsHide: true,
+      stdio: 'inherit',
+    });
+    if (r.status !== 0 && !exit) exit = r.status ?? 1;
   }
   return exit;
 }
-if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
-  const args=process.argv.slice(2);
-  const usage='agy-regress.mjs [--release] [--run]  默认仅输出计划，--run 执行，--release 强制双 Shell 全量回归。';
-  if(args.includes('--help'))console.log(JSON.stringify({usage}));
-  else if(args.some(a=>!['--run','--release'].includes(a))){
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const args = process.argv.slice(2);
+  const usage = 'agy-regress.mjs [--release] [--run]  默认仅输出计划，--run 执行，--release 强制双 Shell 全量回归。';
+  if (args.includes('--help')) console.log(JSON.stringify({ usage }));
+  else if (args.some((a) => !['--run', '--release'].includes(a))) {
     console.error(usage);
-    process.exitCode=2;
-  }
-  else{
-    const selected=plan(changes(),args.includes('--release'));
+    process.exitCode = 2;
+  } else {
+    const selected = plan(changes(), args.includes('--release'));
     console.log(JSON.stringify(selected));
-    if(args.includes('--run'))process.exitCode=execute(selected);
+    if (args.includes('--run')) process.exitCode = execute(selected);
   }
 }

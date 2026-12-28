@@ -24,7 +24,7 @@ export function inbox(dir){
     read(conv,at=Date.now()){
       db.prepare("UPDATE events SET state='read' WHERE conv=? AND stamp<=? AND state='pending'").run(hash(conv),at);
     },
-    counts(){return db.prepare('SELECT state,count(*) AS n FROM events GROUP BY state').all();},
+    counts(){return db.prepare('SELECT state,count(*) AS n FROM events GROUP BY state').all().map(r=>({state:r.state,n:r.n}));},
     async flush(options,deliver,now=Date.now()){
       if(options.smartDigest!==true||options.draft===true||options.stopped===true)return 0;
       const until=options.focusUntil?Date.parse(options.focusUntil):0;

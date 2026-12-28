@@ -1,6 +1,7 @@
 // Git 工作区只读定位。只返回路径和行号，不回显检索词或源码。
+import { existsSync as fsExists } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename as pathBasename, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 const run = promisify(execFile);
@@ -78,13 +79,139 @@ async function outline(args) {
   console.log(JSON.stringify(result));
 }
 
+// 解析 --brief [--query <符号>]... 模式（一次汇总 Git 项目、暂存/未暂存/未跟踪、符号命中和建议验证）
+function isAgyKitRepo(rootDir) {
+  try {
+    return fsExists(join(rootDir, 'scripts', 'agy-regress.mjs')) &&
+      fsExists(join(rootDir, 'install.ps1')) &&
+      fsExists(join(rootDir, 'plugins', 'token-guard', 'plugin.json'));
+  } catch {
+    return false;
+  }
+}
+
+async function brief(args) {
+  const queries = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--query') {
+      const q = args[i + 1];
+      if (!q || !q.trim() || q.length > 100 || /[\r\n]/.test(q)) throw Error();
+      queries.push(q);
+      i += 1;
+    } else if (args[i].startsWith('--query=')) {
+      const q = args[i].slice(8);
+      if (!q.trim() || q.length > 100 || /[\r\n]/.test(q)) throw Error();
+      queries.push(q);
+    } else if (args[i].startsWith('--')) {
+      throw Error();
+    } else {
+      if (!args[i].trim() || args[i].length > 100 || /[\r\n]/.test(args[i])) throw Error();
+      queries.push(args[i]);
+    }
+  }
+  if (queries.length > 6) throw Error();
+
+  const cwd = process.cwd();
+  let isGit = true;
+  let gitRoot = cwd;
+  let branch = null;
+  let head = null;
+  try {
+    const rev = await git(['rev-parse', '--path-format=absolute', '--show-toplevel', 'HEAD', '--symbolic-full-name', 'HEAD']);
+    const lines = rev.trimEnd().split(/\r?\n/);
+    if (lines.length === 3 && lines[0] && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(lines[1])) {
+      gitRoot = lines[0];
+      head = lines[1].slice(0, 12);
+      branch = lines[2] === 'HEAD' ? `@${lines[1].slice(0, 8)}` : lines[2].replace(/^refs\/heads\//, '');
+    } else {
+      isGit = false;
+    }
+  } catch {
+    isGit = false;
+  }
+
+  if (!isGit) {
+    console.log(JSON.stringify({
+      mode: 'brief',
+      isGit: false,
+      project: pathBasename(cwd),
+      changes: { staged: [], unstaged: [], untracked: [], counts: { staged: 0, unstaged: 0, untracked: 0 } },
+      hits: [],
+      suggestedValidation: null,
+      note: '当前目录非 Git 仓库或无首个提交，已跳过 Git 状态与符号搜索。',
+    }));
+    return;
+  }
+
+  const [statusRaw, matchesRaw] = await Promise.all([
+    git(['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=normal', '--ignore-submodules=all', '--', '.']),
+    queries.length
+      ? git([
+          'grep', '-z', '-n', '-I', '-F', '--no-textconv',
+          ...queries.flatMap((q) => ['-e', q]),
+          '--', '.',
+          ...['notes', '**/notes/**', '**/.env*', '**/config.json', '**/skills-map.json', '**/secret.key', '**/.gemini-handoff/**', '*.pem', '*.key', '*.pfx'].map((p) => ':(exclude)' + p),
+        ])
+      : '',
+  ]);
+
+  const staged = [];
+  const unstaged = [];
+  const untracked = [];
+  for (const entry of statusRaw.split('\0').filter(Boolean)) {
+    const x = entry[0];
+    const y = entry[1];
+    const p = entry.slice(3);
+    if (!allowed(p)) continue;
+    if (x === '?' && y === '?') untracked.push(p);
+    else {
+      if (x && x !== ' ') staged.push(p);
+      if (y && y !== ' ') unstaged.push(p);
+    }
+  }
+
+  const hits = queries.map(() => ({ count: 0, items: [] }));
+  for (const [, p, line, body] of matchesRaw.matchAll(/([^\0]+)\0(\d+)\0([^\n]*)\n/g)) {
+    if (!allowed(p)) continue;
+    queries.forEach((q, i) => {
+      if (!body.includes(q)) return;
+      hits[i].count += 1;
+      if (hits[i].items.length < 6) hits[i].items.push(`${p}:${line}`);
+    });
+  }
+
+  const isKit = isAgyKitRepo(gitRoot);
+  const suggestedValidation = isKit
+    ? 'node scripts/agy-regress.mjs'
+    : null;
+
+  console.log(JSON.stringify({
+    mode: 'brief',
+    isGit: true,
+    project: pathBasename(gitRoot),
+    branch,
+    head,
+    changes: {
+      staged: staged.slice(0, 10),
+      unstaged: unstaged.slice(0, 10),
+      untracked: untracked.slice(0, 10),
+      counts: { staged: staged.length, unstaged: unstaged.length, untracked: untracked.length },
+    },
+    hits,
+    suggestedValidation,
+    note: isKit ? '建议按变更运行 agy-regress.mjs（本工具不自动执行任何建议命令）。' : '普通项目不默认运行 agy-kit 测试（本工具只读不执行）。',
+  }));
+}
+
 async function main() {
   if (terms.length === 1 && terms[0] === '--help') {
     console.log(JSON.stringify({usage:'agy-map.mjs [词1 ... 词6]  在 Git 项目根目录定位已跟踪文件，按输入顺序返回命中数和前六处位置。\n' +
+      'agy-map.mjs --brief [--query 符号]...  汇总项目、暂存/未暂存/未跟踪、符号位置与建议验证。\n' +
       'agy-map.mjs --outline [--from 行号] 文件...  提取声明候选，限 1–4 个源码文件。\n' +
       '如需搜索字面量 --help，请使用 -- --help。'}));
     return;
   }
+  if (terms[0] === '--brief') return brief(terms.slice(1));
   if(terms[0]==='--outline' && terms.length>1)return outline(terms.slice(1));
   if (terms[0] === '--' && terms.length > 1) terms.shift();
   if(terms.length>6 || terms.some(t=>!t.trim() || t.length>100 || /[\r\n]/.test(t)))

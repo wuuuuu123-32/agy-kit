@@ -247,23 +247,68 @@ function Load-InstallManifest([string]$ManifestPath) {
     return $map
 }
 
-function Save-InstallManifest([string]$ManifestPath, [hashtable]$FilesMap, [string]$ReleaseVersion = "v1.9.6", [bool]$InstallReady = $true, [string[]]$DriftedSkippedList = @(), [string]$LastBackupDir = "") {
+function Get-KitVersionMeta([string]$RepoRootDir) {
+    $verFile = Join-Path $RepoRootDir "scripts\core\version.json"
+    if (Test-Path -LiteralPath $verFile -PathType Leaf) {
+        try {
+            $parsed = (Read-Utf8NoBom $verFile) | ConvertFrom-Json
+            return @{
+                version = [string]$parsed.version
+                manifestSchemaVersion = [int]$parsed.manifestSchemaVersion
+            }
+        } catch {}
+    }
+    return @{ version = "v2.0.0"; manifestSchemaVersion = 3 }
+}
+
+function Get-ComponentBuildId([string]$Prefix, [string]$ReleaseVersion, [hashtable]$FilesMap) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append($Prefix).Append(':').Append($ReleaseVersion).Append("`n")
+        foreach ($k in ($FilesMap.Keys | Where-Object { $_.StartsWith($Prefix) } | Sort-Object)) {
+            [void]$sb.Append($k).Append(':').Append([string]$FilesMap[$k]).Append("`n")
+        }
+        $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($sb.ToString()))
+        $hex = ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+        return "$ReleaseVersion-$($hex.Substring(0, 12))"
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Save-InstallManifest([string]$ManifestPath, [hashtable]$FilesMap, [string]$ReleaseVersion, [int]$ManifestSchemaVersion = 3, [bool]$InstallReady = $true, [string[]]$DriftedSkippedList = @(), [string]$LastBackupDir = "", [string]$InstallId = "") {
     $sorted = [ordered]@{}
     foreach ($k in ($FilesMap.Keys | Sort-Object)) {
         $sorted[$k] = [string]$FilesMap[$k]
     }
+    $buildIds = [ordered]@{
+        core_scripts = Get-ComponentBuildId "scripts/" $ReleaseVersion $FilesMap
+        work         = Get-ComponentBuildId "scripts/work/" $ReleaseVersion $FilesMap
+        health       = Get-ComponentBuildId "scripts/health/" $ReleaseVersion $FilesMap
+        gemlatch     = Get-ComponentBuildId "skills/gemlatch-web/" $ReleaseVersion $FilesMap
+        plugins      = Get-ComponentBuildId "plugins/" $ReleaseVersion $FilesMap
+        workflow     = Get-ComponentBuildId "skills/agy-workflow/" $ReleaseVersion $FilesMap
+    }
     $payload = [ordered]@{
-        schema_version  = 2
+        schema_version   = $ManifestSchemaVersion
         gemlatch_managed = (-not $SkipGemlatch -or $FilesMap.ContainsKey("skills/gemlatch-web/SKILL.md"))
-        release_version = $ReleaseVersion
-        install_ready   = $InstallReady
-        drifted_skipped = @($DriftedSkippedList)
-        last_backup     = $LastBackupDir
-        updated_at      = (Get-Date).ToString("o")
-        files           = $sorted
+        release_version  = $ReleaseVersion
+        install_id       = $InstallId
+        build_ids        = $buildIds
+        install_ready    = $InstallReady
+        drifted_skipped  = @($DriftedSkippedList)
+        last_backup      = $LastBackupDir
+        updated_at       = (Get-Date).ToString("o")
+        files            = $sorted
     }
     Write-Utf8NoBom $ManifestPath (($payload | ConvertTo-Json -Depth 6) + "`n")
 }
+
+$kitMeta = Get-KitVersionMeta $repoRoot
+$releaseVersion = $kitMeta.version
+$manifestSchemaVersion = $kitMeta.manifestSchemaVersion
+$installBatchId = [guid]::NewGuid().ToString("N")
 
 $manifestPath = Join-Path $TargetRoot ".state\agy-install-manifest.json"
 $manifestFiles = Load-InstallManifest $manifestPath
@@ -379,6 +424,16 @@ if (Test-Path -LiteralPath $workSrcDir -PathType Container) {
         Copy-ManagedFile -Src $_.FullName -Dst (Join-Path $workDst $_.Name) -RelKey ("scripts/work/" + $_.Name)
     }
 }
+foreach ($subDir in @("core", "cli", "health")) {
+    $srcSub = Join-Path $repoRoot ("scripts\" + $subDir)
+    if (Test-Path -LiteralPath $srcSub -PathType Container) {
+        $dstSub = Join-Path $scriptsDst $subDir
+        if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $dstSub | Out-Null }
+        Get-ChildItem -LiteralPath $srcSub -File | Where-Object { $_.Extension -in @('.mjs', '.cjs', '.js', '.json') } | Sort-Object Name | ForEach-Object {
+            Copy-ManagedFile -Src $_.FullName -Dst (Join-Path $dstSub $_.Name) -RelKey ("scripts/$subDir/" + $_.Name)
+        }
+    }
+}
 foreach ($bf in $benchFiles) {
     $srcBench = Join-Path $repoRoot ("scripts\bench\" + $bf)
     if (Test-Path -LiteralPath $srcBench) {
@@ -394,6 +449,16 @@ if (-not $SkipGemlatch) {
     Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\skill\SKILL.md") -Dst (Join-Path $glSkillDst "SKILL.md") -RelKey "skills/gemlatch-web/SKILL.md"
     foreach ($f in $gemlatchFiles) {
         Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\$f") -Dst (Join-Path $glScriptsDst $f) -RelKey ("skills/gemlatch-web/scripts/" + $f)
+    }
+    foreach ($glSub in @("cli", "relay")) {
+        $glSubSrc = Join-Path $repoRoot ("gemlatch-web\" + $glSub)
+        if (Test-Path -LiteralPath $glSubSrc -PathType Container) {
+            $glSubDst = Join-Path $glScriptsDst $glSub
+            if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $glSubDst | Out-Null }
+            Get-ChildItem -LiteralPath $glSubSrc -Filter "*.mjs" -File | Sort-Object Name | ForEach-Object {
+                Copy-ManagedFile -Src $_.FullName -Dst (Join-Path $glSubDst $_.Name) -RelKey ("skills/gemlatch-web/scripts/$glSub/" + $_.Name)
+            }
+        }
     }
 
     $cfgReal = Join-Path $glScriptsDst "config.json"
@@ -501,7 +566,7 @@ if ($DryRun) {
         ok             = $true
         dry_run        = $true
         target_root    = $TargetRoot
-        release        = "v1.9.6"
+        release        = $releaseVersion
         would_be_ready = ($dryPlanDrifted.Count -eq 0)
         retire_files   = @($dryPlanRetire)
         new_files      = @($dryPlanNew)
@@ -566,6 +631,14 @@ if (Test-Path -LiteralPath $workSrcCheckDir -PathType Container) {
         $requiredChecks.Add((Join-Path $workDst $_.Name))
     }
 }
+foreach ($subDir in @("core", "cli", "health")) {
+    $srcSubCheck = Join-Path $repoRoot ("scripts\" + $subDir)
+    if (Test-Path -LiteralPath $srcSubCheck -PathType Container) {
+        Get-ChildItem -LiteralPath $srcSubCheck -File | Where-Object { $_.Extension -in @('.mjs', '.cjs', '.js', '.json') } | Sort-Object Name | ForEach-Object {
+            $requiredChecks.Add((Join-Path (Join-Path $scriptsDst $subDir) $_.Name))
+        }
+    }
+}
 foreach ($bf in $benchFiles) {
     $requiredChecks.Add((Join-Path $benchDst $bf))
 }
@@ -573,6 +646,14 @@ if (-not $SkipGemlatch) {
     $requiredChecks.Add((Join-Path $skillsDst "gemlatch-web\SKILL.md"))
     foreach ($f in $gemlatchFiles) {
         $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\scripts\" + $f)))
+    }
+    foreach ($glSub in @("cli", "relay")) {
+        $glSubCheck = Join-Path $repoRoot ("gemlatch-web\" + $glSub)
+        if (Test-Path -LiteralPath $glSubCheck -PathType Container) {
+            Get-ChildItem -LiteralPath $glSubCheck -Filter "*.mjs" -File | Sort-Object Name | ForEach-Object {
+                $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\scripts\$glSub\" + $_.Name)))
+            }
+        }
     }
 }
 $wfSkillCheck = Join-Path $repoRoot "skills\agy-workflow\SKILL.md"
@@ -609,7 +690,8 @@ if ($overwrittenRelKeys.Count -gt 0 -or $addedRelKeys.Count -gt 0 -or $releaseMa
     New-Item -ItemType Directory -Force -Path $releaseBackupRoot | Out-Null
     $rbMeta = [ordered]@{
         schema_version    = 1
-        release_version   = "v1.9.6"
+        release_version   = $releaseVersion
+        install_id        = $installBatchId
         created_at        = (Get-Date).ToString("o")
         overwritten_files = @($overwrittenRelKeys)
         added_files       = @($addedRelKeys)
@@ -620,7 +702,7 @@ if ($overwrittenRelKeys.Count -gt 0 -or $addedRelKeys.Count -gt 0 -or $releaseMa
     $savedBackupDir = $releaseBackupRoot
 }
 
-Save-InstallManifest -ManifestPath $manifestPath -FilesMap $manifestFiles -ReleaseVersion "v1.9.6" -InstallReady $installReady -DriftedSkippedList @($driftedSkipped) -LastBackupDir $savedBackupDir
+Save-InstallManifest -ManifestPath $manifestPath -FilesMap $manifestFiles -ReleaseVersion $releaseVersion -ManifestSchemaVersion $manifestSchemaVersion -InstallReady $installReady -DriftedSkippedList @($driftedSkipped) -LastBackupDir $savedBackupDir -InstallId $installBatchId
 if ($driftedSkipped.Count -gt 0) {
     Write-Host ("[drift] SUMMARY: skipped " + $driftedSkipped.Count + " drifted file(s): " + ($driftedSkipped -join ', ') + " | retained in place") -ForegroundColor Yellow
     Write-Host ("[install] NOT READY (mixed version): " + $driftedSkipped.Count + " drifted file(s) skipped") -ForegroundColor Yellow

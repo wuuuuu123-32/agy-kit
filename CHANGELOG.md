@@ -1,5 +1,28 @@
 # 更新日志
 
+## v2.0.0 (2026-12-28)
+
+- **统一版本源与安装清单 v3（`scripts/core/version.json`、`install.ps1`）**：
+  - 将分散的版本字面量收拢到 `scripts/core/version.json`（`v2.0.0` / `manifestSchemaVersion: 3`），预演、安装、体检与回退共用同一来源。
+  - 安装清单新增每次真实安装刷新的 `install_id` 与组件级确定性 `build_ids`；`scripts/{core,cli,health}` 与 `gemlatch-web/{cli,relay}` 全部纳入受管源映射、DryRun、requiredChecks 与回退。
+- **工作区身份隔离、乐观并发与保守清理（`scripts/work/scope.mjs`、`index-query.mjs`、`maintenance.mjs`、`tasks.mjs`、`continuity.mjs`）**：
+  - 区分 Git 已确认仓库、非 Git 已确认目录、无首个提交、Git 不可用与权限异常；探测失败严禁静默按非 Git 激活；detached HEAD 核对完整 commit hash。
+  - CLI `task list` / `inspect` / `handoff` / `export` 强制要求 `--workspace`（缺失返回 `SCOPE_REQUIRED`）；按编号 SQL 与幂等 `operationId` 绑定范围，消除跨项目信息泄露。
+  - `task export` 取消静默截断到 50 项，支持分页与 `complete` 标记；`task update` / `resume` 检查 15 分钟有效租约并使用 `WHERE workspace_key=? AND task_id=? AND revision=?` 断言变更行数。
+  - `task purge` 默认仅预演（保守跳过关联作业/焦点/父子/review/租约/缺 `rootStamp` 旧任务，附分类跳过数，不清理 `trace_events`）；执行需显式授权、10 分钟有效期、`VACUUM INTO` 一致性备份与 `integrity_check` 校验，事务内重算计划防并发篡改。`task clear` 裸调用已拒绝。
+- **一次查全待办、序号选单、深度核实与 `agy-map --brief`（`scripts/agy-work.mjs`、`scripts/cli/args.mjs`、`scripts/agy-map.mjs`）**：
+  - 新增 `snapshot inbox --short`：固定两条只读 SQL 聚合查询，先按任务聚合作业再排序分页，修复 500/5000 项下最早待取回项漏报问题；支持 UTF-8 预算裁剪与 `viewId` 重算。
+  - 新增 `snapshot select --stdin`：依据同页 `viewId`/`offset`/`limit` 与页内序号重验，只读返回续作卡；视图变更返回 `VIEW_CHANGED` 与新页。
+  - 新增 `snapshot show <id> --verify` 与 `task pickup --date YYYY-MM-DD`；`continuity.mjs` 与 `snapshot.mjs` 支持请求内文件观测缓存。
+  - 新增 `agy-map.mjs --brief [--query <符号>]`，一次汇总项目、暂存/未暂存/未跟踪、符号命中与建议验证（仅在 `agy-kit` 内提示 `agy-regress.mjs`）。
+- **部署证据分离、跨源静默去重与外单拆分（`scripts/health/`、`plugins/mailbox-notify/scripts/notice-policy.mjs`、`gemlatch-web/cli/receipt.mjs`、`gemlatch-web/relay/meta.mjs`）**：
+  - `agy-health.mjs --effective` 新增 `currentInstall` 与 `historical`，按 `moduleId`/`installId`/`buildId`/`callId` 严格配对 `invoke` 与 `result` 判定 `succeeded`。
+  - `mailbox-notify` 新增跨源故障去重键与 `deliverNoticeOnce`，仅成功送达后确认；`digest.mjs` 保持发送异常进入 `review` 防重复发信，并归一化 `counts()` 为普通对象。
+  - 从 `gemlatch-cli.mjs` 抽出 `cli/receipt.mjs`（脱敏、分类与短回执预算裁剪），从 `desktop-relay.mjs` 同目录建 `relay/meta.mjs`（只读元数据），保持单目录自包含与原有导出兼容。
+- **依赖路由选测与文档导航（`scripts/agy-regress.mjs`、`skills/agy-workflow/SKILL.md`、`rules/GEMINI.example.md`、`docs/`）**：
+  - 扩展 `agy-regress.mjs` 覆盖任务、体检、门禁、网页回执、文档链接与运行时技能契约；重命名按旧新双路径匹配，共享底座/未知项/`--release` 强制双 Shell 全量。
+  - 新增 [新版使用指南](docs/guides/quickstart-v2.md)、[迁移与回退](docs/v2/migration.md)、[架构与错误码](docs/architecture/overview.md) 与 [验收账本](docs/v2/acceptance.md)。
+
 ## v1.9.6 (2026-12-28)
 
 - **安装、升级、体检与验收对齐（`install.ps1`、`scripts/agy-health.mjs`、`skills/autonomous-verify-loop/scripts/auto-verify.mjs`）**：

@@ -61,11 +61,12 @@ export function observeFile(root, ref, { json = false } = {}) {
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
-export function compareEvidence(items, root, digests) {
+export function compareEvidence(items, root, digests, observer = null) {
   const result = { reuse: [], missing: [], recheck: [], unknown: [] };
+  const readFn = typeof observer === 'function' ? observer : (r, ref) => observeFile(r, ref);
   for (const { ref, digest } of items) {
     const value = digests && Object.hasOwn(digests, ref) ? digests[ref] : undefined;
-    const observed = value === undefined ? observeFile(root, ref)
+    const observed = value === undefined ? readFn(root, ref)
       : value === null ? { status: 'missing' }
       : typeof value === 'string' && value ? { status: 'observed', digest: value }
       : { status: 'unknown' };
@@ -74,6 +75,38 @@ export function compareEvidence(items, root, digests) {
     result[key].push(ref);
   }
   return result;
+}
+
+export function createRequestObserver(root) {
+  const cache = new Map();
+  let base = null;
+  try { base = root ? fs.realpathSync(root) : null; } catch { base = null; }
+  return (_unusedRoot, ref) => {
+    if (!base || typeof ref !== 'string' || !ref || path.isAbsolute(ref) || ref.includes(':')) {
+      return { status: 'unknown' };
+    }
+    try {
+      const file = path.resolve(base, ref);
+      if (!inside(base, file)) return { status: 'unknown' };
+      let real;
+      try { real = fs.realpathSync(file); }
+      catch (err) { return err.code === 'ENOENT' ? { status: 'missing' } : { status: 'unknown' }; }
+      if (!inside(base, real)) return { status: 'unknown' };
+      const st = fs.statSync(real);
+      if (!st.isFile()) return { status: 'unknown' };
+      const identity = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+      const prior = cache.get(real);
+      if (prior && prior.identity === identity) return prior.result;
+      cache.delete(real);
+      const observed = observeFile(base, ref);
+      if (observed?.status === 'observed') {
+        cache.set(real, { identity, result: observed });
+      }
+      return observed;
+    } catch {
+      return { status: 'unknown' };
+    }
+  };
 }
 
 // 核对本地测试回执与本次目标文件。只核对关联和内容，不执行回执中的任何命令。
