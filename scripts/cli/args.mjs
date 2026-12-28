@@ -29,7 +29,7 @@ export function parseStrictCliArgs(argv, { boolFlags = new Set(), valueFlags = n
       val = a.slice(eq + 1);
     } else if (boolFlags.has(key)) {
       const next = argv[i + 1];
-      if (key === 'short') {
+      if (key === 'short' || key === 'stdin') {
         if (next === 'true' || next === 'false') {
           val = next;
           i += 1;

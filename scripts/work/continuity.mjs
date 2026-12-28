@@ -1,10 +1,13 @@
 // 短进度与只读接续。复用任务库，外部工作一律只返回记录。
 import {planStamp,comparePlan,observeJob} from './resume-check.mjs';
+import {resolveTrustedScope,isValidCalendarDate} from './scope.mjs';
+import {assessResumeIdentity} from './index-query.mjs';
+import {observationCache} from './maintenance.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {withReadOnlyWorkDb,withWorkDb} from './db.mjs';
-import {detectWorkspaceMeta,hydrateTask,upsertEvidence,upsertJobRefs} from './tasks.mjs';
+import {hydrateTask,upsertEvidence,upsertJobRefs} from './tasks.mjs';
 import {observeFile} from './evidence.mjs';
 import {redactText,envelope,isModuleEnabled} from './redact.mjs';
 
@@ -47,7 +50,10 @@ function localDateKey(ms){
 }
 function review(t,ws){
   const problems=[],counts={same:0,changed:0,unknown:0,missing:0};
-  const cache=new Map();
+  const cachedObserve=observationCache(ref=>{
+    const item=observe(ws.realPath,ref);
+    return item;
+  });
   for(const [i,item] of t.evidence.entries()){
     let obs={status:'unknown'};
     if(i<256&&refOk(item.ref)){
@@ -58,13 +64,7 @@ function review(t,ws){
           const st=fs.statSync(real);
           if(st.isFile()&&st.size<=33554432){
             const identity=`${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
-            const prior=cache.get(real);
-            if(prior&&prior.identity===identity){obs=prior.result;}
-            else{
-              cache.delete(real);
-              obs=observe(ws.realPath,item.ref);
-              if(obs?.status==='observed')cache.set(real,{identity,result:obs});
-            }
+            obs=cachedObserve(item.ref,identity);
           }
         }
       }catch(e){obs={status:e.code==='ENOENT'?'missing':'unknown'};}
@@ -82,25 +82,49 @@ function preview(db,x,ws,action,source){
     row=scope(db,ws,x.taskId);
     if(!row)return fail('TASK_NOT_FOUND');
   }else{
-    const allInBranch=db.prepare("SELECT * FROM tasks WHERE workspace_key=? AND state NOT IN ('done','cancelled') ORDER BY updated_at DESC").all(ws.workspaceKey)
+    const offset=x.offset===undefined?0:Number(x.offset);
+    const limit=x.limit===undefined?5:Number(x.limit);
+    check(Number.isSafeInteger(offset)&&offset>=0&&Number.isSafeInteger(limit)&&limit>=1&&limit<=20,'INVALID_INPUT');
+    if(x.date!==undefined&&x.date!==null&&x.date!==''){
+      check(isValidCalendarDate(String(x.date)),'INVALID_INPUT');
+    }
+    const allInBranch=db.prepare("SELECT * FROM tasks WHERE workspace_key=? AND state NOT IN ('done','cancelled') ORDER BY updated_at DESC, task_id ASC").all(ws.workspaceKey)
       .filter(r=>sameBranch(r,ws)&&(!x.title||r.title===x.title));
     let candidates=allInBranch;
     let dateFiltered=false;
-    if(typeof x.date==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(x.date)){
+    if(typeof x.date==='string'&&x.date!==''){
       dateFiltered=true;
       candidates=allInBranch.filter(r=>localDateKey(r.updated_at)===x.date);
     }
     if(!candidates.length){
       const last=meta(db,marker(ws,ws.gitBranch));
-      const prior=db.prepare("SELECT task_id,git_branch,is_git FROM tasks WHERE workspace_key=? AND state='done' ORDER BY updated_at DESC").all(ws.workspaceKey).find(r=>sameBranch(r,ws));
+      const prior=db.prepare("SELECT task_id,git_branch,is_git FROM tasks WHERE workspace_key=? AND state='done' ORDER BY updated_at DESC, task_id ASC").all(ws.workspaceKey).find(r=>sameBranch(r,ws));
       const extra={lastDelivery:last&&JSON.parse(last).rootStamp===stamp(ws.realPath)?JSON.parse(last):undefined,finished:prior?.task_id||null};
       if(dateFiltered&&allInBranch.length){extra.expandScopeHint=`${x.date} 当天无活动任务，去掉 --date 可查看本项目共 ${allInBranch.length} 项活动任务`;}
       return fail('NO_HISTORY',extra);
     }
-    if(candidates.length>1)return fail('NEEDS_SELECTION',{count:candidates.length,candidates:candidates.slice(0,5).map(r=>({id:r.task_id,title:redactText(r.title||'').slice(0,40),state:r.state}))});
+    if(candidates.length>1){
+      const slice=candidates.slice(offset,offset+limit);
+      const more=offset+slice.length<candidates.length;
+      return fail('NEEDS_SELECTION',{
+        count:candidates.length,
+        offset,
+        limit,
+        more,
+        nextOffset:more?offset+slice.length:null,
+        candidates:slice.map(r=>({id:r.task_id,title:redactText(r.title||'').slice(0,40),state:r.state,updatedAt:r.updated_at})),
+      });
+    }
     row=candidates[0];
   }
-  if(!sameBranch(row,ws))return fail('BRANCH_CHANGED');
+  const identityCheck=assessResumeIdentity(row,ws,x.expectedRevision);
+  if(!identityCheck.ok){
+    if(identityCheck.code==='LEGACY_REVIEW_REQUIRED'||identityCheck.code==='INVALID_CURSOR'){
+      // 保留预览能力，下文状态标记为 INCOMPLETE
+    }else{
+      return fail(identityCheck.code);
+    }
+  }
   const t=hydrateTask(db,row),c=t.cursor||{},v=t.revision;
   if(x.expectedRevision!=null&&Number(x.expectedRevision)!==v)return fail('REVISION_CONFLICT');
   if(c.rootStamp&&c.rootStamp!==stamp(ws.realPath))return fail('ROOT_CHANGED');
@@ -155,7 +179,10 @@ function mutate(db,x,ws,action,source){
   const old=meta(db,opKey);
   if(old){
     const prior=JSON.parse(old);
-    return prior.digest===digest?ok({...prior.result,replayed:true}):fail('OPERATION_CONFLICT');
+    if(prior.invalidated===true)return fail('OPERATION_INVALIDATED',{taskId:prior.taskId||null,reason:prior.reason||'task_removed'});
+    if(prior.digest!==digest)return fail('OPERATION_CONFLICT');
+    if(prior.result?.taskId&&!scope(db,ws,prior.result.taskId))return fail('OPERATION_INVALIDATED',{taskId:prior.result.taskId,reason:'task_removed'});
+    return ok({...prior.result,replayed:true});
   }
   const taskId=x.taskId||'T-'+randomUUID().slice(0,12);
   const row=scope(db,ws,taskId);
@@ -216,8 +243,12 @@ function mutate(db,x,ws,action,source){
       unresolved_json:x.unresolved===undefined?null:JSON.stringify(lines(x.unresolved)),next_action:x.next===undefined?null:clean(x.next)};
     for(const [key,value] of Object.entries(fields))if(value!==null)db.prepare('UPDATE tasks SET '+key+'=? WHERE task_id=?').run(value,taskId);
   }
-  db.prepare('UPDATE tasks SET cursor_json=?,revision=revision+1,updated_at=?,git_head=? WHERE task_id=?')
-    .run(JSON.stringify(cursor),now,action==='checkpoint'?ws.gitHead:row.git_head,taskId);
+  const upd=row
+    ? db.prepare('UPDATE tasks SET cursor_json=?,revision=revision+1,updated_at=?,git_head=? WHERE workspace_key=? AND task_id=? AND revision=?')
+      .run(JSON.stringify(cursor),now,action==='checkpoint'?ws.gitHead:row.git_head,ws.workspaceKey,taskId,row.revision)
+    : db.prepare('UPDATE tasks SET cursor_json=?,revision=revision+1,updated_at=?,git_head=? WHERE workspace_key=? AND task_id=?')
+      .run(JSON.stringify(cursor),now,ws.gitHead,ws.workspaceKey,taskId);
+  check(Number(upd.changes)===1,'REVISION_CONFLICT');
   const result={taskId,revision:(row?.revision||0)+1,saved:true};
   put(db,opKey,JSON.stringify({digest,result}));
   return ok(result);
@@ -226,10 +257,13 @@ export function continuity(action,x,opts={}){
   try{
     if(!isModuleEnabled('tasks',opts.env,opts.configPath)||!isModuleEnabled('continuity',opts.env,opts.configPath))return fail('MODULE_DISABLED');
     check(typeof x.workspace==='string'&&path.isAbsolute(x.workspace)&&(!x.taskId||id(x.taskId)));
-    const root=fs.realpathSync(x.workspace);
-    const ws=detectWorkspaceMeta(root);
-    if(!ws.isGit && !ws.nonGitConfirmed) return fail('GIT_UNVERIFIED',{probeStatus:ws.probeStatus,reason:ws.probeReason});
-    stamp(root);
+    let ws;
+    try{
+      ws=resolveTrustedScope(x.workspace,x.workspaceKey||'',{requireVerified:true});
+    }catch(err){
+      return fail(err?.code||'SCOPE_UNVERIFIED',{reason:err?.message||''});
+    }
+    stamp(ws.realPath);
     if(['pickup','expand'].includes(action))return withReadOnlyWorkDb(opts.dbPath,db=>preview(db,x,ws,action,x.observeJobs?opts.jobSource:null));
     check(['checkpoint','claim','release','bookmark'].includes(action));
     return withWorkDb({dbPath:opts.dbPath,create:true},db=>{

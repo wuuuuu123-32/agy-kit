@@ -8,6 +8,14 @@ import { workspaceKeyFor } from './evidence.mjs';
 
 const GIT_HEX_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
+export function isValidCalendarDate(dateStr) {
+  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
 export function computeRootStamp(realPath) {
   const st = fs.statSync(realPath);
   requireCode(st.isDirectory(), 'SCOPE_UNVERIFIED', '目标路径不是目录');
@@ -24,35 +32,99 @@ export function computeRootStamp(realPath) {
  * - unverified: 其他无法确认的探测异常
  */
 function hasGitMarkerUpward(startDir) {
-  if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_CEILING_DIRECTORIES) {
-    return 'unknown';
+  if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_CEILING_DIRECTORIES || process.env.GIT_COMMON_DIR) {
+    return { status: 'unknown', gitRoot: null, dotGit: null };
   }
   let cur = path.resolve(startDir);
   for (let depth = 0; depth < 64; depth += 1) {
+    const dotGit = path.join(cur, '.git');
     try {
-      fs.lstatSync(path.join(cur, '.git'));
-      return 'found';
+      const st = fs.lstatSync(dotGit);
+      return { status: 'found', gitRoot: cur, dotGit, isDir: st.isDirectory(), isSymlink: st.isSymbolicLink() };
     } catch (err) {
-      if (err?.code === 'EACCES' || err?.code === 'EPERM') return 'permission_denied';
-      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') return 'unknown';
+      if (err?.code === 'EACCES' || err?.code === 'EPERM') return { status: 'permission_denied', gitRoot: null, dotGit: null };
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') return { status: 'unknown', gitRoot: null, dotGit: null };
     }
     const parent = path.dirname(cur);
-    if (parent === cur) return 'absent';
+    if (parent === cur) return { status: 'absent', gitRoot: null, dotGit: null };
     cur = parent;
   }
-  return 'unknown';
+  return { status: 'unknown', gitRoot: null, dotGit: null };
+}
+
+function tryFastReadGitContext(marker, dir) {
+  if (!marker || marker.status !== 'found' || !marker.isDir || marker.isSymlink) return null;
+  try {
+    const relFromGit = path.relative(marker.dotGit, path.resolve(dir));
+    if (relFromGit === '' || (!relFromGit.startsWith('..') && !path.isAbsolute(relFromGit))) {
+      return null;
+    }
+    if (!fs.existsSync(path.join(marker.dotGit, 'objects')) || !fs.existsSync(path.join(marker.dotGit, 'config'))) {
+      return null;
+    }
+    const cfgPath = path.join(marker.dotGit, 'config');
+    const cfgSt = fs.lstatSync(cfgPath);
+    if (!cfgSt.isFile() || cfgSt.size > 8192) return null;
+    const cfgRaw = fs.readFileSync(cfgPath, 'utf8');
+    if (/^\s*(bare\s*=\s*true|worktree\s*=)/im.test(cfgRaw)) return null;
+    const headPath = path.join(marker.dotGit, 'HEAD');
+    const headSt = fs.lstatSync(headPath);
+    if (!headSt.isFile() || headSt.isSymbolicLink() || headSt.size > 512) return null;
+    // 确保不是 reftable 或自定义 gitdir 布局
+    if (fs.existsSync(path.join(marker.dotGit, 'reftable')) || fs.existsSync(path.join(marker.dotGit, 'commondir'))) {
+      return null;
+    }
+    const headRaw = fs.readFileSync(headPath, 'utf8').trim();
+    if (GIT_HEX_RE.test(headRaw)) {
+      const head = headRaw.toLowerCase();
+      return {
+        status: 'git_ok',
+        root: marker.gitRoot,
+        repo: marker.dotGit,
+        head,
+        branch: `@${head.slice(0, 8)}`,
+        rawBranch: null,
+        detached: true,
+      };
+    }
+    const refMatch = /^ref:\s+(refs\/heads\/[^\r\n]+)$/.exec(headRaw);
+    if (!refMatch) return null;
+    const refName = refMatch[1].trim();
+    if (refName.includes('..') || refName.includes('\\')) return null;
+    const refPath = path.resolve(marker.dotGit, refName);
+    const rel = path.relative(marker.dotGit, refPath);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+    const refSt = fs.lstatSync(refPath);
+    if (!refSt.isFile() || refSt.isSymbolicLink() || refSt.size > 128) return null;
+    const commit = fs.readFileSync(refPath, 'utf8').trim();
+    if (!GIT_HEX_RE.test(commit)) return null;
+    const branch = refName.slice(11);
+    return {
+      status: 'git_ok',
+      root: marker.gitRoot,
+      repo: marker.dotGit,
+      head: commit.toLowerCase(),
+      branch,
+      rawBranch: branch,
+      detached: false,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function probeGitContext(dir) {
   const marker = hasGitMarkerUpward(dir);
-  if (marker === 'absent') {
+  if (marker.status === 'absent') {
     return { status: 'non_git_confirmed', reason: 'no .git marker in ancestors' };
   }
-  if (marker === 'permission_denied') {
+  if (marker.status === 'permission_denied') {
     return { status: 'permission_denied', reason: 'cannot access .git marker' };
   }
+  const fast = tryFastReadGitContext(marker, dir);
+  if (fast) return fast;
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
-  const runGit = (args) => execFileSync('git', ['--no-optional-locks', '-C', dir, ...args], {
+  const runGit = (args) => execFileSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', dir, ...args], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,

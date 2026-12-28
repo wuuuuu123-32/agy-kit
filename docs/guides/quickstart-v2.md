@@ -1,6 +1,6 @@
-# agy-kit v2.0.0 新版使用指南
+# agy-kit v2.0.1 新版使用指南
 
-[返回首页](../../README.md) · [迁移与回退](../v2/migration.md) · [架构与错误码](../architecture/overview.md) · [验收记录](../v2/acceptance.md)
+[返回首页](../../README.md) · [迁移与回退](../v2/migration.md) · [架构与错误码](../architecture/overview.md) · [v2.0.1 验收记录](../v2/acceptance-v2.0.1.md)
 
 在 Windows 上一次查全项目待办、按编号可靠接续、少打扰通知、精准核对升级生效情况。
 
@@ -11,7 +11,7 @@
 2. **「继续第三个。」**
    运行 `agy-work.mjs snapshot select --stdin`，传入上页返回的 `previous: { viewId, offset, limit }` 与 `ordinal: 3`。工具会重新核验同一页的 `viewId` 和修订号，返回只读续作卡（零激活、零重派）。若期间分支/任务/修订变化，会返回 `VIEW_CHANGED` 与最新页面，不会误改错任务。
 3. **「更新生效了吗？」**
-   运行 `agy-health.mjs --effective --short`。优先展示 `currentInstall`（当前安装批次的配对证据状态），与 `historical`（历史调用观察）分离。8 个功能项与 9 个插件分开计数；大日志只告警、不自动删除。
+   运行 `agy-health.mjs --effective --short`。优先展示 `currentInstall`（当前安装批次的配对证据状态：`missing_files` / `not_ready` / `installed_unobserved` / `verified_batch` / `legacy_unverified`），与 `historical`（历史调用观察）分离。缺少真实同批次配对事件时显示 `installed_unobserved`（绝不伪报已验证）；8 个功能项与 9 个插件分开计数；大日志只告警、不自动删除。
 
 ## 完整常用命令示例
 
@@ -48,7 +48,7 @@ node $work task purge --workspace $PWD.Path
 
 - **`task purge` 默认仅预演**：保守保留任何关联作业、焦点、父子任务、`review_designs`、租约以及缺少 `rootStamp` 的旧任务，并返回各类跳过计数。
 - **显式执行清理**：必须同时传 `--apply --planId <摘要> --at <预演毫秒> --confirm-user-authorized`。摘要有效期 10 分钟，拒绝未来时间。清理前通过 `VACUUM INTO` 做 SQLite 一致性备份并验证 `PRAGMA integrity_check === 'ok'`；写事务内重算计划，任一变化立即返回 `PLAN_CHANGED` 回滚。
-- **`task clear` 裸调用已拒绝**：必须显式传 `--confirm-clear-all --backup-confirmed` 并核对 `--db` 路径。
+- **`task clear` 裸调用与缺 `--db` 均已拒绝**：必须显式传入 `--db <路径> --confirm-clear-all --backup-confirmed`。执行前先生成并校验 `VACUUM INTO` 一致性备份，单事务清空并写入失效标记防止旧 `operationId` 幽灵重放；途中异常自动全部回滚。
 
 ## 常见问题
 

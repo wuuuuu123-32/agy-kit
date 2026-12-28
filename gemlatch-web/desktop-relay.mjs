@@ -26,6 +26,7 @@ import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { atomicPromoteFile, checkMarkdownIntegrity } from './extract-core.mjs';
+import { buildReadOnlyUnitSummary, readRelayJsonSafe, resolveJobMetaPath } from './relay/meta.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DESKTOP_ROOT_NAME_RE = /^agy-desktop-[a-z0-9_-]{4,}$/i;
@@ -1255,11 +1256,15 @@ export function inspectDesktopRelayJob(jobId, jobsDir, opts = {}) {
  */
 export function peekDesktopRelayJob(jobId, jobsDir) {
   const dir = resolve(jobsDir);
-  const metaPath = join(dir, `${jobId}.json`);
-  const meta = readJsonFile(metaPath);
+  const safeMetaPath = resolveJobMetaPath(dir, jobId);
+  if (!safeMetaPath) {
+    throw new Error('invalid_job_id');
+  }
+  const meta = readJsonFile(safeMetaPath);
   if (meta?.schema !== 'agy.desktop.job.v2') {
     throw new Error('not_desktop_v2_job');
   }
+  const metaSummary = buildReadOnlyUnitSummary(meta);
   const observedAt = new Date().toISOString();
   const relayDirExists = Boolean(meta.relay_dir && existsSync(meta.relay_dir));
   const watchSnap = readWatchSnapshotReadOnly(dir, jobId);
@@ -1302,7 +1307,10 @@ export function peekDesktopRelayJob(jobId, jobsDir) {
       }
       try {
         const dp = join(unitOutDir, 'DONE.json');
-        if (within(meta.relay_dir, dp) && existsSync(dp)) doneExists = statSync(dp).isFile();
+        if (within(meta.relay_dir, dp) && existsSync(dp)) {
+          doneExists = statSync(dp).isFile();
+          if (doneExists) readRelayJsonSafe(dp);
+        }
       } catch {}
     }
     const isPromoted = Boolean(u.promoted_path);
@@ -1384,6 +1392,7 @@ export function peekDesktopRelayJob(jobId, jobsDir) {
     relayDirExists,
     relayCleaned: Boolean(meta.relay_cleaned),
     relay_cleaned: Boolean(meta.relay_cleaned),
+    metaSummary,
     units,
   };
 }

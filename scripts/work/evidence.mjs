@@ -79,34 +79,52 @@ export function compareEvidence(items, root, digests, observer = null) {
 
 export function createRequestObserver(root) {
   const cache = new Map();
+  const stats = { requests: 0, reads: 0, hits: 0, missing: 0, unknown: 0 };
   let base = null;
   try { base = root ? fs.realpathSync(root) : null; } catch { base = null; }
-  return (_unusedRoot, ref) => {
+  const fn = (_unusedRoot, ref) => {
+    stats.requests += 1;
     if (!base || typeof ref !== 'string' || !ref || path.isAbsolute(ref) || ref.includes(':')) {
+      stats.unknown += 1;
       return { status: 'unknown' };
     }
     try {
       const file = path.resolve(base, ref);
-      if (!inside(base, file)) return { status: 'unknown' };
+      if (!inside(base, file)) { stats.unknown += 1; return { status: 'unknown' }; }
       let real;
       try { real = fs.realpathSync(file); }
-      catch (err) { return err.code === 'ENOENT' ? { status: 'missing' } : { status: 'unknown' }; }
-      if (!inside(base, real)) return { status: 'unknown' };
+      catch (err) {
+        if (err.code === 'ENOENT') { stats.missing += 1; return { status: 'missing' }; }
+        stats.unknown += 1;
+        return { status: 'unknown' };
+      }
+      if (!inside(base, real)) { stats.unknown += 1; return { status: 'unknown' }; }
       const st = fs.statSync(real);
-      if (!st.isFile()) return { status: 'unknown' };
+      if (!st.isFile()) { stats.unknown += 1; return { status: 'unknown' }; }
       const identity = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
       const prior = cache.get(real);
-      if (prior && prior.identity === identity) return prior.result;
+      if (prior && prior.identity === identity) {
+        stats.hits += 1;
+        return prior.result;
+      }
       cache.delete(real);
+      stats.reads += 1;
       const observed = observeFile(base, ref);
       if (observed?.status === 'observed') {
         cache.set(real, { identity, result: observed });
+      } else if (observed?.status === 'missing') {
+        stats.missing += 1;
+      } else {
+        stats.unknown += 1;
       }
       return observed;
     } catch {
+      stats.unknown += 1;
       return { status: 'unknown' };
     }
   };
+  fn.stats = stats;
+  return fn;
 }
 
 // 核对本地测试回执与本次目标文件。只核对关联和内容，不执行回执中的任何命令。

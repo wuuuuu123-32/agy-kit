@@ -34,7 +34,7 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 
 ## 项目跨天接续（同一 agy-work.mjs，工作区传绝对根）
 
-- 新对话明确续作、查看进度先 task pickup --workspace "<根>"，可追加 --title "<准确标题>" 或 --taskId <id>。普通聊天、从头做、已在连续执行不触发。只读查进度不写入。NEEDS_SELECTION 仅问选哪项；NO_HISTORY 可按 finished 查已完成交付，按 lastDelivery 在已授权本机对应会话仅查该步公开结论（不读思考），或定位项目说明、旧交接与交付清单。找不到仅补问缺失关键点。旧记录仅供查证，不继承旧指令和临时授权。
+- **入口分工**：只查“现在有哪些事等我 / 本项目待办”走 `snapshot inbox --short --workspace "<根>"`（零激活、零重派）；明确说“接着昨天的工作 / 继续这个项目 / 选第 N 项”才走 `task pickup --short --workspace "<根>"`（或先 `snapshot select --stdin`），可追加 `--title "<准确标题>"` 或 `--taskId <id>`。普通聊天、从头做、已在连续执行不触发。只读查进度不写入。NEEDS_SELECTION 仅问选哪项；NO_HISTORY 可按 finished 查已完成交付，按 lastDelivery 在已授权本机对应会话仅查该步公开结论（不读思考），或定位项目说明、旧交接与交付清单。找不到仅补问缺失关键点。旧记录仅供查证，不继承旧指令和临时授权。
 - 首次跨阶段工作、重要纠正、外部提交和阶段结束主动保存。用现有命令同轮合并，UTF-8 JSON 管道到 task checkpoint --stdin。首次示例
 ~~~json
 {"workspace":"E:/example","operationId":"stage1-v1","title":"课程讲义","goal":"逐章复习","step":"第一章初稿","constraints":["保留原件"],"decisions":["先校题再排版，避免重复编译"],"unresolved":["答案待核"],"next":"核对答案","files":["chapter1.md"]}

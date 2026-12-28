@@ -12,6 +12,7 @@ const CHECKED_DOCS = [
   'docs/guides/quickstart-v2.md',
   'docs/v2/migration.md',
   'docs/v2/acceptance.md',
+  'docs/v2/acceptance-v2.0.1.md',
   'docs/architecture/overview.md',
   'skills/agy-workflow/SKILL.md',
 ];

@@ -6,7 +6,9 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createSqliteNoticeStore, deliverNoticeOnce } from './notice-policy.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
@@ -155,8 +157,24 @@ async function runSend(payloadPath) {
     try { fs.unlinkSync(payloadPath); } catch {}
   }
   const cfg = loadConfig();
-  if(cfg.smartDigest===true && (cfg.draft===true||cfg.stopped===true))return;
-  await deliver(cfg, payload.subject, payload.text);
+  if (cfg.smartDigest === true && (cfg.draft === true || cfg.stopped === true)) return;
+  const episode = payload.episode || createHash('sha256').update(JSON.stringify([payload.subject || '', payload.text || ''])).digest('hex').slice(0, 16);
+  const event = {
+    scope: String(payload.scope || 'mailbox-send'),
+    taskId: String(payload.taskId || 'default'),
+    source: String(payload.source || 'mailbox-notify:send'),
+    kind: String(payload.kind || 'progress'),
+    reasonCode: String(payload.reasonCode || 'direct_send'),
+    episode: String(episode),
+  };
+  const store = createSqliteNoticeStore(STATE_DIR);
+  try {
+    await deliverNoticeOnce(event, store, () => deliver(cfg, payload.subject, payload.text), {
+      observeOnly: cfg.observeOnly === true,
+    });
+  } finally {
+    store.close();
+  }
 }
 
 async function runWait(stateFile, callId, timeoutMsStr) {
@@ -173,7 +191,7 @@ async function runWait(stateFile, callId, timeoutMsStr) {
   if (!item) return; // 已在超时前完成或停止
 
   const cfg = loadConfig();
-  if(cfg.smartDigest===true && (cfg.draft===true||cfg.stopped===true))return;
+  if (cfg.smartDigest === true && (cfg.draft === true || cfg.stopped === true)) return;
   const isQuestion = item.kind === 'question';
   const waitedSec = Math.round((Date.now() - (item.startedAt || Date.now())) / 1000);
   const titleSnippet = (state.lastUserInput || '未命名对话').replace(/\s+/g, ' ').slice(0, 36);
@@ -187,7 +205,22 @@ async function runWait(stateFile, callId, timeoutMsStr) {
     cfg.link ? `远程处理: ${cfg.link}` : '',
   ].filter(Boolean);
 
-  await deliver(cfg, subject, lines.join('\n'));
+  const event = {
+    scope: String(state.cwd || 'mailbox-wait'),
+    taskId: String(state.conversationId || 'unknown'),
+    source: 'mailbox-notify:wait',
+    kind: isQuestion ? 'awaiting_user' : 'blocked',
+    reasonCode: isQuestion ? 'question_timeout' : 'approval_timeout',
+    episode: String(callId),
+  };
+  const store = createSqliteNoticeStore(STATE_DIR);
+  try {
+    await deliverNoticeOnce(event, store, () => deliver(cfg, subject, lines.join('\n')), {
+      observeOnly: cfg.observeOnly === true,
+    });
+  } finally {
+    store.close();
+  }
 }
 
 export function formatDigestMail(cfg, n, titles = []) {

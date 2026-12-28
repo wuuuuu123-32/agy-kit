@@ -56,25 +56,45 @@ const groups = [
       'scripts/work/snapshot.mjs',
       'scripts/work/evidence.mjs',
       'scripts/work/reconcile.mjs',
+      'scripts/work/adapters.mjs',
+      'scripts/work/db.mjs',
+      'scripts/work/redact.mjs',
+      'scripts/work/build-id.mjs',
       'scripts/cli/args.mjs',
       'scripts/agy-work.mjs',
       'tests/daily-cli.mjs',
       'tests/work-foundation.mjs',
       'tests/continuity.mjs',
+      'tests/evolution-and-control-center.mjs',
       'tests/v2-contracts.mjs',
+      'tests/v201-regressions.mjs',
     ],
-    args: ['--test', 'tests/daily-cli.mjs', 'tests/work-foundation.mjs', 'tests/continuity.mjs', 'tests/v2-contracts.mjs'],
+    tests: [
+      'tests/daily-cli.mjs',
+      'tests/work-foundation.mjs',
+      'tests/continuity.mjs',
+      'tests/evolution-and-control-center.mjs',
+      'tests/v2-contracts.mjs',
+      'tests/v201-regressions.mjs',
+    ],
   },
   {
     name: 'health-and-evidence',
     files: [
       'scripts/agy-health.mjs',
       'scripts/health/adoption.mjs',
+      'scripts/health/format.mjs',
       'scripts/health/manifest.mjs',
       'tests/handoff-health.mjs',
       'tests/v190-step1.mjs',
     ],
-    args: ['--test', 'tests/handoff-health.mjs', 'tests/daily-cli.mjs', 'tests/v190-step1.mjs'],
+    tests: [
+      'tests/handoff-health.mjs',
+      'tests/daily-cli.mjs',
+      'tests/v190-step1.mjs',
+      'tests/v2-contracts.mjs',
+      'tests/v201-regressions.mjs',
+    ],
   },
   {
     name: 'relay-and-receipts',
@@ -83,31 +103,41 @@ const groups = [
       'gemlatch-web/relay/meta.mjs',
       'gemlatch-web/gemlatch-cli.mjs',
       'gemlatch-web/desktop-relay.mjs',
+      'gemlatch-web/relay-scan.mjs',
+      'gemlatch-web/relay-host.mjs',
       'tests/v192-reliability-and-recovery.mjs',
       'tests/v193-batch-and-cleanup.mjs',
       'tests/v194-desktop-relay.mjs',
       'tests/relay-m4.mjs',
     ],
-    args: ['--test', 'tests/v192-reliability-and-recovery.mjs', 'tests/v193-batch-and-cleanup.mjs', 'tests/v194-desktop-relay.mjs', 'tests/relay-m4.mjs'],
+    tests: [
+      'tests/v192-reliability-and-recovery.mjs',
+      'tests/v193-batch-and-cleanup.mjs',
+      'tests/v194-desktop-relay.mjs',
+      'tests/relay-m4.mjs',
+      'tests/v201-regressions.mjs',
+    ],
   },
   {
     name: 'notify-policy',
     files: [
       'plugins/mailbox-notify/scripts/notice-policy.mjs',
       'plugins/mailbox-notify/scripts/digest.mjs',
+      'plugins/mailbox-notify/scripts/worker.mjs',
+      'plugins/mailbox-notify/scripts/hook.mjs',
     ],
-    args: ['--test', 'tests/v2-contracts.mjs'],
+    tests: ['tests/v2-contracts.mjs', 'tests/v201-regressions.mjs'],
   },
   {
     name: 'docs-only',
     prefixes: ['docs/'],
     files: ['README.md', 'CHANGELOG.md'],
-    args: ['--test', 'tests/v2-links.mjs'],
+    tests: ['tests/v2-links.mjs'],
   },
   {
     name: 'runtime-skills-rules',
     files: ['skills/agy-workflow/SKILL.md', 'rules/GEMINI.example.md'],
-    args: ['--test', 'tests/p1-contracts.mjs', 'tests/v2-links.mjs'],
+    tests: ['tests/p1-contracts.mjs', 'tests/v2-links.mjs'],
   },
 ];
 
@@ -148,21 +178,32 @@ export function plan(files, release = false) {
   }
 
   const active = groups.filter((g) => activeSet.has(g));
-  const seenCmds = new Set();
-  const commands = [];
-  const pushUnique = (cmd) => {
-    const key = JSON.stringify(cmd);
-    if (!seenCmds.has(key)) {
-      seenCmds.add(key);
-      commands.push(cmd);
-    }
-  };
+  const mergedTests = new Set();
+  const extraCommands = [];
+  const seenExtra = new Set();
+
   for (const g of active) {
-    pushUnique(['node', ...g.args]);
+    if (Array.isArray(g.tests)) {
+      for (const tf of g.tests) mergedTests.add(tf);
+    } else if (Array.isArray(g.args)) {
+      if (g.args[0] === '--test') {
+        for (const tf of g.args.slice(1)) mergedTests.add(tf);
+      } else {
+        const cmd = ['node', ...g.args];
+        const key = JSON.stringify(cmd);
+        if (!seenExtra.has(key)) { seenExtra.add(key); extraCommands.push(cmd); }
+      }
+    }
   }
-  if (active.some((g) => g.contracts) && !active.some((g) => g.args.includes(contracts[0]))) {
-    pushUnique(['node', '--test', ...contracts]);
+  if (active.some((g) => g.contracts)) {
+    for (const tf of contracts) mergedTests.add(tf);
   }
+
+  const commands = [];
+  if (mergedTests.size > 0) {
+    commands.push(['node', '--test', ...mergedTests]);
+  }
+  commands.push(...extraCommands);
   return { mode: 'focused', groups: active.map((g) => g.name), commands };
 }
 

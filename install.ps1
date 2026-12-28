@@ -249,16 +249,55 @@ function Load-InstallManifest([string]$ManifestPath) {
 
 function Get-KitVersionMeta([string]$RepoRootDir) {
     $verFile = Join-Path $RepoRootDir "scripts\core\version.json"
-    if (Test-Path -LiteralPath $verFile -PathType Leaf) {
-        try {
-            $parsed = (Read-Utf8NoBom $verFile) | ConvertFrom-Json
-            return @{
-                version = [string]$parsed.version
-                manifestSchemaVersion = [int]$parsed.manifestSchemaVersion
-            }
-        } catch {}
+    if (-not (Test-Path -LiteralPath $verFile -PathType Leaf)) {
+        throw "Missing version source file: $verFile"
     }
-    return @{ version = "v2.0.0"; manifestSchemaVersion = 3 }
+    try {
+        $parsed = (Read-Utf8NoBom $verFile) | ConvertFrom-Json
+    } catch {
+        throw "Invalid JSON in version source file: $verFile ($($_.Exception.Message))"
+    }
+    $ver = [string]$parsed.version
+    $msv = [int]$parsed.manifestSchemaVersion
+    if (-not $ver -or $ver -notmatch '^v\d+\.\d+\.\d+' -or $msv -lt 1) {
+        throw "Invalid version fields in $verFile (version='$ver', manifestSchemaVersion=$msv)"
+    }
+    return @{
+        version = $ver
+        manifestSchemaVersion = $msv
+    }
+}
+
+function Get-RequiredFilesSpec([string]$RepoRootDir) {
+    $specFile = Join-Path $RepoRootDir "scripts\core\required-files.json"
+    if (-not (Test-Path -LiteralPath $specFile -PathType Leaf)) {
+        throw "Missing required files spec: $specFile"
+    }
+    try {
+        $parsed = (Read-Utf8NoBom $specFile) | ConvertFrom-Json
+    } catch {
+        throw "Invalid JSON in required files spec: $specFile ($($_.Exception.Message))"
+    }
+    $coreList = @($parsed.core | Where-Object { $_ -and [string]$_ })
+    $glList = @($parsed.gemlatch | Where-Object { $_ -and [string]$_ })
+    if ($coreList.Count -eq 0) {
+        throw "Empty core required list in $specFile"
+    }
+    return @{
+        core = $coreList
+        gemlatch = $glList
+    }
+}
+
+function Resolve-RepoSourcePath([string]$RepoRootDir, [string]$RelKey) {
+    if ($RelKey -eq 'skills/gemlatch-web/SKILL.md') {
+        return Join-Path $RepoRootDir 'gemlatch-web\skill\SKILL.md'
+    }
+    if ($RelKey.StartsWith('skills/gemlatch-web/scripts/')) {
+        $sub = $RelKey.Substring('skills/gemlatch-web/scripts/'.Length) -replace '/', '\'
+        return Join-Path $RepoRootDir ('gemlatch-web\' + $sub)
+    }
+    return Join-Path $RepoRootDir ($RelKey -replace '/', '\')
 }
 
 function Get-ComponentBuildId([string]$Prefix, [string]$ReleaseVersion, [hashtable]$FilesMap) {
@@ -308,6 +347,22 @@ function Save-InstallManifest([string]$ManifestPath, [hashtable]$FilesMap, [stri
 $kitMeta = Get-KitVersionMeta $repoRoot
 $releaseVersion = $kitMeta.version
 $manifestSchemaVersion = $kitMeta.manifestSchemaVersion
+$requiredSpec = Get-RequiredFilesSpec $repoRoot
+$expectedSourceRels = New-Object System.Collections.Generic.List[string]
+foreach ($rk in $requiredSpec.core) { $expectedSourceRels.Add([string]$rk) }
+if (-not $SkipGemlatch) {
+    foreach ($rk in $requiredSpec.gemlatch) { $expectedSourceRels.Add([string]$rk) }
+}
+$missingSourceRels = New-Object System.Collections.Generic.List[string]
+foreach ($rk in $expectedSourceRels) {
+    $srcChk = Resolve-RepoSourcePath $repoRoot $rk
+    if (-not (Test-Path -LiteralPath $srcChk -PathType Leaf)) {
+        $missingSourceRels.Add($rk)
+    }
+}
+if ($missingSourceRels.Count -gt 0) {
+    throw ("Source integrity check failed: missing required file(s): " + ($missingSourceRels -join ', '))
+}
 $installBatchId = [guid]::NewGuid().ToString("N")
 
 $manifestPath = Join-Path $TargetRoot ".state\agy-install-manifest.json"
@@ -622,6 +677,9 @@ if ($RegisterGemlatchMcp -and -not $SkipGemlatch) {
 }
 
 $requiredChecks = New-Object System.Collections.Generic.List[string]
+foreach ($rk in $requiredSpec.core) {
+    $requiredChecks.Add((Join-Path $TargetRoot ($rk -replace '/', '\')))
+}
 foreach ($sf in $scriptFiles) {
     $requiredChecks.Add((Join-Path $scriptsDst $sf))
 }
@@ -643,6 +701,9 @@ foreach ($bf in $benchFiles) {
     $requiredChecks.Add((Join-Path $benchDst $bf))
 }
 if (-not $SkipGemlatch) {
+    foreach ($rk in $requiredSpec.gemlatch) {
+        $requiredChecks.Add((Join-Path $TargetRoot ($rk -replace '/', '\')))
+    }
     $requiredChecks.Add((Join-Path $skillsDst "gemlatch-web\SKILL.md"))
     foreach ($f in $gemlatchFiles) {
         $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\scripts\" + $f)))
@@ -700,6 +761,21 @@ if ($overwrittenRelKeys.Count -gt 0 -or $addedRelKeys.Count -gt 0 -or $releaseMa
     }
     Write-Utf8NoBom (Join-Path $releaseBackupRoot "rollback-meta.json") (($rbMeta | ConvertTo-Json -Depth 6) + "`n")
     $savedBackupDir = $releaseBackupRoot
+}
+
+# 对安装副本关键入口执行安全 --help 冒烟（置于 rollback-meta 落盘之后、manifest 更新之前）
+$smokeEntries = New-Object System.Collections.Generic.List[string]
+$smokeEntries.Add((Join-Path $scriptsDst "agy-work.mjs"))
+$smokeEntries.Add((Join-Path $scriptsDst "agy-health.mjs"))
+$smokeEntries.Add((Join-Path $scriptsDst "agy-map.mjs"))
+if (-not $SkipGemlatch) {
+    $smokeEntries.Add((Join-Path $skillsDst "gemlatch-web\scripts\gemlatch-cli.mjs"))
+}
+foreach ($se in $smokeEntries) {
+    $smokeOut = & node $se --help 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw ("Install entrypoint smoke check failed for " + $se + " (exit=" + $LASTEXITCODE + "): " + ($smokeOut -join ' '))
+    }
 }
 
 Save-InstallManifest -ManifestPath $manifestPath -FilesMap $manifestFiles -ReleaseVersion $releaseVersion -ManifestSchemaVersion $manifestSchemaVersion -InstallReady $installReady -DriftedSkippedList @($driftedSkipped) -LastBackupDir $savedBackupDir -InstallId $installBatchId

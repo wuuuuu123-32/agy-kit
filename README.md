@@ -2,7 +2,7 @@
 
 在 Windows 上用 AGY 接续项目、核对交付、管理插件和按需派单。基础脚本使用 Node.js 24+ 和 Windows PowerShell 5.1 或 PowerShell 7。项目定位和旧交接另需 Git。
 
-## 从这里开始（v2.0.0）
+## 从这里开始（v2.0.1）
 
 | 我想做什么 | 最短路径 |
 | --- | --- |
@@ -13,7 +13,7 @@
 | 看项目与改动 | 运行 `node scripts/agy-map.mjs --brief --query <符号>`，一次汇总 Git 状态、符号位置与建议验证。 |
 | 派单后超时 | [按原编号核实](DELIVERY.md)。先区分运行、完成、取回和内容验收，避免重复派发。 |
 | 核对升级 | 运行 `node scripts/agy-health.mjs --effective --short`，区分当前安装批次证据与历史活动。 |
-| 架构与错误码 | [架构与错误码](docs/architecture/overview.md) · [验收记录](docs/v2/acceptance.md) · [模块维护](docs/maintenance.md) · [仓库约定](AGENTS.md) |
+| 架构与错误码 | [架构与错误码](docs/architecture/overview.md) · [v2.0.1 验收记录](docs/v2/acceptance-v2.0.1.md) · [v2.0.0 历史验收](docs/v2/acceptance.md) · [模块维护](docs/maintenance.md) · [仓库约定](AGENTS.md) |
 
 安装后在**登记任务时的项目目录**执行下列只读命令。只需运行符合当前目的的一条。查询不会激活任务或重派作业。
 

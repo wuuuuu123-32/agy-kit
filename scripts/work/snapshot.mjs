@@ -9,10 +9,34 @@ const labels = { active: '进行中', waiting: '等待中', paused: '已暂停',
   done: '已结束', cancelled: '已取消' };
 const short = text => redactText(String(text || '')).replace(/[\r\n\t]+/g, ' ').slice(0, 120);
 
-function describeTask(db, row, workspaceRoot, externalReceipts = null, observer = null) {
+function batchLoadTaskRelations(db, taskIds) {
+  const evidenceByTask = new Map();
+  const jobRefsByTask = new Map();
+  for (const tid of taskIds) {
+    evidenceByTask.set(tid, []);
+    jobRefsByTask.set(tid, []);
+  }
+  if (!taskIds.length) return { evidenceByTask, jobRefsByTask };
+  const placeholders = taskIds.map(() => '?').join(',');
+  const evRows = db.prepare(`SELECT task_id, ref, digest FROM task_evidence WHERE task_id IN (${placeholders})`).all(...taskIds);
+  for (const e of evRows) {
+    evidenceByTask.get(e.task_id)?.push({ ref: e.ref, digest: e.digest });
+  }
+  const jobRows = db.prepare(`SELECT task_id, backend, job_id AS jobId, request_id AS requestId, state, payload_json, updated_at AS updatedAt
+    FROM task_job_refs WHERE task_id IN (${placeholders}) ORDER BY updated_at DESC`).all(...taskIds);
+  for (const j of jobRows) {
+    const payload = parseJsonSafe(j.payload_json, null);
+    jobRefsByTask.get(j.task_id)?.push({ ...j, payload, accountHash: payload?.accountHash || null });
+  }
+  return { evidenceByTask, jobRefsByTask };
+}
+
+function describeTask(db, row, workspaceRoot, externalReceipts = null, observer = null, relations = null) {
   const id = row.task_id;
-  const evidence = db.prepare('SELECT ref,digest FROM task_evidence WHERE task_id=?').all(id);
-  const jobRefs = db.prepare(`SELECT backend,job_id AS jobId,request_id AS requestId,state,payload_json,updated_at AS updatedAt
+  const evidence = relations ? (relations.evidenceByTask.get(id) || [])
+    : db.prepare('SELECT ref,digest FROM task_evidence WHERE task_id=?').all(id);
+  const jobRefs = relations ? (relations.jobRefsByTask.get(id) || [])
+    : db.prepare(`SELECT backend,job_id AS jobId,request_id AS requestId,state,payload_json,updated_at AS updatedAt
     FROM task_job_refs WHERE task_id=? ORDER BY updated_at DESC`).all(id)
     .map(j => {
       const payload = parseJsonSafe(j.payload_json, null);
@@ -77,20 +101,26 @@ function describeTask(db, row, workspaceRoot, externalReceipts = null, observer 
   };
 }
 
-function collectExternalReceipts(db, rows, { bridgeDbPath, relayJobsDir, accountHash, workspaceRoot, scope, asOf }) {
+function collectExternalReceipts(db, rows, { bridgeDbPath, relayJobsDir, accountHash, workspaceRoot, scope, asOf, relations = null }) {
   const receipts = {};
   const sources = [];
   const unknowns = [];
   let queriedExternal = false;
   if (!bridgeDbPath && !relayJobsDir) return { receipts: null, sources, unknowns, queriedExternal };
 
-  const taskIds = rows.map(r => r.task_id);
   const allRefs = [];
-  for (const tid of taskIds) {
-    try {
-      const refs = db.prepare('SELECT backend,job_id AS jobId,payload_json FROM task_job_refs WHERE task_id=?').all(tid);
-      for (const r of refs) allRefs.push(r);
-    } catch {}
+  if (relations) {
+    for (const r of rows) {
+      for (const j of relations.jobRefsByTask.get(r.task_id) || []) allRefs.push(j);
+    }
+  } else {
+    const taskIds = rows.map(r => r.task_id);
+    for (const tid of taskIds) {
+      try {
+        const refs = db.prepare('SELECT backend,job_id AS jobId,payload_json FROM task_job_refs WHERE task_id=?').all(tid);
+        for (const r of refs) allRefs.push(r);
+      } catch {}
+    }
   }
 
   if (bridgeDbPath) {
@@ -177,6 +207,7 @@ export function showSnapshot(input = {}, opts = {}) {
       data.sources.push({ name: 'work', status: 'local', observedAt: asOf });
       data.truncated = rows.length > 50;
       const slice = rows.slice(0, 50);
+      const relations = batchLoadTaskRelations(db, slice.map(r => r.task_id));
       const ext = collectExternalReceipts(db, slice, {
         bridgeDbPath: opts.bridgeDbPath || input.bridgeDbPath || '',
         relayJobsDir: opts.relayJobsDir || input.relayJobsDir || '',
@@ -184,6 +215,7 @@ export function showSnapshot(input = {}, opts = {}) {
         workspaceRoot: input.workspace || (!input.workspaceKey && process.cwd()) || '',
         scope,
         asOf,
+        relations,
       });
       data.sources.push(...ext.sources);
       data.unknowns.push(...ext.unknowns);
@@ -192,12 +224,16 @@ export function showSnapshot(input = {}, opts = {}) {
       const observer = wsRoot ? createRequestObserver(wsRoot) : null;
       for (const row of slice) {
         try {
-          const item = describeTask(db, row, wsRoot, ext.receipts, observer);
+          const item = describeTask(db, row, wsRoot, ext.receipts, observer, relations);
           if (input.verify === true) {
+            const st = observer?.stats || { requests: 0, reads: 0, hits: 0, missing: 0, unknown: 0 };
             item.verification = {
               basis: ext.queriedExternal ? 'files_and_external' : 'files_and_local_records',
               filesChecked: Boolean(wsRoot),
               externalChecked: ext.queriedExternal,
+              fileRequests: st.requests,
+              filesRead: st.reads,
+              cacheHits: st.hits,
               completedJobs: item.jobs.filter(j => j.state === 'completed').length,
               retrievedJobs: item.jobs.filter(j => j.state === 'retrieved').length,
               validatedJobs: item.jobs.filter(j => j.state === 'validated').length,
@@ -221,7 +257,8 @@ export function showSnapshot(input = {}, opts = {}) {
       if (compact) {
         data.scanned = slice.length;
         data.needsAttention = data.tasks.filter(t => t.attention.length).length;
-        data.tasks = data.tasks.slice(0, 5).map(({ taskId, state, revision }) => ({ taskId, state, revision }));
+        data.tasks = data.tasks.slice(0, 5).map(({ taskId, state, revision, verification }) =>
+          input.verify === true && verification ? { taskId, state, revision, verification } : { taskId, state, revision });
         data.truncated ||= slice.length > 5;
       }
       return envelope({ data });

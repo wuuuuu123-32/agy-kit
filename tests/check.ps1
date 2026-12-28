@@ -314,5 +314,5 @@ if ($LASTEXITCODE) { throw 'evolution-and-control-center tests failed' }
 node --test tests/autonomous-verify.mjs tests/quality-gate.mjs
 if ($LASTEXITCODE) { throw 'autonomous-verify / quality-gate tests failed' }
 
-node --test tests/v2-contracts.mjs tests/v2-links.mjs
+node --test tests/v2-contracts.mjs tests/v2-links.mjs tests/v201-regressions.mjs
 if ($LASTEXITCODE) { throw 'v2 contracts / links tests failed' }

@@ -176,6 +176,7 @@ export function purgeApply(
     }
 
     let deletedTasks = 0;
+    const deletedIds = new Set();
     const [wsKey, isGitInt, gitBranch] = args;
     for (const c of candidates) {
       if (typeof beforeDeleteHook === 'function') beforeDeleteHook(c, deletedTasks);
@@ -187,7 +188,25 @@ export function purgeApply(
       requireCode(Number(delTask.changes) === 1, 'PLAN_CHANGED');
       db.prepare('DELETE FROM task_evidence WHERE task_id=?').run(c.task_id);
       db.prepare('DELETE FROM task_operations WHERE task_id=?').run(c.task_id);
+      deletedIds.add(c.task_id);
       deletedTasks += 1;
+    }
+    if (deletedIds.size > 0) {
+      const prefix = `checkpoint:${wsKey}:`;
+      const metaRows = db.prepare('SELECT key, value FROM meta WHERE key LIKE ?').all(`${prefix}%`);
+      const markInvalid = db.prepare('UPDATE meta SET value=?, updated_at=? WHERE key=?');
+      for (const mr of metaRows) {
+        try {
+          const parsed = JSON.parse(mr.value || '{}');
+          if (parsed?.result?.taskId && deletedIds.has(parsed.result.taskId)) {
+            markInvalid.run(
+              JSON.stringify({ invalidated: true, reason: 'purged', taskId: parsed.result.taskId, at: now }),
+              now,
+              mr.key,
+            );
+          }
+        } catch {}
+      }
     }
 
     db.exec('COMMIT;');

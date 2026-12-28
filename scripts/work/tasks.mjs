@@ -2,7 +2,8 @@
 import { reconcileTask, isRegression } from './reconcile.mjs';
 import { scopedKey, workspaceKeyFor } from './evidence.mjs';
 import { detectWorkspaceMeta, resolveTrustedScope } from './scope.mjs';
-import { dbIdentityFor, purgeApply, purgePreview } from './maintenance.mjs';
+import { backupSqliteConsistent, dbIdentityFor, purgeApply, purgePreview } from './maintenance.mjs';
+import { assessResumeIdentity, checkIdentity } from './index-query.mjs';
 import { sha256Hex } from '../core/digest.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -36,21 +37,72 @@ function resolveScopeKey(input = {}, opts = {}, { allowKeyOnly = true } = {}) {
   const hasKey = Boolean(input.workspaceKey && String(input.workspaceKey).trim());
   if (!hasWs && !hasKey) {
     if (opts.strictScope) return { ok: false, code: 'SCOPE_REQUIRED', error: '请显式传入 --workspace <绝对路径> 限定项目范围；旧跨项目调用已迁移。' };
-    return { ok: true, key: null, scoped: false };
+    return { ok: true, key: null, scoped: false, trusted: null };
   }
   if (hasWs && !hasKey) {
+    if (opts.strictScope) {
+      try {
+        const trusted = resolveTrustedScope(String(input.workspace).trim(), '', { requireVerified: true });
+        return { ok: true, key: trusted.workspaceKey, scoped: true, trusted };
+      } catch (err) {
+        return { ok: false, code: err?.code || 'SCOPE_UNVERIFIED', error: err?.message || '工作区无法核实。' };
+      }
+    }
     const key = workspaceKeyFor(String(input.workspace).trim());
-    return { ok: true, key, scoped: true };
+    return { ok: true, key, scoped: true, trusted: null };
   }
   if (!hasWs && hasKey) {
-    if (!allowKeyOnly) {
-      return { ok: false, code: 'SCOPE_UNVERIFIED', error: '写入操作需要提供可核实的 --workspace 绝对路径。' };
+    if (!allowKeyOnly || opts.strictScope) {
+      return { ok: false, code: 'SCOPE_UNVERIFIED', error: '该操作需要提供可核实的 --workspace 绝对路径。' };
     }
-    return { ok: true, key: String(input.workspaceKey).trim(), scoped: true };
+    return { ok: true, key: String(input.workspaceKey).trim(), scoped: true, trusted: null };
+  }
+  if (opts.strictScope) {
+    try {
+      const trusted = resolveTrustedScope(String(input.workspace).trim(), String(input.workspaceKey).trim(), { requireVerified: true });
+      return { ok: true, key: trusted.workspaceKey, scoped: true, trusted };
+    } catch (err) {
+      return { ok: false, code: err?.code || 'SCOPE_UNVERIFIED', error: err?.message || '工作区无法核实。' };
+    }
   }
   const key = scopedKey(input);
   if (!key) return { ok: false, code: 'WORKSPACE_MISMATCH', error: '显式 workspaceKey 与工作区路径不匹配。' };
-  return { ok: true, key, scoped: true };
+  return { ok: true, key, scoped: true, trusted: null };
+}
+
+function getTrustedScopeIfProvided(input = {}, sc = null, opts = {}) {
+  if (sc?.trusted) return { ok: true, ws: sc.trusted };
+  if (input.workspace && String(input.workspace).trim()) {
+    const rawWs = String(input.workspace).trim();
+    if (opts.strictScope !== true && !fs.existsSync(path.resolve(rawWs))) {
+      const k = scopedKey(input);
+      if (!k) return { ok: false, code: 'WORKSPACE_MISMATCH', error: '显式 workspaceKey 与工作区路径不匹配。' };
+      return { ok: true, ws: null };
+    }
+    try {
+      const ws = resolveTrustedScope(rawWs, String(input.workspaceKey || '').trim(), { requireVerified: true });
+      return { ok: true, ws };
+    } catch (err) {
+      return { ok: false, code: err?.code || 'SCOPE_UNVERIFIED', error: err?.message };
+    }
+  }
+  return { ok: true, ws: null };
+}
+
+function verifyRowIdentityForWrite(row, ws, input = {}) {
+  if (!ws) return { ok: true };
+  if (row.workspace_key !== ws.workspaceKey) return { ok: false, code: 'TASK_NOT_FOUND' };
+  if (Boolean(row.is_git) !== ws.isGit || (row.git_branch || null) !== (ws.gitBranch || null)) {
+    return { ok: false, code: 'BRANCH_CHANGED' };
+  }
+  const cur = parseJsonSafe(row.cursor_json, null);
+  if (cur && typeof cur.rootStamp === 'string' && cur.rootStamp.length > 0 && cur.rootStamp !== ws.rootStamp) {
+    return { ok: false, code: 'ROOT_CHANGED' };
+  }
+  if (ws.isGit && row.git_head && row.git_head !== ws.gitHead && input.reviewedHead !== ws.gitHead) {
+    return { ok: false, code: 'HEAD_CHANGED' };
+  }
+  return { ok: true };
 }
 
 export function hydrateTask(db, row) {
@@ -242,9 +294,10 @@ export function startTask(input = {}, opts = {}) {
 
     const sc = resolveScopeKey(input, opts, { allowKeyOnly: true });
     if (!sc.ok) return envelope({ ok: false, code: sc.code, data: { error: sc.error } });
-    const prev = readExistingOperation(db, input, 'start', sc.key || '');
+    const opScopeKey = sc.key || '';
+    const prev = readExistingOperation(db, input, 'start', opScopeKey);
     if (prev) return prev;
-    const ws = detectWorkspaceMeta(input.workspace || '', input.workspaceKey || '');
+    const ws = sc.trusted || detectWorkspaceMeta(input.workspace || '', input.workspaceKey || '');
     if (ws.probeStatus === 'workspace_mismatch') {
       return envelope({ ok: false, code: 'WORKSPACE_MISMATCH' });
     }
@@ -260,6 +313,10 @@ export function startTask(input = {}, opts = {}) {
 
     const ts = nowMs();
     const state = VALID_STATES.has(input.state) ? input.state : 'active';
+    const initialCursor = input.cursor && typeof input.cursor === 'object' ? { ...input.cursor } : null;
+    const cursorToStore = ws.rootStamp && !(initialCursor && initialCursor.rootStamp)
+      ? { ...(initialCursor || {}), rootStamp: ws.rootStamp }
+      : initialCursor;
     db.exec('BEGIN IMMEDIATE;');
     try {
       db.prepare(`
@@ -280,7 +337,7 @@ export function startTask(input = {}, opts = {}) {
         redactText(input.goal || ''),
         input.episodeId ? String(input.episodeId) : 'E1',
         state,
-        input.cursor ? JSON.stringify(input.cursor) : null,
+        cursorToStore ? JSON.stringify(cursorToStore) : null,
         JSON.stringify(Array.isArray(input.constraints) ? input.constraints.map(redactText) : []),
         JSON.stringify(Array.isArray(input.unresolved) ? input.unresolved.map(redactText) : []),
         redactText(input.next || ''),
@@ -298,7 +355,7 @@ export function startTask(input = {}, opts = {}) {
         code: 'OK',
         data: { task, focus: taskId, stackDepth: getStackDepth(db, taskId), submits: 0 },
       });
-      saveOperation(db, input, taskId, 'start', res, ws.workspaceKey);
+      saveOperation(db, input, taskId, 'start', res, opScopeKey);
       db.exec('COMMIT;');
       return res;
     } catch (err) {
@@ -318,51 +375,76 @@ export function branchTask(input = {}, opts = {}) {
 
     const sc = resolveScopeKey(input, opts, { allowKeyOnly: true });
     if (!sc.ok) return envelope({ ok: false, code: sc.code, data: { error: sc.error } });
-    const prev = readExistingOperation(db, input, 'branch', sc.key || '');
+    const opScopeKey = sc.key || '';
+    const prev = readExistingOperation(db, input, 'branch', opScopeKey);
     if (prev) return prev;
     const parentTaskId = input.parentTaskId ? String(input.parentTaskId) : null;
     if (!parentTaskId) {
       return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: 'parentTaskId is required' } });
     }
-    const parent = sc.scoped
-      ? db.prepare('SELECT * FROM tasks WHERE workspace_key = ? AND task_id = ?').get(sc.key, parentTaskId)
-      : db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(parentTaskId);
-    if (!parent) {
-      return envelope({ ok: false, code: 'TASK_NOT_FOUND', data: { taskId: parentTaskId } });
-    }
-    if (input.expectedRevision !== undefined && parent.revision !== Number(input.expectedRevision)) {
-      return envelope({
-        ok: false,
-        code: 'REVISION_CONFLICT',
-        data: { taskId: parentTaskId, revision: parent.revision, lostUpdates: 0 },
-      });
-    }
-
-    const childId = input.taskId ? String(input.taskId) : makeTaskId('T');
-    if (wouldCreateCycle(db, childId, parentTaskId)) {
-      return envelope({ ok: false, code: 'CYCLE_DETECTED', data: { taskId: childId, parentTaskId } });
-    }
-    const ws = input.workspace || input.workspaceKey
-      ? detectWorkspaceMeta(input.workspace || '', input.workspaceKey || '')
-      : {
-          workspaceKey: parent.workspace_key,
-          workspaceRef: parent.workspace_ref,
-          isGit: Boolean(parent.is_git),
-          gitBranch: parent.git_branch,
-          gitHead: parent.git_head,
-        };
-    const ts = nowMs();
-    const parentNextState = input.parentState && VALID_STATES.has(input.parentState)
-      ? input.parentState
-      : 'waiting';
+    const parentTrustedRes = getTrustedScopeIfProvided(input, sc, opts);
+    if (!parentTrustedRes.ok) return envelope({ ok: false, code: parentTrustedRes.code, data: { error: parentTrustedRes.error } });
 
     db.exec('BEGIN IMMEDIATE;');
     try {
+      const parent = sc.scoped
+        ? db.prepare('SELECT * FROM tasks WHERE workspace_key = ? AND task_id = ?').get(sc.key, parentTaskId)
+        : db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(parentTaskId);
+      if (!parent) {
+        db.exec('ROLLBACK;');
+        return envelope({ ok: false, code: 'TASK_NOT_FOUND', data: { taskId: parentTaskId } });
+      }
+      if (checkLeaseConflict(parent, input.owner || null)) {
+        db.exec('ROLLBACK;');
+        return envelope({ ok: false, code: 'OTHER_WRITER', data: { taskId: parentTaskId, revision: parent.revision } });
+      }
+      const parentIdCheck = verifyRowIdentityForWrite(parent, parentTrustedRes.ws, input);
+      if (!parentIdCheck.ok) {
+        db.exec('ROLLBACK;');
+        return envelope({ ok: false, code: parentIdCheck.code, data: { taskId: parentTaskId } });
+      }
+      if (input.expectedRevision !== undefined && parent.revision !== Number(input.expectedRevision)) {
+        db.exec('ROLLBACK;');
+        return envelope({
+          ok: false,
+          code: 'REVISION_CONFLICT',
+          data: { taskId: parentTaskId, revision: parent.revision, lostUpdates: 0 },
+        });
+      }
+
+      const childId = input.taskId ? String(input.taskId) : makeTaskId('T');
+      if (wouldCreateCycle(db, childId, parentTaskId)) {
+        db.exec('ROLLBACK;');
+        return envelope({ ok: false, code: 'CYCLE_DETECTED', data: { taskId: childId, parentTaskId } });
+      }
+      const ws = sc.trusted || (input.workspace || input.workspaceKey
+        ? detectWorkspaceMeta(input.workspace || '', input.workspaceKey || '')
+        : {
+            workspaceKey: parent.workspace_key,
+            workspaceRef: parent.workspace_ref,
+            rootStamp: parentTrustedRes.ws?.rootStamp || null,
+            isGit: Boolean(parent.is_git),
+            gitBranch: parent.git_branch,
+            gitHead: parent.git_head,
+          });
+      const ts = nowMs();
+      const parentNextState = input.parentState && VALID_STATES.has(input.parentState)
+        ? input.parentState
+        : 'waiting';
+      const childCursor = input.cursor && typeof input.cursor === 'object' ? { ...input.cursor } : null;
+      const childCursorToStore = ws.rootStamp && !(childCursor && childCursor.rootStamp)
+        ? { ...(childCursor || {}), rootStamp: ws.rootStamp }
+        : childCursor;
+
       // 原子保存父任务版本并切换当前指针（不把父任务私有历史/偏好带给子任务）
-      db.prepare(`
+      const pUpd = db.prepare(`
         UPDATE tasks SET state = ?, revision = revision + 1, updated_at = ?
-        WHERE task_id = ?
-      `).run(parentNextState, ts, parentTaskId);
+        WHERE workspace_key = ? AND task_id = ? AND revision = ?
+      `).run(parentNextState, ts, parent.workspace_key, parentTaskId, parent.revision);
+      if (Number(pUpd.changes) !== 1) {
+        db.exec('ROLLBACK;');
+        return envelope({ ok: false, code: 'REVISION_CONFLICT', data: { taskId: parentTaskId, lostUpdates: 0 } });
+      }
 
       db.prepare(`
         INSERT INTO tasks (
@@ -381,7 +463,7 @@ export function branchTask(input = {}, opts = {}) {
         input.title ? redactText(input.title) : '插曲排障',
         redactText(input.goal || ''),
         input.episodeId ? String(input.episodeId) : 'E1',
-        input.cursor ? JSON.stringify(input.cursor) : null,
+        childCursorToStore ? JSON.stringify(childCursorToStore) : null,
         redactText(input.next || ''),
         ts,
         ts
@@ -403,7 +485,7 @@ export function branchTask(input = {}, opts = {}) {
           submits: 0,
         },
       });
-      saveOperation(db, input, childId, 'branch', res);
+      saveOperation(db, input, childId, 'branch', res, opScopeKey);
       db.exec('COMMIT;');
       return res;
     } catch (err) {
@@ -423,10 +505,13 @@ export function updateTask(input = {}, opts = {}) {
 
     const sc = resolveScopeKey(input, opts, { allowKeyOnly: true });
     if (!sc.ok) return envelope({ ok: false, code: sc.code, data: { error: sc.error } });
-    const prev = readExistingOperation(db, input, 'update', sc.key || '');
+    const opScopeKey = sc.key || '';
+    const prev = readExistingOperation(db, input, 'update', opScopeKey);
     if (prev) return prev;
     const taskId = input.taskId ? String(input.taskId) : '';
     if (!taskId) return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: 'taskId required' } });
+    const trustedRes = getTrustedScopeIfProvided(input, sc, opts);
+    if (!trustedRes.ok) return envelope({ ok: false, code: trustedRes.code, data: { error: trustedRes.error } });
 
     db.exec('BEGIN IMMEDIATE;');
     try {
@@ -436,6 +521,11 @@ export function updateTask(input = {}, opts = {}) {
       if (!row) {
         db.exec('ROLLBACK;');
         return envelope({ ok: false, code: 'TASK_NOT_FOUND', data: { taskId } });
+      }
+      const idCheck = verifyRowIdentityForWrite(row, trustedRes.ws, input);
+      if (!idCheck.ok) {
+        db.exec('ROLLBACK;');
+        return envelope({ ok: false, code: idCheck.code, data: { taskId } });
       }
       if (checkLeaseConflict(row, input.owner || null)) {
         db.exec('ROLLBACK;');
@@ -472,7 +562,18 @@ export function updateTask(input = {}, opts = {}) {
         sets.push('constraints_json = ?');
         params.push(JSON.stringify(input.constraints.map(redactText)));
       }
-      if (input.cursor !== undefined) { sets.push('cursor_json = ?'); params.push(JSON.stringify(input.cursor)); }
+      if (input.cursor !== undefined) {
+        let nextCursor = input.cursor;
+        if (nextCursor && typeof nextCursor === 'object' && !Array.isArray(nextCursor) && !nextCursor.rootStamp) {
+          const prevCur = parseJsonSafe(row.cursor_json, null);
+          const keepStamp = (prevCur && typeof prevCur.rootStamp === 'string' && prevCur.rootStamp)
+            ? prevCur.rootStamp
+            : (trustedRes.ws?.rootStamp || null);
+          if (keepStamp) nextCursor = { ...nextCursor, rootStamp: keepStamp };
+        }
+        sets.push('cursor_json = ?');
+        params.push(JSON.stringify(nextCursor));
+      }
       if (input.next !== undefined) { sets.push('next_action = ?'); params.push(redactText(input.next)); }
       if (input.goal !== undefined) { sets.push('goal = ?'); params.push(redactText(input.goal)); }
       if (input.episodeId !== undefined) { sets.push('episode_id = ?'); params.push(String(input.episodeId)); }
@@ -495,7 +596,7 @@ export function updateTask(input = {}, opts = {}) {
 
       const updated = hydrateTask(db, db.prepare('SELECT * FROM tasks WHERE workspace_key = ? AND task_id = ?').get(row.workspace_key, taskId));
       const res = envelope({ ok: true, code: 'OK', data: { task: updated, revision: updated.revision } });
-      saveOperation(db, input, taskId, 'update', res, row.workspace_key);
+      saveOperation(db, input, taskId, 'update', res, opScopeKey);
       db.exec('COMMIT;');
       return res;
     } catch (err) {
@@ -522,22 +623,34 @@ export function pauseAndBranchTask(input = {}, opts = {}) {
 
     const sc = resolveScopeKey(input, opts, { allowKeyOnly: true });
     if (!sc.ok) return envelope({ ok: false, code: sc.code, data: { error: sc.error } });
-    const prev = readExistingOperation(db, input, 'pause-branch', sc.key || '');
+    const opScopeKey = sc.key || '';
+    const prev = readExistingOperation(db, input, 'pause-branch', opScopeKey);
     if (prev) return prev;
 
     const parentTaskId = input.parentTaskId ? String(input.parentTaskId) : '';
     if (!parentTaskId) {
       return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: 'parentTaskId is required' } });
     }
+    const parentTrustedRes = getTrustedScopeIfProvided(input, sc, opts);
+    if (!parentTrustedRes.ok) return envelope({ ok: false, code: parentTrustedRes.code, data: { error: parentTrustedRes.error } });
 
     db.exec('BEGIN IMMEDIATE;');
     try {
       const parent = sc.scoped
-      ? db.prepare('SELECT * FROM tasks WHERE workspace_key = ? AND task_id = ?').get(sc.key, parentTaskId)
-      : db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(parentTaskId);
+        ? db.prepare('SELECT * FROM tasks WHERE workspace_key = ? AND task_id = ?').get(sc.key, parentTaskId)
+        : db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(parentTaskId);
       if (!parent) {
         db.exec('ROLLBACK;');
         return envelope({ ok: false, code: 'TASK_NOT_FOUND', data: { taskId: parentTaskId } });
+      }
+      const pIdCheck = verifyRowIdentityForWrite(parent, parentTrustedRes.ws, input);
+      if (!pIdCheck.ok) {
+        db.exec('ROLLBACK;');
+        return envelope({ ok: false, code: pIdCheck.code, data: { taskId: parentTaskId } });
+      }
+      if (checkLeaseConflict(parent, input.owner || null)) {
+        db.exec('ROLLBACK;');
+        return envelope({ ok: false, code: 'OTHER_WRITER', data: { taskId: parentTaskId, revision: parent.revision } });
       }
       if (input.expectedRevision !== undefined && parent.revision !== Number(input.expectedRevision)) {
         db.exec('ROLLBACK;');
@@ -558,24 +671,60 @@ export function pauseAndBranchTask(input = {}, opts = {}) {
       const parentState = input.parentState && VALID_STATES.has(input.parentState) ? input.parentState : 'paused';
       const pSets = ['state = ?', 'revision = revision + 1', 'updated_at = ?'];
       const pParams = [parentState, ts];
-      if (input.parentCursor !== undefined) { pSets.push('cursor_json = ?'); pParams.push(JSON.stringify(input.parentCursor)); }
+      if (input.parentCursor !== undefined) {
+        let nextParentCursor = input.parentCursor;
+        if (nextParentCursor && typeof nextParentCursor === 'object' && !Array.isArray(nextParentCursor) && !nextParentCursor.rootStamp) {
+          const prevCur = parseJsonSafe(parent.cursor_json, null);
+          const keepStamp = (prevCur && typeof prevCur.rootStamp === 'string' && prevCur.rootStamp)
+            ? prevCur.rootStamp
+            : (parentTrustedRes.ws?.rootStamp || null);
+          if (keepStamp) nextParentCursor = { ...nextParentCursor, rootStamp: keepStamp };
+        }
+        pSets.push('cursor_json = ?');
+        pParams.push(JSON.stringify(nextParentCursor));
+      }
       if (input.parentNext !== undefined) { pSets.push('next_action = ?'); pParams.push(redactText(input.parentNext)); }
       if (Array.isArray(input.parentUnresolved)) { pSets.push('unresolved_json = ?'); pParams.push(JSON.stringify(input.parentUnresolved.map(redactText))); }
       if (Array.isArray(input.parentConstraints)) { pSets.push('constraints_json = ?'); pParams.push(JSON.stringify(input.parentConstraints.map(redactText))); }
-      pParams.push(parentTaskId);
-      db.prepare(`UPDATE tasks SET ${pSets.join(', ')} WHERE task_id = ?`).run(...pParams);
+      pParams.push(parent.workspace_key, parentTaskId, parent.revision);
+      const pUpd = db.prepare(`UPDATE tasks SET ${pSets.join(', ')} WHERE workspace_key = ? AND task_id = ? AND revision = ?`).run(...pParams);
+      if (Number(pUpd.changes) !== 1) {
+        db.exec('ROLLBACK;');
+        return envelope({ ok: false, code: 'REVISION_CONFLICT', data: { taskId: parentTaskId, lostUpdates: 0 } });
+      }
       if (Array.isArray(input.parentEvidence)) upsertEvidence(db, parentTaskId, input.parentEvidence);
       if (Array.isArray(input.parentJobRefs)) upsertJobRefs(db, parentTaskId, input.parentJobRefs);
 
-      const childWs = input.childWorkspace || input.childWorkspaceKey
-        ? detectWorkspaceMeta(input.childWorkspace || '', input.childWorkspaceKey || '')
-        : {
-            workspaceKey: parent.workspace_key,
-            workspaceRef: parent.workspace_ref,
-            isGit: Boolean(parent.is_git),
-            gitBranch: parent.git_branch,
-            gitHead: parent.git_head,
-          };
+      let childWs;
+      if (input.childWorkspace || input.childWorkspaceKey) {
+        if (input.childWorkspace && opts.strictScope) {
+          try {
+            childWs = resolveTrustedScope(String(input.childWorkspace), String(input.childWorkspaceKey || ''), { requireVerified: true });
+          } catch (err) {
+            db.exec('ROLLBACK;');
+            return envelope({ ok: false, code: err?.code || 'SCOPE_UNVERIFIED', data: { error: err?.message } });
+          }
+        } else {
+          childWs = detectWorkspaceMeta(input.childWorkspace || '', input.childWorkspaceKey || '');
+          if (childWs.probeStatus === 'workspace_mismatch') {
+            db.exec('ROLLBACK;');
+            return envelope({ ok: false, code: 'WORKSPACE_MISMATCH' });
+          }
+        }
+      } else {
+        childWs = {
+          workspaceKey: parent.workspace_key,
+          workspaceRef: parent.workspace_ref,
+          rootStamp: parentTrustedRes.ws?.rootStamp || null,
+          isGit: Boolean(parent.is_git),
+          gitBranch: parent.git_branch,
+          gitHead: parent.git_head,
+        };
+      }
+      const cCursor = input.childCursor && typeof input.childCursor === 'object' ? { ...input.childCursor } : null;
+      const cCursorToStore = childWs.rootStamp && !(cCursor && cCursor.rootStamp)
+        ? { ...(cCursor || {}), rootStamp: childWs.rootStamp }
+        : cCursor;
 
       db.prepare(`
         INSERT INTO tasks (
@@ -594,7 +743,7 @@ export function pauseAndBranchTask(input = {}, opts = {}) {
         input.childTitle || input.title ? redactText(input.childTitle || input.title) : '临时插曲',
         redactText(input.childGoal || input.goal || ''),
         input.episodeId ? String(input.episodeId) : 'E1',
-        input.childCursor ? JSON.stringify(input.childCursor) : null,
+        cCursorToStore ? JSON.stringify(cCursorToStore) : null,
         redactText(input.childNext || ''),
         ts,
         ts
@@ -617,7 +766,7 @@ export function pauseAndBranchTask(input = {}, opts = {}) {
           submits: 0,
         },
       });
-      saveOperation(db, input, childId, 'pause-branch', res);
+      saveOperation(db, input, childId, 'pause-branch', res, opScopeKey);
       db.exec('COMMIT;');
       return res;
     } catch (err) {
@@ -637,18 +786,45 @@ export function finishTask(input = {}, opts = {}) {
 
     const sc = resolveScopeKey(input, opts, { allowKeyOnly: true });
     if (!sc.ok) return envelope({ ok: false, code: sc.code, data: { error: sc.error } });
-    const prev = readExistingOperation(db, input, 'finish', sc.key || '');
+    const opScopeKey = sc.key || '';
+    const prev = readExistingOperation(db, input, 'finish', opScopeKey);
     if (prev) return prev;
 
     const taskId = input.taskId ? String(input.taskId) : '';
     if (!taskId) return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: 'taskId required' } });
+    const trustedRes = getTrustedScopeIfProvided(input, sc, opts);
+    if (!trustedRes.ok) return envelope({ ok: false, code: trustedRes.code, data: { error: trustedRes.error } });
 
     db.exec('BEGIN IMMEDIATE;');
     try {
-      const row = db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId);
+      let row = sc.scoped
+        ? db.prepare('SELECT * FROM tasks WHERE workspace_key = ? AND task_id = ?').get(sc.key, taskId)
+        : db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId);
+      let isCrossProjectChildReturn = false;
+      if (!row && sc.scoped && !opts.strictScope) {
+        const cand = db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId);
+        if (cand && cand.parent_task_id) {
+          const candParent = db.prepare('SELECT workspace_key FROM tasks WHERE task_id = ?').get(cand.parent_task_id);
+          if (candParent && candParent.workspace_key === sc.key) {
+            row = cand;
+            isCrossProjectChildReturn = true;
+          }
+        }
+      }
       if (!row) {
         db.exec('ROLLBACK;');
         return envelope({ ok: false, code: 'TASK_NOT_FOUND', data: { taskId } });
+      }
+      if (!isCrossProjectChildReturn) {
+        const idCheck = verifyRowIdentityForWrite(row, trustedRes.ws, input);
+        if (!idCheck.ok) {
+          db.exec('ROLLBACK;');
+          return envelope({ ok: false, code: idCheck.code, data: { taskId } });
+        }
+      }
+      if (checkLeaseConflict(row, input.owner || null)) {
+        db.exec('ROLLBACK;');
+        return envelope({ ok: false, code: 'OTHER_WRITER', data: { taskId, revision: row.revision } });
       }
       if (input.expectedRevision !== undefined && row.revision !== Number(input.expectedRevision)) {
         db.exec('ROLLBACK;');
@@ -669,10 +845,14 @@ export function finishTask(input = {}, opts = {}) {
         openQuestions: Array.isArray(input.openQuestions) ? input.openQuestions.map(redactText) : [],
       };
 
-      db.prepare(`
+      const upd = db.prepare(`
         UPDATE tasks SET state = ?, summary_json = ?, closed_at = ?, revision = revision + 1, updated_at = ?
-        WHERE task_id = ?
-      `).run(finalState, JSON.stringify(summary), ts, ts, taskId);
+        WHERE workspace_key = ? AND task_id = ? AND revision = ?
+      `).run(finalState, JSON.stringify(summary), ts, ts, row.workspace_key, taskId, row.revision);
+      if (Number(upd.changes) !== 1) {
+        db.exec('ROLLBACK;');
+        return envelope({ ok: false, code: 'REVISION_CONFLICT', data: { taskId, lostUpdates: 0 } });
+      }
 
       // 将绑定在该任务上的 task 作用域偏好自动标记为失效（endEvent = task_finish）
       db.prepare(`
@@ -697,8 +877,16 @@ export function finishTask(input = {}, opts = {}) {
           const parentState = TERMINAL_STATES.has(parentRow.state) ? parentRow.state
             : reconcile.needsReview ? 'blocked' : reconcile.active.length ? 'waiting' : 'active';
           if (parentState !== parentRow.state) {
-            db.prepare('UPDATE tasks SET state = ?, revision = revision + 1, updated_at = ? WHERE task_id = ?')
-              .run(parentState, ts, parentRow.task_id);
+            if (checkLeaseConflict(parentRow, input.owner || null)) {
+              db.exec('ROLLBACK;');
+              return envelope({ ok: false, code: 'OTHER_WRITER', data: { taskId: parentRow.task_id, revision: parentRow.revision } });
+            }
+            const pUpd = db.prepare('UPDATE tasks SET state = ?, revision = revision + 1, updated_at = ? WHERE workspace_key = ? AND task_id = ? AND revision = ?')
+              .run(parentState, ts, parentRow.workspace_key, parentRow.task_id, parentRow.revision);
+            if (Number(pUpd.changes) !== 1) {
+              db.exec('ROLLBACK;');
+              return envelope({ ok: false, code: 'REVISION_CONFLICT', data: { taskId: parentRow.task_id, lostUpdates: 0 } });
+            }
           }
           if (input.sessionKey) setFocus(db, input.sessionKey, nextFocus);
           parentTask = hydrateTask(db, db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(nextFocus));
@@ -722,7 +910,7 @@ export function finishTask(input = {}, opts = {}) {
           resubmits: 0,
         },
       });
-      saveOperation(db, input, taskId, 'finish', res);
+      saveOperation(db, input, taskId, 'finish', res, opScopeKey);
       db.exec('COMMIT;');
       return res;
     } catch (err) {
@@ -734,6 +922,10 @@ export function finishTask(input = {}, opts = {}) {
 
 export function resumeTask(input = {}, opts = {}) {
   const preview = input.activate === false;
+  const sc = resolveScopeKey(input, opts, { allowKeyOnly: true });
+  if (!sc.ok) return envelope({ ok: false, code: sc.code, data: { error: sc.error, focus: null, focusChanges: 0, submits: 0 } });
+  const trustedRes = getTrustedScopeIfProvided(input, sc, opts);
+  if (!trustedRes.ok) return envelope({ ok: false, code: trustedRes.code, data: { error: trustedRes.error, focus: null, focusChanges: 0, submits: 0 } });
   const read = preview ? fn => withReadOnlyWorkDb(opts.dbPath, fn)
     : fn => withWorkDb({ create: false, dbPath: opts.dbPath }, fn);
   return read((db) => {
@@ -743,9 +935,9 @@ export function resumeTask(input = {}, opts = {}) {
     const sessionKey = input.sessionKey ? String(input.sessionKey).trim() : '';
     const explicitTaskId = input.taskId ? String(input.taskId).trim() : '';
 
-    const key = scopedKey(input);
+    const key = sc.key || scopedKey(input);
     const scoped = Boolean(input.workspace || input.workspaceKey);
-    if (!key) return envelope({ ok: false, code: 'WORKSPACE_MISMATCH' });
+    if (!key) return envelope({ ok: false, code: 'WORKSPACE_MISMATCH', data: { focus: null, focusChanges: 0, submits: 0 } });
     let targetId = explicitTaskId;
     if (!targetId && sessionKey) {
       const f = db.prepare('SELECT task_id FROM session_focus WHERE session_key = ?').get(sessionKey);
@@ -756,10 +948,10 @@ export function resumeTask(input = {}, opts = {}) {
     if (!targetId) {
       // 缺少会话键和句柄时，检查是否存在唯一未完成任务；多个任务必须要求用户选择，禁止猜焦点
       const activeRows = db.prepare(`
-        SELECT task_id, title, state, cursor_json, updated_at
+        SELECT task_id, title, state, is_git, git_branch, cursor_json, updated_at
         FROM tasks WHERE workspace_key = ? AND state IN ('active', 'paused', 'waiting', 'blocked')
-        ORDER BY updated_at DESC
-      `).all(key);
+        ORDER BY updated_at DESC, task_id ASC
+      `).all(key).filter((r) => !trustedRes.ws || (Boolean(r.is_git) === trustedRes.ws.isGit && (r.git_branch || null) === (trustedRes.ws.gitBranch || null)));
       if (activeRows.length !== 1) {
         return envelope({
           ok: false,
@@ -780,15 +972,30 @@ export function resumeTask(input = {}, opts = {}) {
       targetId = activeRows[0].task_id;
     }
 
-    const row = db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(targetId);
-    if (!row || (scoped && row.workspace_key !== key)) {
-      return envelope({ ok: false, code: 'TASK_NOT_FOUND', data: { taskId: targetId, focusChanges: 0, submits: 0 } });
+    const row = scoped
+      ? db.prepare('SELECT * FROM tasks WHERE workspace_key = ? AND task_id = ?').get(key, targetId)
+      : db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(targetId);
+    if (!row) {
+      return envelope({ ok: false, code: 'TASK_NOT_FOUND', data: { taskId: targetId, focus: null, focusChanges: 0, submits: 0 } });
     }
-    if (input.expectedRevision !== undefined && row.revision !== Number(input.expectedRevision)) {
+    if (trustedRes.ws) {
+      const idAssess = assessResumeIdentity(row, trustedRes.ws, input.expectedRevision);
+      if (!idAssess.ok) {
+        if (idAssess.code === 'LEGACY_REVIEW_REQUIRED' && preview) {
+          // 预览允许继续返回旧卡状态
+        } else if (idAssess.code === 'LEGACY_REVIEW_REQUIRED' && !opts.strictScope) {
+          // 兼容旧 JS 调用无 rootStamp 任务
+        } else {
+          return envelope({ ok: false, code: idAssess.code, data: { taskId: targetId, focus: null, focusChanges: 0, submits: 0 } });
+        }
+      } else if (idAssess.headChanged && !preview && input.reviewedHead !== trustedRes.ws.gitHead) {
+        return envelope({ ok: false, code: 'HEAD_CHANGED', data: { taskId: targetId, focus: null, focusChanges: 0, submits: 0 } });
+      }
+    } else if (input.expectedRevision !== undefined && row.revision !== Number(input.expectedRevision)) {
       return envelope({
         ok: false,
         code: 'REVISION_CONFLICT',
-        data: { taskId: targetId, revision: row.revision, lostUpdates: 0 },
+        data: { taskId: targetId, revision: row.revision, focus: null, lostUpdates: 0 },
       });
     }
 
@@ -804,31 +1011,40 @@ export function resumeTask(input = {}, opts = {}) {
           readOnlyReconcile: true, overwrites: 0, submits: 0, resubmits: 0,
         };
 
-    const canActivate = !preview && !reconcile.needsReview && !db.readOnlyNewerSchema
+    const headBlocked = Boolean(trustedRes.ws && trustedRes.ws.isGit && row.git_head && row.git_head !== trustedRes.ws.gitHead && input.reviewedHead !== trustedRes.ws.gitHead);
+    const canActivate = !preview && !headBlocked && !reconcile.needsReview && !db.readOnlyNewerSchema
       && !TERMINAL_STATES.has(row.state) && row.state !== 'blocked'
       && !checkLeaseConflict(row, input.owner || null);
     const requiresExplicitUnblock = row.state === 'blocked';
     if (!preview && checkLeaseConflict(row, input.owner || null)) {
-      return envelope({ ok: false, code: 'OTHER_WRITER', data: { taskId: targetId, revision: row.revision, focusChanges: 0, submits: 0 } });
+      return envelope({ ok: false, code: 'OTHER_WRITER', data: { taskId: targetId, revision: row.revision, focus: null, focusChanges: 0, submits: 0 } });
     }
     if (canActivate) {
-      if (['paused', 'waiting'].includes(row.state) && !reconcile.active.length) {
-        const upd = db.prepare("UPDATE tasks SET state = 'active', revision = revision + 1, updated_at = ? WHERE workspace_key = ? AND task_id = ? AND revision = ?")
-          .run(nowMs(), row.workspace_key, targetId, row.revision);
-        if (Number(upd.changes) !== 1) {
-          return envelope({ ok: false, code: 'REVISION_CONFLICT', data: { taskId: targetId, focusChanges: 0, submits: 0 } });
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        if (['paused', 'waiting'].includes(row.state) && !reconcile.active.length) {
+          const upd = db.prepare("UPDATE tasks SET state = 'active', revision = revision + 1, updated_at = ? WHERE workspace_key = ? AND task_id = ? AND revision = ?")
+            .run(nowMs(), row.workspace_key, targetId, row.revision);
+          if (Number(upd.changes) !== 1) {
+            db.exec('ROLLBACK;');
+            return envelope({ ok: false, code: 'REVISION_CONFLICT', data: { taskId: targetId, focus: null, focusChanges: 0, submits: 0 } });
+          }
         }
-      }
-      if (sessionKey) {
-        setFocus(db, sessionKey, targetId);
+        if (sessionKey) {
+          setFocus(db, sessionKey, targetId);
+        }
+        db.exec('COMMIT;');
+      } catch (err) {
+        try { db.exec('ROLLBACK;'); } catch {}
+        throw err;
       }
     }
-    task = hydrateTask(db, db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(targetId));
+    task = hydrateTask(db, db.prepare('SELECT * FROM tasks WHERE workspace_key = ? AND task_id = ?').get(row.workspace_key, targetId));
 
     const overallJobState = reconcile.uncertain.length > 0
       ? 'uncertain'
       : (row.state === 'blocked' || reconcile.needsReview) ? 'blocked'
-        : (reconcile.active.length > 0 ? 'waiting' : task.state);
+        : (reconcile.active.length > 0 ? 'waiting' : (headBlocked ? 'recheck' : task.state));
 
     return envelope({
       ok: true,
@@ -837,6 +1053,7 @@ export function resumeTask(input = {}, opts = {}) {
         focus: canActivate ? task.taskId : null,
         preview, candidateTaskId: task.taskId,
         requiresExplicitUnblock,
+        headChanged: Boolean(trustedRes.ws && row.git_head !== trustedRes.ws.gitHead),
         task,
         state: overallJobState,
         cursor: task.cursor,
@@ -877,11 +1094,16 @@ export function listTasks(input = {}, opts = {}) {
   }
   return withReadOnlyWorkDb(opts.dbPath, (db) => {
     if (!db) return envelope({ ok: true, code: 'OK', data: { tasks: [], total: 0, offset, limit, more: false, complete: true } });
+    const filterBranch = Boolean(sc.trusted && input.allBranches !== true);
     const total = sc.scoped
-      ? db.prepare('SELECT COUNT(*) AS n FROM tasks WHERE workspace_key = ?').get(sc.key).n
+      ? filterBranch
+        ? db.prepare('SELECT COUNT(*) AS n FROM tasks WHERE workspace_key = ? AND is_git = ? AND git_branch IS ?').get(sc.key, Number(sc.trusted.isGit), sc.trusted.gitBranch).n
+        : db.prepare('SELECT COUNT(*) AS n FROM tasks WHERE workspace_key = ?').get(sc.key).n
       : db.prepare('SELECT COUNT(*) AS n FROM tasks').get().n;
     const rows = sc.scoped
-      ? db.prepare('SELECT * FROM tasks WHERE workspace_key = ? ORDER BY updated_at DESC, task_id LIMIT ? OFFSET ?').all(sc.key, limit, offset)
+      ? filterBranch
+        ? db.prepare('SELECT * FROM tasks WHERE workspace_key = ? AND is_git = ? AND git_branch IS ? ORDER BY updated_at DESC, task_id LIMIT ? OFFSET ?').all(sc.key, Number(sc.trusted.isGit), sc.trusted.gitBranch, limit, offset)
+        : db.prepare('SELECT * FROM tasks WHERE workspace_key = ? ORDER BY updated_at DESC, task_id LIMIT ? OFFSET ?').all(sc.key, limit, offset)
       : db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC, task_id LIMIT ? OFFSET ?').all(limit, offset);
     const more = offset + rows.length < total;
     return envelope({
@@ -978,8 +1200,11 @@ export function purgeExpiredTasks(input = {}, opts = {}) {
     });
   }
 
-  // 兼容旧 JS API 调用
-  const { finishedTaskDays = 30, eventDays = 14, now = nowMs() } = input;
+  // 已停用无范围旧 JS 跨项目直删与静默清事件逻辑，避免绕过保守清理保护。
+  if (input.legacyAllowCrossProject !== true) {
+    return envelope({ ok: false, code: 'SCOPE_REQUIRED', data: { error: 'purge 需要显式绝对路径 workspace，旧无范围清理分支已停用。' } });
+  }
+  const { finishedTaskDays = 30, eventDays = 14, now = nowMs(), deleteEvents = false } = input;
   return withWorkDb({ create: false, dbPath: opts.dbPath }, (db) => {
     if (!db) return envelope({ ok: true, code: 'OK', data: { deletedTasks: 0, deletedEvents: 0 } });
     const w = ensureWritableDb(db);
@@ -989,7 +1214,7 @@ export function purgeExpiredTasks(input = {}, opts = {}) {
     const eventCutoff = new Date(now - eventDays * 86400_000).toISOString();
 
     const candidates = db.prepare(`
-      SELECT task_id FROM tasks
+      SELECT task_id, workspace_key FROM tasks
       WHERE state IN ('done', 'cancelled') AND closed_at IS NOT NULL AND closed_at < ?
     `).all(taskCutoff);
 
@@ -1009,7 +1234,9 @@ export function purgeExpiredTasks(input = {}, opts = {}) {
         db.prepare('DELETE FROM tasks WHERE task_id = ?').run(c.task_id);
         deletedTasks += 1;
       }
-      const evDel = db.prepare('DELETE FROM trace_events WHERE at_utc < ?').run(eventCutoff);
+      const evDel = deleteEvents === true
+        ? db.prepare('DELETE FROM trace_events WHERE at_utc < ?').run(eventCutoff)
+        : { changes: 0 };
       db.exec('COMMIT;');
       return envelope({
         ok: true,
@@ -1039,32 +1266,76 @@ export function exportTasksSanitized(input = {}, opts = {}) {
 }
 
 export function clearLocalIndex(opts = {}) {
-  if (opts.strictV2 && opts.confirmClearAll !== true) {
-    return withReadOnlyWorkDb(opts.dbPath, (db) => {
-      const taskCount = db ? db.prepare('SELECT COUNT(*) AS n FROM tasks').get().n : 0;
+  if (opts.strictV2) {
+    if (opts.explicitDb !== true) {
       return envelope({
         ok: false,
-        code: 'CONFIRMATION_REQUIRED',
-        data: {
-          mode: 'preview',
-          taskCount,
-          hint: 'task clear 会清空整个工作库的任务索引（不支持按项目/编号过滤）。如确认执行，请显式传入 --confirm-clear-all --backup-confirmed 并核对 --db 路径。',
-        },
+        code: 'DB_REQUIRED',
+        data: { error: 'task clear 必须显式传入 --db <路径>，避免误清空环境变量或默认工作库。' },
       });
-    });
+    }
+    if (opts.confirmClearAll !== true) {
+      return withReadOnlyWorkDb(opts.dbPath, (db) => {
+        const taskCount = db ? db.prepare('SELECT COUNT(*) AS n FROM tasks').get().n : 0;
+        return envelope({
+          ok: false,
+          code: 'CONFIRMATION_REQUIRED',
+          data: {
+            mode: 'preview',
+            taskCount,
+            hint: 'task clear 会清空整个工作库的任务索引（不支持按项目/编号过滤）。如确认执行，请显式传入 --db <路径> --confirm-clear-all --backup-confirmed。',
+          },
+        });
+      });
+    }
   }
-  return withWorkDb({ create: false, dbPath: opts.dbPath }, (db) => {
-    if (!db) return envelope({ ok: true, code: 'OK', data: { cleared: true } });
+  const resolvedDb = resolveWorkDbPath(opts.dbPath);
+  return withWorkDb({ create: false, dbPath: resolvedDb }, (db) => {
+    if (!db) return envelope({ ok: true, code: 'OK', data: { cleared: true, backupPath: null } });
     const w = ensureWritableDb(db);
     if (!w.ok) return envelope({ ok: false, code: w.code });
-    db.exec(`
-      DELETE FROM task_operations;
-      DELETE FROM task_evidence;
-      DELETE FROM task_job_refs;
-      DELETE FROM session_focus;
-      DELETE FROM tasks;
-    `);
-    return envelope({ ok: true, code: 'OK', data: { cleared: true } });
+    let savedBackup = null;
+    try {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const backupPath = opts.backupPath || `${resolvedDb}.clear-bak.${stamp}.sqlite`;
+      const backupFn = typeof opts.backupFn === 'function' ? opts.backupFn : backupSqliteConsistent;
+      savedBackup = backupFn(db, backupPath);
+      if (!savedBackup) {
+        return envelope({ ok: false, code: 'BACKUP_FAILED', data: { cleared: false, error: '一致性备份未生成' } });
+      }
+    } catch (err) {
+      return envelope({ ok: false, code: err?.code || 'BACKUP_FAILED', data: { cleared: false, error: err?.message || String(err) } });
+    }
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      const clearAt = nowMs();
+      const cpMetaRows = db.prepare("SELECT key, value FROM meta WHERE key LIKE 'checkpoint:%'").all();
+      const markInvalid = db.prepare('UPDATE meta SET value = ?, updated_at = ? WHERE key = ?');
+      for (const mr of cpMetaRows) {
+        let taskId = null;
+        try {
+          const parsed = JSON.parse(mr.value || '{}');
+          taskId = parsed?.result?.taskId || parsed?.taskId || null;
+        } catch {}
+        markInvalid.run(
+          JSON.stringify({ invalidated: true, reason: 'cleared', taskId, at: clearAt }),
+          clearAt,
+          mr.key,
+        );
+      }
+      db.exec(`
+        DELETE FROM task_operations;
+        DELETE FROM task_evidence;
+        DELETE FROM task_job_refs;
+        DELETE FROM session_focus;
+        DELETE FROM tasks;
+      `);
+      db.exec('COMMIT;');
+      return envelope({ ok: true, code: 'OK', data: { cleared: true, backupPath: savedBackup } });
+    } catch (err) {
+      try { db.exec('ROLLBACK;'); } catch {}
+      return envelope({ ok: false, code: err?.code || 'CLEAR_FAILED', data: { cleared: false, backupPath: savedBackup, error: err?.message || String(err) } });
+    }
   });
 }
 
@@ -1086,7 +1357,11 @@ export function handleTaskCommand(action, payload = {}, opts = {}) {
     case 'handoff': return buildShortHandoff(payload, opts);
     case 'export': return exportTasksSanitized(payload, opts);
     case 'purge': return purgeExpiredTasks(payload, opts);
-    case 'clear': return clearLocalIndex({ ...opts, confirmClearAll: payload.confirmClearAll === true && payload.backupConfirmed === true });
+    case 'clear': return clearLocalIndex({
+      ...opts,
+      explicitDb: opts.explicitDb === true,
+      confirmClearAll: payload.confirmClearAll === true && payload.backupConfirmed === true,
+    });
     default: return envelope({ ok: false, code: 'UNKNOWN_ACTION', data: { module: 'task', action } });
   }
 }

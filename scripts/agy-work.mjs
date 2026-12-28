@@ -1,4 +1,4 @@
-// agy-work 统一本地入口（v2.0.0，零外部依赖，支持 --stdin / 管道 JSON / CLI 参数）
+// agy-work 统一本地入口（v2.0.1，零外部依赖，支持 --stdin / 管道 JSON / CLI 参数）
 // 始终输出统一 JSON 信封：{ ok, code, data, evidenceLevel, warnings }
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -23,12 +23,29 @@ const help = {
 const BOOL_FLAGS = new Set([
   'short', 'observeJobs', 'activate', 'stdin', 'verify',
   'apply', 'confirm-user-authorized', 'confirm-clear-all', 'backup-confirmed',
+  'adopt', 'unblockConfirmed', 'allBranches',
 ]);
 const VALUE_FLAGS = new Set([
   'db', 'config', 'workspace', 'taskId', 'workspaceKey',
   'offset', 'limit', 'date', 'title', 'expectedRevision',
   'section', 'planId', 'at', 'finishedTaskDays', 'owner', 'operationId',
+  'state', 'next', 'goal', 'step', 'parentTaskId', 'childTaskId', 'childWorkspace',
+  'childWorkspaceKey', 'sessionKey', 'episodeId', 'reviewedHead', 'reviewedRevision',
+  'parentState', 'childTitle', 'childGoal', 'childNext', 'conclusion', 'impact',
+  'accountHash', 'bridgeDbPath', 'relayJobsDir', 'conversationId',
 ]);
+
+async function attachJobSourceIfRequested(opts, workspace, enabled) {
+  if (!enabled || !workspace) return;
+  try {
+    const fs = await import('node:fs');
+    const base = fs.existsSync(new URL('../gemlatch-web/relay-account.mjs', import.meta.url))
+      ? '../gemlatch-web/' : '../skills/gemlatch-web/scripts/';
+    const { resolveTrustedAccountHash } = await import(base + 'relay-account.mjs');
+    const { resolveDefaultJobsDir } = await import(base + 'handoff.mjs');
+    opts.jobSource = { jobsDir: resolveDefaultJobsDir('', workspace), accountHash: resolveTrustedAccountHash().accountHash };
+  } catch { /* 无法确认账号或路径时保留 unknown */ }
+}
 
 async function loadOptionalModule(relUrl) {
   try {
@@ -154,8 +171,10 @@ async function handleSelect(payload, opts) {
     });
   }
 
+  await attachJobSourceIfRequested(opts, payload.workspace, payload.observeJobs === true);
   const card = continuity('pickup', {
     workspace: payload.workspace,
+    workspaceKey: payload.workspaceKey,
     taskId: picked.taskId,
     expectedRevision: picked.expectedRevision,
     short: payload.short !== false,
@@ -177,7 +196,12 @@ async function dispatch(argv) {
   const preliminaryAction = argv[1];
   const strictKnown =
     (preliminaryGroup === 'snapshot' && ['inbox', 'select', 'show', 'control-center'].includes(preliminaryAction)) ||
-    (preliminaryGroup === 'task' && ['purge', 'clear', 'list', 'inspect', 'export', 'handoff'].includes(preliminaryAction));
+    (preliminaryGroup === 'task' && [
+      'start', 'branch', 'pause-branch', 'update', 'pause', 'finish',
+      'resume', 'preview', 'reconcile', 'checkpoint', 'pickup', 'expand',
+      'claim', 'release', 'bookmark', 'purge', 'clear', 'list', 'inspect',
+      'export', 'handoff',
+    ].includes(preliminaryAction));
 
   const parsed = parseStrictCliArgs(argv, {
     boolFlags: BOOL_FLAGS,
@@ -234,11 +258,16 @@ async function dispatch(argv) {
     return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: merged.error } });
   }
   const payload = merged.payload;
-  if (extraArg !== undefined && !payload.taskId && !payload.key && !payload.caseId && !payload.designRef) {
-    if (group === 'prefs') payload.key = extraArg;
-    else if (group === 'case') payload.caseId = extraArg;
-    else if (group === 'review') payload.designRef = extraArg;
-    else payload.taskId = extraArg;
+  if (extraArg !== undefined) {
+    const posKey = group === 'prefs' ? 'key' : group === 'case' ? 'caseId' : group === 'review' ? 'designRef' : 'taskId';
+    if (Object.hasOwn(payload, posKey) && payload[posKey] !== undefined && String(payload[posKey]) !== String(extraArg)) {
+      return envelope({
+        ok: false,
+        code: 'INVALID_INPUT',
+        data: { error: `位置参数与 --stdin/旗标字段 ${posKey} 冲突` },
+      });
+    }
+    if (!payload[posKey]) payload[posKey] = extraArg;
   }
 
   // 严格转换数值型 CLI 参数
@@ -257,9 +286,10 @@ async function dispatch(argv) {
 
   const opts = {
     dbPath: flags.db || process.env.AGY_WORK_DB || '',
+    explicitDb: Boolean(flags.db),
     configPath: flags.config || process.env.AGY_WORK_CONFIG || '',
     env: process.env,
-    strictScope: group === 'task' && ['list', 'inspect', 'handoff', 'export'].includes(action),
+    strictScope: group === 'task' && action !== 'clear',
     strictV2: group === 'task' && ['purge', 'clear'].includes(action),
   };
 
@@ -289,16 +319,7 @@ async function dispatch(argv) {
   }
   if (group === 'task' && ['checkpoint', 'pickup', 'expand', 'claim', 'release'].includes(action)) {
     const { continuity } = await import('./work/continuity.mjs');
-    if (payload.observeJobs && ['pickup', 'expand', 'claim'].includes(action)) {
-      try {
-        const fs = await import('node:fs');
-        const base = fs.existsSync(new URL('../gemlatch-web/relay-account.mjs', import.meta.url))
-          ? '../gemlatch-web/' : '../skills/gemlatch-web/scripts/';
-        const { resolveTrustedAccountHash } = await import(base + 'relay-account.mjs');
-        const { resolveDefaultJobsDir } = await import(base + 'handoff.mjs');
-        opts.jobSource = { jobsDir: resolveDefaultJobsDir('', payload.workspace), accountHash: resolveTrustedAccountHash().accountHash };
-      } catch { /* 无法确认账号或路径时保留 unknown */ }
-    }
+    await attachJobSourceIfRequested(opts, payload.workspace, payload.observeJobs === true && ['pickup', 'expand', 'claim'].includes(action));
     return continuity(action, payload, opts);
   }
   if (group === 'task') return (await import('./work/tasks.mjs')).handleTaskCommand(action, payload, opts);

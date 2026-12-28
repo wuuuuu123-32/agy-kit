@@ -26,6 +26,42 @@ function resolveReceiptsModule() {
   return candidates.find(p => fs.existsSync(p)) || null;
 }
 
+let cachedNoticePolicy = undefined;
+async function loadSharedNoticePolicy() {
+  if (cachedNoticePolicy !== undefined) return cachedNoticePolicy;
+  const candidate = path.resolve(__dirname, '../../mailbox-notify/scripts/notice-policy.mjs');
+  if (!fs.existsSync(candidate)) {
+    cachedNoticePolicy = null;
+    return null;
+  }
+  try {
+    const mod = await import(pathToFileURL(candidate).href);
+    cachedNoticePolicy = {
+      buildNoticeKey: typeof mod.buildNoticeKey === 'function' ? mod.buildNoticeKey : null,
+      createSqliteNoticeStore: typeof mod.createSqliteNoticeStore === 'function' ? mod.createSqliteNoticeStore : null,
+    };
+  } catch {
+    cachedNoticePolicy = null;
+  }
+  return cachedNoticePolicy;
+}
+
+function makeGateNoticeKey(convId, kind, reasonCode, episode, buildNoticeKey) {
+  if (typeof buildNoticeKey === 'function') {
+    try {
+      return buildNoticeKey({
+        scope: 'quality-gate',
+        taskId: String(convId || 'unknown'),
+        source: 'quality-gate:stop',
+        kind,
+        reasonCode,
+        episode: String(episode),
+      });
+    } catch {}
+  }
+  return createHash('sha256').update(JSON.stringify(['quality-gate', convId, kind, reasonCode, episode])).digest('hex');
+}
+
 function readStdin() {
   return new Promise((resolve) => {
     let data = '';
@@ -168,6 +204,15 @@ export function evaluateStopPayload(payload, deps = {}) {
 
   const mode = deps.mode || process.env.AGY_QUALITY_GATE_MODE || 'enforce';
   if (mode === 'observe') return {};
+  // 与 mailbox-notify/notice-policy 共享跨源故障归一键（若同装或传入 noticeStore 则跨源去重）
+  const noticeKey = makeGateNoticeKey(
+    convId,
+    missingRequired.length || unresolvedFailures.length ? 'blocked' : 'warning',
+    missingRequired.length ? 'missing_required' : unresolvedFailures.length ? 'verify_failed' : staleTargets.length ? 'stale_receipt' : 'budget_warning',
+    toMarkNudged.join('|'),
+    deps.buildNoticeKey,
+  );
+  if (deps.noticeStore?.acknowledged?.has?.(noticeKey)) return {};
 
   if (deps.markMany) {
     try { deps.markMany(convId, toMarkNudged, { receiptDir: deps.receiptDir }); }
@@ -176,6 +221,9 @@ export function evaluateStopPayload(payload, deps = {}) {
     for (const k of toMarkNudged) {
       try { deps.markNudged(convId, k, { receiptDir: deps.receiptDir }); } catch {}
     }
+  }
+  if (typeof deps.noticeStore?.acknowledge === 'function') {
+    try { deps.noticeStore.acknowledge(noticeKey, 'quality-gate:stop'); } catch {}
   }
 
   return {
@@ -197,14 +245,26 @@ if (isMain) {
       const receiptsModPath = resolveReceiptsModule();
       if (!receiptsModPath) { process.stdout.write('{}'); return; }
       const mod = await import(pathToFileURL(receiptsModPath).href);
-      const out = evaluateStopPayload(payload, {
-        loadState: mod.loadConversationState,
-        computeDigest: mod.computeTargetDigest,
-        computeDepsDigest: mod.computeDependenciesDigest,
-        markMany: mod.markRunsNudged,
-        markNudged: mod.markRunNudged,
-      });
-      process.stdout.write(JSON.stringify(out));
+      const policy = await loadSharedNoticePolicy();
+      let noticeStore = null;
+      const stateDir = process.env.PLUGIN_DATA || path.resolve(__dirname, '../../mailbox-notify/.state');
+      if (policy?.createSqliteNoticeStore && fs.existsSync(path.dirname(stateDir))) {
+        try { noticeStore = policy.createSqliteNoticeStore(stateDir); } catch { noticeStore = null; }
+      }
+      try {
+        const out = evaluateStopPayload(payload, {
+          loadState: mod.loadConversationState,
+          computeDigest: mod.computeTargetDigest,
+          computeDepsDigest: mod.computeDependenciesDigest,
+          markMany: mod.markRunsNudged,
+          markNudged: mod.markRunNudged,
+          buildNoticeKey: policy?.buildNoticeKey || null,
+          noticeStore,
+        });
+        process.stdout.write(JSON.stringify(out));
+      } finally {
+        try { noticeStore?.close?.(); } catch {}
+      }
     } catch {
       process.stdout.write('{}');
     }

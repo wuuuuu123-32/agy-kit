@@ -1,4 +1,4 @@
-# agy-kit v2.0.0 架构、错误码与数据字典
+# agy-kit v2.0.1 架构、错误码与数据字典
 
 [返回首页](../../README.md) · [新版使用指南](../guides/quickstart-v2.md) · [维护指南](../maintenance.md)
 
@@ -13,16 +13,19 @@ scripts/agy-*.mjs            CLI 入口、帮助、参数校验与兼容
   │    maintenance.mjs       purge 预演/一致性备份执行、单次观测缓存
   │    tasks.mjs             任务 CRUD、租约、跨范围幂等
   │    continuity.mjs        短进度、pickup/expand/claim/release
-  ├─ scripts/health/         单源版本、清单安全读取、配对生效证据
+  ├─ scripts/health/         单源版本、清单安全读取、配对生效证据与报告格式化
   │    manifest.mjs          install_id / build_ids / currentInstall vs historical
-  │    adoption.mjs          installed / loaded / invoked / succeeded 判定
-  └─ scripts/core/           纯函数与单一版本源
-       version.json          唯一版本源 (v2.0.0 / schema v1 / manifest v3)
+  │    adoption.mjs          严格同窗配对 + trace_events 只读提取
+  │    format.mjs            summarizeHealthAudit / formatPrettyReport
+  └─ scripts/core/           纯函数、唯一版本源与必装清单
+       version.json          唯一版本源 (v2.0.1 / schema v1 / manifest v3)
+       required-files.json   预演/安装/体检共用的必装文件清单
        digest.mjs            sha256 / canonicalJson / escapeHtml / truncateUnicode
-plugins/mailbox-notify/      notice-policy.mjs 跨源去重 + digest.mjs 失败回滚
+plugins/mailbox-notify/      notice-policy.mjs 并发原子占位/SQLite 去重 + digest/worker 接入
+plugins/quality-gate/        可选复用 notice-policy.mjs 跨源归一键
 gemlatch-web/                独立自包含目录
   ├─ cli/receipt.mjs         脱敏、错误分类与短回执预算裁剪
-  └─ relay/meta.mjs          只读元数据与单元计数辅助
+  └─ relay/meta.mjs          只读元数据与单元计数（接入 peekDesktopRelayJob）
 ```
 
 ## 二、常见错误码
@@ -43,12 +46,15 @@ gemlatch-web/                独立自包含目录
 | `VIEW_CHANGED` | `snapshot select` 对应的页面摘要已过期 | 使用返回的新页 `fresh` 重新选择 |
 | `INVALID_SELECTION` | 序号越界或目标为异常不可选旧记录 | 选择有效 `selectable !== false` 项 |
 | `PLAN_CHANGED` / `PLAN_EXPIRED` / `PLAN_FUTURE_TIME` | 清理预演计划失效或超过 10 分钟 | 重新运行 `task purge` 预演 |
+| `OPERATION_INVALIDATED` | 重试的 `operationId` 对应任务已被清理或清空 | 确认后新建全新 `operationId` 与任务 |
+| `DB_REQUIRED` | `task clear` 未显式传入 `--db <路径>` | 核对目标库并显式传入 `--db` |
+| `BACKUP_FAILED` / `CLEAR_FAILED` | 备份失败或清空事务中止（已全部回滚） | 检查磁盘空间与权限后重试 |
 | `CONFIRMATION_REQUIRED` / `AUTHORIZATION_REQUIRED` | 缺少显式授权确认标志 | 仅在用户确认后传入授权参数 |
 
 ## 三、安装清单 schema v3 字段
 
 - `schema_version`: `3`
-- `release_version`: 来自 `scripts/core/version.json`（`v2.0.0`）
+- `release_version`: 来自 `scripts/core/version.json`（`v2.0.1`）
 - `install_id`: 每次真实安装刷新的批次 UUID
 - `build_ids`: 组件级确定性哈希（`core_scripts`、`work`、`health`、`gemlatch`、`plugins`、`workflow`）
 - `install_ready`: 是否零漂移跳过

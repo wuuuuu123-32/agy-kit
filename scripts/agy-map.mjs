@@ -4,6 +4,7 @@ import { lstat, readFile } from 'node:fs/promises';
 import { basename as pathBasename, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { probeGitContext } from './work/scope.mjs';
 const run = promisify(execFile);
 const terms = process.argv.slice(2);
 const allowed = p => p.length <= 160 && !/[\x00-\x1f@]/.test(p) &&
@@ -112,36 +113,31 @@ async function brief(args) {
   if (queries.length > 6) throw Error();
 
   const cwd = process.cwd();
-  let isGit = true;
-  let gitRoot = cwd;
-  let branch = null;
-  let head = null;
-  try {
-    const rev = await git(['rev-parse', '--path-format=absolute', '--show-toplevel', 'HEAD', '--symbolic-full-name', 'HEAD']);
-    const lines = rev.trimEnd().split(/\r?\n/);
-    if (lines.length === 3 && lines[0] && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(lines[1])) {
-      gitRoot = lines[0];
-      head = lines[1].slice(0, 12);
-      branch = lines[2] === 'HEAD' ? `@${lines[1].slice(0, 8)}` : lines[2].replace(/^refs\/heads\//, '');
-    } else {
-      isGit = false;
-    }
-  } catch {
-    isGit = false;
-  }
-
-  if (!isGit) {
+  const probed = probeGitContext(cwd);
+  if (probed.status !== 'git_ok') {
+    const noteMap = {
+      non_git_confirmed: '当前目录非 Git 仓库，已跳过 Git 状态与符号搜索。',
+      no_commits: '当前目录是 Git 仓库但尚无首个提交，已跳过基于 HEAD 的状态与符号搜索。',
+      git_unavailable: 'Git 命令不可用或探测超时，已降级跳过 Git 状态与符号搜索。',
+      permission_denied: '无权访问 .git 目录，已降级跳过 Git 状态与符号搜索。',
+    };
     console.log(JSON.stringify({
       mode: 'brief',
-      isGit: false,
+      isGit: probed.status === 'no_commits',
+      probeStatus: probed.status,
+      probeReason: probed.reason || '',
       project: pathBasename(cwd),
       changes: { staged: [], unstaged: [], untracked: [], counts: { staged: 0, unstaged: 0, untracked: 0 } },
       hits: [],
       suggestedValidation: null,
-      note: '当前目录非 Git 仓库或无首个提交，已跳过 Git 状态与符号搜索。',
+      truncated: false,
+      note: noteMap[probed.status] || '无法确认 Git 状态，已降级跳过 Git 状态与符号搜索。',
     }));
     return;
   }
+  const gitRoot = probed.root;
+  const branch = probed.branch;
+  const head = probed.head.slice(0, 12);
 
   const [statusRaw, matchesRaw] = await Promise.all([
     git(['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=normal', '--ignore-submodules=all', '--', '.']),
@@ -184,10 +180,12 @@ async function brief(args) {
   const suggestedValidation = isKit
     ? 'node scripts/agy-regress.mjs'
     : null;
+  const truncated = staged.length > 10 || unstaged.length > 10 || untracked.length > 10 || hits.some((h) => h.count > 6);
 
   console.log(JSON.stringify({
     mode: 'brief',
     isGit: true,
+    probeStatus: 'git_ok',
     project: pathBasename(gitRoot),
     branch,
     head,
@@ -198,6 +196,8 @@ async function brief(args) {
       counts: { staged: staged.length, unstaged: unstaged.length, untracked: untracked.length },
     },
     hits,
+    truncated,
+    ...(truncated ? { nextHint: '部分结果已截断；查看完整变更用 git status，精确定位用 agy-read.mjs --mode symbol 或 agy-map.mjs --outline。' } : {}),
     suggestedValidation,
     note: isKit ? '建议按变更运行 agy-regress.mjs（本工具不自动执行任何建议命令）。' : '普通项目不默认运行 agy-kit 测试（本工具只读不执行）。',
   }));

@@ -3,7 +3,7 @@
 > 参考基线：`8f8dcfd10e796c29b7907d7cf45db5f64e278cf3`（v1.9.6）
 > 基线副本：`%TEMP%\agy-kit-v196-baseline`（257 文件，完整导出校验）
 > 环境版本：Node `v24.21.0`｜Windows PowerShell `5.1.26100.10248`｜PowerShell `7.7.1`
-> 当前状态：v2.0.0 已完成一次正式本机部署（`install_id: 2d3d03051ab548a8897f25b6a718944c`，160 受管文件 100% 一致）并提交推送 `origin/main`。
+> 当前状态：v2.0.0 历史验收归档（审查发现的 26 项反例与修复见 [v2.0.1 修复与验收记录](acceptance-v2.0.1.md)）。
 
 ## 一、开发前基线实测
 
@@ -24,7 +24,7 @@
 | 3 | 部署证据、健康检查、通知静默与外单拆分 | 已完成 | `scripts/health/{adoption,manifest}.mjs`, `scripts/agy-health.mjs`, `plugins/mailbox-notify/scripts/{notice-policy,digest}.mjs`, `gemlatch-web/cli/receipt.mjs`, `gemlatch-web/relay/meta.mjs` | H01–H02、N01–N02 全过 |
 | 4 | 安装清单、文档导航、规则技能与变更选测 | 已完成 | `install.ps1`, `scripts/agy-regress.mjs`, `skills/agy-workflow/SKILL.md`, `rules/GEMINI.example.md`, `docs/` | P03、R01、相对链接与规则 <15KB 全过 |
 | 5 | 生产测试、双 Shell 回归、性能对照与升级回退 | 已完成 | `tests/v2-contracts.mjs`, `tests/v2-links.mjs`, `tests/v2-bench.mjs`, `tests/v2-upgrade-rollback.ps1` | 1–305 行双 Shell 全绿；修复 `args.mjs` 布尔校验后尾段 130/130 全绿；双 Shell 升级回退全绿 |
-| 6 | 汇总 v2.0.0 统一部署与推送 | 已完成 | 本机 `~/.gemini/config` + `origin/main` | 备份目录 `C:\Users\123\.gemini\config\.state\release-backups\20261228-124824-233`；`ship verify-install` PASS（160/160） |
+| 6 | 汇总 v2.0.0 统一部署与推送 | 已完成 | 本机 `~/.gemini/config` + `origin/main` | 备份目录 `~/.gemini/config/.state/release-backups/<stamp>`；`ship verify-install` PASS（160/160） |
 
 ## 三、必交契约验收矩阵
 

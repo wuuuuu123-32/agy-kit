@@ -49,22 +49,26 @@ export function requireCode(ok, code = 'INVALID_INPUT', detail = null) {
 let cachedVersion = null;
 export function readKitVersion() {
   if (cachedVersion) return cachedVersion;
+  const file = fileURLToPath(new URL('./version.json', import.meta.url));
+  let parsed;
   try {
-    const file = fileURLToPath(new URL('./version.json', import.meta.url));
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
-    cachedVersion = {
-      version: String(parsed.version || 'v2.0.0'),
-      semver: String(parsed.semver || '2.0.0'),
-      schemaVersion: Number(parsed.schemaVersion) || 1,
-      manifestSchemaVersion: Number(parsed.manifestSchemaVersion) || 3,
-    };
-  } catch {
-    cachedVersion = {
-      version: 'v2.0.0',
-      semver: '2.0.0',
-      schemaVersion: 1,
-      manifestSchemaVersion: 3,
-    };
+    parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (err) {
+    const e = new Error(`无法读取版本单源 scripts/core/version.json: ${err?.message || err}`);
+    e.code = 'VERSION_SOURCE_INVALID';
+    throw e;
   }
+  const version = typeof parsed?.version === 'string' ? parsed.version.trim() : '';
+  const semver = typeof parsed?.semver === 'string' ? parsed.semver.trim() : '';
+  const schemaVersion = Number(parsed?.schemaVersion);
+  const manifestSchemaVersion = Number(parsed?.manifestSchemaVersion);
+  if (!/^v\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version) || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(semver) ||
+      !Number.isSafeInteger(schemaVersion) || schemaVersion < 1 ||
+      !Number.isSafeInteger(manifestSchemaVersion) || manifestSchemaVersion < 1) {
+    const e = new Error('scripts/core/version.json 字段缺失或格式无效');
+    e.code = 'VERSION_SOURCE_INVALID';
+    throw e;
+  }
+  cachedVersion = { version, semver, schemaVersion, manifestSchemaVersion };
   return cachedVersion;
 }

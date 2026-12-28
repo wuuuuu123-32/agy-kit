@@ -1,7 +1,8 @@
-// 安装清单读取与单源版本元数据（严格只读、零外部依赖）
+// 安装清单读取、单源版本元数据与当前批次生效快照（严格只读、零外部依赖）
 import fs from 'node:fs';
 import path from 'node:path';
 import { readKitVersion } from '../core/digest.mjs';
+import { summarizeBatchAdoption } from './adoption.mjs';
 
 export function getExpectedRelease() {
   return readKitVersion();
@@ -40,35 +41,90 @@ export function readInstallManifestSafe(configDir) {
   }
 }
 
-export function buildInstallEvidenceSnapshot(configDir, historicalModules = []) {
+export function buildInstallEvidenceSnapshot(configDir, historicalModules = [], options = {}) {
+  const expected = (() => {
+    try { return getExpectedRelease(); } catch { return null; }
+  })();
   const info = readInstallManifestSafe(configDir);
   if (!info.exists) {
     return {
-      currentInstall: { status: 'no_manifest', installId: null, release: null, evidenceComplete: false, succeeded: 0, total: historicalModules.length },
+      currentInstall: {
+        status: 'no_manifest',
+        installId: null,
+        release: null,
+        expectedRelease: expected?.version || null,
+        evidenceComplete: false,
+        succeeded: 0,
+        loaded: 0,
+        invoked: 0,
+        total: historicalModules.length,
+      },
       historical: { total: historicalModules.length, used: historicalModules.filter((m) => m.levels?.l5_used).length },
     };
   }
   if (!info.valid) {
     return {
-      currentInstall: { status: 'invalid_manifest', installId: null, release: null, evidenceComplete: false, succeeded: 0, total: historicalModules.length },
+      currentInstall: {
+        status: 'invalid_manifest',
+        installId: null,
+        release: null,
+        expectedRelease: expected?.version || null,
+        evidenceComplete: false,
+        succeeded: 0,
+        loaded: 0,
+        invoked: 0,
+        total: historicalModules.length,
+      },
       historical: { total: historicalModules.length, used: historicalModules.filter((m) => m.levels?.l5_used).length },
     };
   }
   const m = info.manifest;
   const updatedMs = m.updatedAt ? Date.parse(m.updatedAt) : NaN;
   const hasBatchId = Boolean(m.installId);
-  // 若旧清单缺少 install_id，标明为未核实历史观察，不冒充当前批次证据
+  const fileMissing = options.missingCount > 0 || Object.keys(m.files || {}).some((rel) => {
+    if (options.bundleReady !== undefined) return false;
+    return !fs.existsSync(path.join(configDir, rel));
+  });
+  const effectiveReady = m.installReady && options.bundleReady !== false && !fileMissing;
+  const moduleIds = Array.isArray(options.moduleIds) && options.moduleIds.length
+    ? options.moduleIds
+    : historicalModules.map((mod) => mod.id).filter(Boolean);
+  const batchEvents = Array.isArray(options.events) ? options.events : [];
+  const batchSummary = summarizeBatchAdoption(
+    {
+      ready: effectiveReady,
+      installId: m.installId,
+      buildIds: m.buildIds,
+      buildId: m.buildIds?.core_scripts || null,
+      updatedAt: Number.isFinite(updatedMs) ? Math.trunc(updatedMs) : NaN,
+      now: options.now ?? Date.now(),
+    },
+    moduleIds,
+    batchEvents,
+  );
+  const status = !effectiveReady
+    ? (fileMissing ? 'missing_files' : 'not_ready')
+    : hasBatchId
+      ? (batchSummary.counts.succeeded > 0 ? 'verified_batch' : 'installed_unobserved')
+      : 'legacy_unverified';
+  const evidenceComplete = Boolean(hasBatchId && effectiveReady && batchEvents.length > 0 && batchSummary.counts.unverified === 0);
   const recentAfterInstall = historicalModules.filter((mod) => {
     const t = mod.last_used_at ? Date.parse(mod.last_used_at) : NaN;
     return Number.isFinite(updatedMs) && Number.isFinite(t) && t >= updatedMs && mod.levels?.l5_used;
   }).length;
   return {
     currentInstall: {
-      status: !m.installReady ? 'not_ready' : hasBatchId ? 'verified_batch' : 'legacy_unverified',
+      status,
       installId: m.installId,
       release: m.releaseVersion,
+      expectedRelease: expected?.version || null,
+      releaseMatches: expected ? m.releaseVersion === expected.version : null,
       updatedAt: m.updatedAt,
-      evidenceComplete: hasBatchId && m.installReady,
+      bundleReady: effectiveReady,
+      evidenceComplete,
+      succeeded: batchSummary.counts.succeeded,
+      invoked: batchSummary.counts.invoked,
+      loaded: batchSummary.counts.loaded,
       observedAfterInstall: recentAfterInstall,
       total: historicalModules.length,
     },

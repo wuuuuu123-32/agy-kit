@@ -4,8 +4,12 @@ import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import os from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { buildInstallEvidenceSnapshot } from './health/manifest.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+function fileURLToPathSafe(u) { try { return fileURLToPath(u); } catch { return null; } }
+import { buildInstallEvidenceSnapshot, getExpectedRelease, readInstallManifestSafe } from './health/manifest.mjs';
+import { extractBatchAdoptionEvents } from './health/adoption.mjs';
+import { summarizeHealthAudit, formatPrettyReport } from './health/format.mjs';
+export { summarizeHealthAudit, formatPrettyReport };
 
 const WARN_RULE_BYTES = 15360; // 15 KB
 const CRITICAL_RULE_BYTES = 24576; // 24 KB 截断上限
@@ -742,9 +746,26 @@ function scanInstallDrift(configDir, resolvedRepo) {
     'skills/gemlatch-web/scripts/desktop-relay.mjs',
     'skills/gemlatch-web/scripts/diagnose-ttft.mjs',
   ];
-  // 旧清单沿用固定模块检查。明确跳过网页组件的新安装不应被判为混装。
-  const missingRequired = manifest?.gemlatch_managed === false ? []
-    : requiredModules.filter((rel) => !existsSync(join(configDir, rel)));
+  // 从单源 scripts/core/required-files.json 读取必装清单，防清单缺项/漏装误报 ready
+  let specRequiredCore = [];
+  let specRequiredGemlatch = [];
+  const reqCandidates = [
+    resolvedRepo ? join(resolvedRepo, 'scripts', 'core', 'required-files.json') : null,
+    join(configDir, 'scripts', 'core', 'required-files.json'),
+    fileURLToPathSafe(new URL('./core/required-files.json', import.meta.url)),
+  ].filter(Boolean);
+  for (const rc of reqCandidates) {
+    const parsedReq = readJsonSafe(rc);
+    if (parsedReq && Array.isArray(parsedReq.core)) {
+      specRequiredCore = parsedReq.core.filter((x) => typeof x === 'string' && x);
+      specRequiredGemlatch = Array.isArray(parsedReq.gemlatch) ? parsedReq.gemlatch.filter((x) => typeof x === 'string' && x) : [];
+      break;
+    }
+  }
+  const baseRequired = specRequiredCore.length
+    ? [...new Set([...specRequiredCore, ...(manifest?.gemlatch_managed === false ? [] : [...requiredModules, ...specRequiredGemlatch])])]
+    : (manifest?.gemlatch_managed === false ? [] : requiredModules);
+  const missingRequired = baseRequired.filter((rel) => !existsSync(join(configDir, rel)));
   if (!manifest?.files || typeof manifest.files !== 'object' ||
       Array.isArray(manifest.files) || !Object.keys(manifest.files).length) {
     const present = existsSync(manifestPath);
@@ -1366,164 +1387,37 @@ export function runHealthAudit({
       days,
       env,
     });
-    const ev = buildInstallEvidenceSnapshot(join(absGeminiHome, 'config'), result.effective.modules);
+    const configDir = join(absGeminiHome, 'config');
+    const manifestInfo = readInstallManifestSafe(configDir);
+    const updatedMs = manifestInfo.manifest?.updatedAt ? Date.parse(manifestInfo.manifest.updatedAt) : 0;
+    const workDbCandidate = env.AGY_WORK_DB || join(env.LOCALAPPDATA || join(os.homedir(), 'AppData', 'Local'), 'agy-kit', 'work', 'state.sqlite');
+    const batchEvents = manifestInfo.manifest?.installId
+      ? extractBatchAdoptionEvents(workDbCandidate, manifestInfo.manifest.installId, {
+          updatedAt: Number.isFinite(updatedMs) ? Math.trunc(updatedMs) : 0,
+        })
+      : [];
+    const expected = (() => {
+      try { return getExpectedRelease(); } catch { return null; }
+    })();
+    const ev = buildInstallEvidenceSnapshot(configDir, result.effective.modules, {
+      bundleReady: result.effective.install_drift.bundle_ready,
+      missingCount: result.effective.install_drift.missing_required.length,
+      driftedCount: result.effective.install_drift.drifted.length,
+      moduleIds: result.effective.modules.map((m) => m.id),
+      events: batchEvents,
+    });
     result.effective.currentInstall = ev.currentInstall;
     result.effective.historical = ev.historical;
+    if (expected) {
+      result.effective.expected_release = expected.version;
+      result.effective.release_matches = manifestInfo.manifest?.releaseVersion
+        ? manifestInfo.manifest.releaseVersion === expected.version
+        : null;
+    }
     if (result.effective.install_drift.manifest_exists && !result.effective.summary.bundle_ready &&
         result.overall_status === 'ok') result.overall_status = 'warn';
   }
   return result;
-}
-
-// 快速判断是否需要展开。不要把工作区路径、日志内容或作业标识带入简版。
-export function summarizeHealthAudit(report) {
-  const summary = {
-    ok: report.ok, read_only: true, overall_status: report.overall_status,
-    checks: Object.fromEntries(['versions', 'rules', 'ecosystem', 'task_logs', 'channels']
-      .map(key => [key, report[key].skipped ? 'skipped' : report[key].status])),
-  };
-  if (report.effective) {
-    const { install_drift: bundle, summary: s, modules } = report.effective;
-    summary.bundle = {
-      status: bundle.status_bucket, ready: bundle.bundle_ready, release: bundle.release_version,
-      manifest: bundle.manifest_exists, checked: bundle.checked,
-      missing: bundle.missing_required.length, drifted: bundle.drifted.length, skipped: bundle.drifted_skipped.length,
-    };
-    summary.modules = {
-      total: s.total, installed: s.installed_count, used: s.used_count,
-      attention: modules.filter(m => m.gap).map(m => m.id),
-    };
-    if (report.effective.currentInstall) {
-      summary.currentInstall = report.effective.currentInstall;
-    }
-    if (report.effective.historical) {
-      summary.historical = report.effective.historical;
-    }
-  }
-  if (summary.overall_status !== 'ok' || summary.bundle?.ready === false || summary.modules?.attention.length) {
-    summary.hint = '去掉 --short，加 --pretty 查看具体缺口。安装前用 -DryRun 预览。';
-  }
-  return summary;
-}
-
-function badge(status) {
-  if (status === 'critical') return '🔴 需立即处理';
-  if (status === 'warn') return '🟡 建议优化';
-  if (status === 'not_installed' || status === 'skipped') return '⚪ 未安装/跳过';
-  return '🟢 正常';
-}
-
-export function formatPrettyReport(rep) {
-  const lines = [];
-  lines.push(`=== Antigravity 只读自检报告 (${badge(rep.overall_status)}) ===`);
-  lines.push(`工作区: ${rep.workspace}`);
-  lines.push('');
-  lines.push(`1. 双线版本检查 (${badge(rep.versions.status)})`);
-  lines.push(
-    `   - 桌面端 App: ${rep.versions.app.version || '未找到'} (基线 >= ${rep.versions.app.baseline}) -> ${badge(rep.versions.app.status)}`
-  );
-  if (rep.versions.app.stale_processes?.length) {
-    lines.push(`   - 疑似旧进程: ${rep.versions.app.stale_processes.join(', ')}`);
-  }
-  lines.push(
-    `   - agy CLI: ${rep.versions.cli.version || '未安装'} (基线 >= ${rep.versions.cli.baseline}) -> ${badge(rep.versions.cli.status)}`
-  );
-  lines.push('');
-  lines.push(`2. 规则文件 24 KB 截断预警 (${badge(rep.rules.status)})`);
-  if (rep.rules.files.length === 0) {
-    lines.push('   - 未发现 GEMINI.md / AGENTS.md');
-  } else {
-    for (const f of rep.rules.files) {
-      lines.push(`   - ${f.path}: ${f.kb} KB (${f.bytes} bytes) -> ${badge(f.status)}`);
-    }
-  }
-  lines.push('');
-  lines.push(`3. Skills / MCP / Hooks 体检 (${badge(rep.ecosystem.status)})`);
-  lines.push(`   - 用户 SKILL.md 总数: ${rep.ecosystem.skills_count}`);
-  lines.push(`   - 已装插件 (${rep.ecosystem.installed_plugins.length}): ${rep.ecosystem.installed_plugins.join(', ') || '无'}`);
-  lines.push(`   - MCP Servers (${rep.ecosystem.mcp_servers.length}): ${rep.ecosystem.mcp_servers.join(', ') || '无'}`);
-  if (rep.ecosystem.wildcard_hooks.length) {
-    for (const h of rep.ecosystem.wildcard_hooks) {
-      lines.push(`   - 通配热路径钩子告警: ${h.event}[${h.matcher}] @ ${h.file}`);
-    }
-  } else {
-    lines.push('   - 未检测到 * 通配 PreToolUse/PostToolUse 热路径钩子');
-  }
-  lines.push('');
-  lines.push(`4. 后台任务大日志扫描 (>${rep.task_logs.threshold_mb} MB) (${badge(rep.task_logs.status)})`);
-  lines.push(`   - task-*.log 总数: ${rep.task_logs.total_task_logs}, 合计 ${rep.task_logs.total_mb} MB`);
-  if (rep.task_logs.large_logs.length) {
-    for (const l of rep.task_logs.large_logs) {
-      lines.push(`   - ${l.mb} MB (${l.conv_id}): ${l.path}`);
-    }
-  } else {
-    lines.push(`   - 无超过 ${rep.task_logs.threshold_mb} MB 的大日志文件`);
-  }
-  if (rep.channels) {
-    lines.push('');
-    lines.push(`5. 核心通道与插件就绪检查 (${badge(rep.channels.status)})`);
-    const mb = rep.channels.mailbox_notify;
-    if (!mb.installed) {
-      lines.push('   - mailbox-notify: 未安装');
-    } else {
-      lines.push(
-        `   - mailbox-notify: 上游=${mb.upstream_ok ? '正常' : '缺失'}, smartDigest=${mb.smart_digest === null ? '默认(关)' : mb.smart_digest}, 日志=${mb.log_kb} KB${mb.recent_error ? `, 近期告警=${mb.recent_error}` : ''}`
-      );
-    }
-    const dt = rep.channels.desktop_relay;
-    lines.push(
-      `   - 桌面接力: AGY_DESKTOP_ROOT=${dt.root_configured ? (dt.root_valid ? '有效' : '无效') : '未配置'}${dt.global_relay_warning ? '（告警: 全局 AGY_DESKTOP_UI=relay 会劫持 --backend auto）' : ''}`
-    );
-    const gm = rep.channels.gemlatch_mcp;
-    lines.push(
-      `   - gemlatch MCP: ${gm.registered ? (gm.script_exists ? '已注册' : '路径失效') : gm.skill_installed ? '未注册（可用 install.ps1 -RegisterGemlatchMcp 注册）' : '未安装'}`
-    );
-  }
-  if (rep.effective) {
-    const ef = rep.effective;
-    const s = ef.summary;
-    const stateLabel = (st) => ({
-      used: '已使用',
-      idle_no_eligible_tasks: '就绪(近N天无适用任务)',
-      pending_verification: '待本机验证',
-      missing_rule: '缺规则',
-      needs_attention: '待修复',
-      not_installed: '未安装',
-    }[st] || st);
-    const mark = (v) => (v ? '✓' : '·');
-    lines.push('');
-    lines.push(`6. 功能实际生效核验 L1~L5（近 ${ef.window_days} 天，扫描 ${ef.active_sessions_scanned}/${ef.active_sessions_total} 活跃会话）`);
-    lines.push(
-      `   - 汇总: 总计=${s.total}, 已安装=${s.installed_count}, 已配置=${s.configured_count}, 已加载=${s.loaded_count}, 已验证=${s.verified_count}, 已使用=${s.used_count}, 缺规则=${s.missing_rule_count}, 待修复=${s.needs_attention_count}, 未安装=${s.not_installed_count}, 漂移=${s.drift_count || 0}, 套件就绪=${s.bundle_ready === true ? '是' : s.bundle_ready === false ? '否' : '未知'}(${s.release_version || '未知'}), 排除模拟单=${s.synthetic_jobs_excluded || 0}`
-    );
-    const drift = ef.install_drift;
-    if (drift?.manifest_exists && !drift.bundle_ready) {
-      for (const [label, files] of [
-        ['缺失', drift.missing_required], ['保留本地修改', drift.drifted_skipped],
-        ['差异或无法比对', drift.drifted.map(d => d.file)],
-      ]) {
-        if (files.length) lines.push(`   - ${label} ${files.length} 项：${files.slice(0, 3).join('、')}${files.length > 3 ? ' 等' : ''}`);
-      }
-      lines.push('   - 先在仓库运行 .\\install.ps1 -DryRun 核对安装目标和差异，保留本地修改后再修复。');
-    }
-    if (ef.desktop_compliance) {
-      const dc = ef.desktop_compliance;
-      lines.push(
-        `   - Desktop 四维状态: 目录就绪=${dc.dir_ready}, 环境配置=${dc.env_configured}, 挂载授权=${dc.mount_authorized}, 队列激活=${dc.queue_armed}`
-      );
-    }
-    for (const m of ef.modules) {
-      const lv = m.levels;
-      const flags = `L1${mark(lv.l1_installed)} L2${mark(lv.l2_configured)} L3${mark(lv.l3_loaded)} L4${mark(lv.l4_verified)} L5${mark(lv.l5_used)}`;
-      const hashTxt = m.hash_match === true ? '哈希一致' : m.hash_match === false ? '哈希不一致' : '无对照';
-      const usedTxt = m.recent_calls > 0
-        ? `近${ef.window_days}天=${m.recent_calls}${m.last_used_at ? ` (${m.last_used_at.slice(0, 10)})` : ''}`
-        : `近${ef.window_days}天=0`;
-      lines.push(`   - [${m.highest_level}] ${m.name} | ${flags} | ${stateLabel(m.usage_state)} | ${hashTxt} | ${usedTxt}`);
-      if (m.gap) lines.push(`       缺口: ${m.gap}`);
-    }
-  }
-  return lines.join('\n');
 }
 
 function parseArgs(argv) {
@@ -1550,10 +1444,18 @@ function parseArgs(argv) {
     else if (a === '--work-db' && i + 1 < argv.length) opts.workDb = argv[++i];
     else if (a === '--target-root' && i + 1 < argv.length) opts.targetRoot = argv[++i];
     else if (a === '--repo-root' && i + 1 < argv.length) opts.repoRoot = argv[++i];
-    else if (a === '--days' && i + 1 < argv.length) opts.days = Number(argv[++i]);
+    else if (a === '--days' && i + 1 < argv.length) {
+      const d = Number(argv[++i]);
+      if (!Number.isSafeInteger(d) || d < 1 || d > 3650) throw new Error('--days 须为 1–3650 的整数');
+      opts.days = d;
+    }
     else if (a === '--workspace' && i + 1 < argv.length) opts.workspace = argv[++i];
     else if (a === '--gemini-home' && i + 1 < argv.length) opts.geminiHome = argv[++i];
-    else if (a === '--log-mb' && i + 1 < argv.length) opts.logMb = Number(argv[++i]);
+    else if (a === '--log-mb' && i + 1 < argv.length) {
+      const mb = Number(argv[++i]);
+      if (!Number.isFinite(mb) || mb <= 0 || mb > 10240) throw new Error('--log-mb 须为 >0 的数值');
+      opts.logMb = mb;
+    }
     else throw new Error(`未知参数: ${a}`);
   }
   return opts;

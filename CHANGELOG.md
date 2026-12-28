@@ -1,5 +1,34 @@
 # 更新日志
 
+## v2.0.1 (2026-12-28)
+
+- **统一任务身份、范围隔离、租约与并发保护（`scripts/work/scope.mjs`、`tasks.mjs`、`continuity.mjs`）**：
+  - 所有 CLI 任务读写与恢复入口（`start`/`branch`/`pause-branch`/`update`/`pause`/`finish`/`resume`/`preview`/`reconcile`/`list`/`inspect`/`handoff`/`export`）强制核验 `--workspace`、`workspace_key`、`is_git`、`git_branch`、`rootStamp`、`git_head` 与 `revision`，拦截跨项目误写、跨分支误恢复、HEAD 前进后静默修改与矛盾 `workspaceKey`。
+  - 租约冲突检查统一覆盖 `update`/`resume`/`finish`/`branch`/`pause-branch`（含父任务状态回写）；`branchTask` 全程纳入 `BEGIN IMMEDIATE` 事务；`updateTask` 与 `pauseAndBranchTask` 更新游标时自动继承原 `rootStamp`，避免降级为缺根戳旧记录。
+  - 修复 `start`/`branch`/`pause-branch`/`finish` 幂等 `operationId` 漏传或不一致 `opScopeKey` 导致的重试误报 `OPERATION_CONFLICT`。
+  - `scope.mjs` 新增真实日历日期校验 `isValidCalendarDate`（拒绝如 `2026-02-31`），并为普通 `.git` 目录增加安全 `.git/HEAD` 松散引用快路径（对 worktree、bare、符号链接、`.git` 内部目录、reftable 与 `GIT_*` 环境变量自动回退 `git rev-parse`）。
+  - `continuity.mjs` 统一复用 `resolveTrustedScope`、`assessResumeIdentity`、`isValidCalendarDate` 与 `observationCache`，修复 `NEEDS_SELECTION` 固定截断前 5 项，补齐 `offset`/`limit`/`more`/`nextOffset` 分页。
+  - 保持旧 JS API 兼容性：未传 `opts.strictScope` 的内部调用方若目录不存在仅在无矛盾 `workspaceKey` 时跳过磁盘验证，且允许合法的跨项目子任务回传父任务（仍强校验子任务租约与修订号）。
+- **数据安全、原子清空、一致备份与失效重放保护（`scripts/work/tasks.mjs`、`maintenance.mjs`、`continuity.mjs`、`tests/v2-upgrade-rollback.ps1`）**：
+  - `task clear` 严格模式强制要求显式 `--db <路径> --confirm-clear-all --backup-confirmed`；清空前先执行 `VACUUM INTO` 一致性备份与 `PRAGMA integrity_check`，失败立即中止不删数据；全部删除与 `meta` `checkpoint:%` 失效标记收拢在单一 `BEGIN IMMEDIATE ... COMMIT` 事务内，异常自动全额回滚。
+  - `purgeApply` 在同一事务内同步写入失效标记；`continuity.mjs` 重放校验 `invalidated` 及任务存在性，拦截清理/清空后的幽灵重放并返回 `OPERATION_INVALIDATED`。
+  - 停用无范围旧 JS `purge` 直删分支（未显式传入 `legacyAllowCrossProject` 一律返回 `SCOPE_REQUIRED`）。
+  - 加固 `tests/v2-upgrade-rollback.ps1`：`-WorkRoot` 仅作父目录，拒绝符号链接/重解析点，仅创建并清理带 `.agy-test-owner` 归属令牌的随机子目录，回退后逐字节核对全部原受管文件 SHA-256。
+- **安装完整性、唯一版本源与生效证据真实接入（`scripts/core/required-files.json`、`scripts/core/digest.mjs`、`install.ps1`、`scripts/health/`、`scripts/agy-health.mjs`）**：
+  - 新增 `scripts/core/required-files.json` 作为预演、安装与体检共用的必装文件清单（`core` 41 项、`gemlatch` 11 项）；移除 `readKitVersion()` 与 `Get-KitVersionMeta` 的静默版本回退，缺件或损坏直接失败中止。
+  - `install.ps1` 在 DryRun 与复制前校验源码必装文件，回退元数据 `rollback-meta.json` 落盘后再执行安装副本 `--help` 冒烟，最后才写入安装清单。
+  - `adoption.mjs` 忽略自报 `paired: true` 并严格执行 `[updatedAt, now]` 同窗配对；新增只读 `extractBatchAdoptionEvents` 从 `trace_events` 提取同批次生产配对事件。
+  - `manifest.mjs` 整合 `summarizeBatchAdoption` 与 `getExpectedRelease()`，缺件严格标记 `status: 'missing_files'` 与 `evidenceComplete: false`，无配对事件时标记 `installed_unobserved`。
+  - 抽出 `scripts/health/format.mjs`（`summarizeHealthAudit` / `formatPrettyReport`），降低 `agy-health.mjs` 体积并保持原有导出兼容；严格校验 `--days` 与 `--log-mb`。
+- **静默通知跨源去重与生产链路收口（`plugins/mailbox-notify/`、`plugins/quality-gate/`、`gemlatch-web/desktop-relay.mjs`、`scripts/work/snapshot.mjs`、`scripts/agy-map.mjs`、`scripts/agy-regress.mjs`）**：
+  - `notice-policy.mjs` 新增进程内同步 `inFlightKeys` 原子占位与持久化 `createSqliteNoticeStore`（跨进程原子 `claim` / 过期租约 / `acknowledge` / `release`），并正式接入 `digest.mjs`、`worker.mjs` 与 `quality-gate/scripts/hook.mjs`（可选跨源去重，无同装时平滑降级，不再污染 `nudgedRunIds` 计数）。
+  - `gemlatch-web/desktop-relay.mjs` 的 `peekDesktopRelayJob` 正式接入 `./relay/meta.mjs`（`resolveJobMetaPath`、`readRelayJsonSafe`、`buildReadOnlyUnitSummary`）。
+  - `scripts/work/snapshot.mjs` 批量加载 `task_evidence` 与 `task_job_refs` 消除 N+1 查询，并在 `--short --verify` 模式下保留 `verification` 摘要与缓存统计；`scripts/work/evidence.mjs` 暴露观测统计 `.stats`。
+  - `scripts/cli/args.mjs` 与 `scripts/agy-work.mjs` 补齐严格参数校验（仅 `short`/`stdin` 允许无值紧跟位置参数，其余布尔开关拒绝非法值如 `--activate maybe`），拒绝位置参数与 `--stdin` 冲突。
+  - `scripts/agy-map.mjs --brief` 复用 `probeGitContext` 区分 `non_git_confirmed`/`no_commits`/`git_unavailable`/`permission_denied`。
+  - `scripts/agy-regress.mjs` 合并去重为单条 `node --test ...` 命令，补齐 `health-and-evidence → v2-contracts` 与 `work-and-index → evolution-and-control-center` 漏选路由。
+  - 消除 `skills/agy-workflow/SKILL.md` 查进度（`snapshot inbox --short`）与明确续作（`task pickup --short`）触发冲突；新增 `tests/v201-regressions.mjs` 与 `docs/v2/acceptance-v2.0.1.md`。
+
 ## v2.0.0 (2026-12-28)
 
 - **统一版本源与安装清单 v3（`scripts/core/version.json`、`install.ps1`）**：
