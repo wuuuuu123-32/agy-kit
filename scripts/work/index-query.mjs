@@ -94,8 +94,8 @@ const ROLLUP_SQL = `
   )`;
 
 /**
- * 固定两条只读 SQL 聚合查询：先全范围聚合作业，再排序分页。
- * 无逐任务查库、无文件哈希、无外部网络访问。
+ * 固定只读 SQL 聚合作业；在分组、计数、排序与分页之前严格核对每条记录的目录根戳与游标完整性。
+ * 无法确认归属的记录（ROOT_CHANGED / 缺 rootStamp / 损坏 cursor_json）仅计数，绝不展示标题、编号、文件或下一步。
  * 若传入 maxBytes 且超出 UTF-8 预算，按完整记录裁剪并用实际页长重算 viewId，保证 select/翻页不跳项。
  */
 export function overview(db, scope, { offset = 0, limit = 5, redact = redactText, maxBytes = 0 } = {}) {
@@ -108,14 +108,45 @@ export function overview(db, scope, { offset = 0, limit = 5, redact = redactText
   );
 
   const counts = Object.fromEntries(OVERVIEW_LABELS.map((k) => [k, 0]));
-  for (const r of db.prepare(ROLLUP_SQL + ' SELECT priority,count(*) n FROM ranked GROUP BY priority').all(...args)) {
-    counts[OVERVIEW_LABELS[r.priority]] = r.n;
+  const unverified = { rootChanged: 0, legacyMissingRoot: 0, invalidCursor: 0, total: 0 };
+
+  const allRows = db.prepare(ROLLUP_SQL + `
+    SELECT r.*, t.title, t.cursor_json FROM ranked r JOIN tasks t ON t.task_id=r.task_id
+    ORDER BY r.priority, r.updated_at DESC, r.task_id`).all(...args);
+
+  const verifiedRows = [];
+  for (const r of allRows) {
+    let cursor = null;
+    let status = 'ok';
+    if (r.cursor_json !== null && r.cursor_json !== undefined && r.cursor_json !== '') {
+      try {
+        cursor = JSON.parse(r.cursor_json);
+        if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor)) {
+          status = 'invalidCursor';
+        }
+      } catch {
+        status = 'invalidCursor';
+      }
+    }
+    if (status === 'ok') {
+      const stamp = cursor?.rootStamp;
+      if (typeof stamp !== 'string' || !stamp) {
+        status = 'legacyMissingRoot';
+      } else if (!scope.rootStamp || stamp !== scope.rootStamp) {
+        status = 'rootChanged';
+      }
+    }
+    if (status !== 'ok') {
+      unverified[status] += 1;
+      unverified.total += 1;
+      counts.review += 1;
+      continue;
+    }
+    counts[OVERVIEW_LABELS[r.priority]] += 1;
+    verifiedRows.push(r);
   }
 
-  const rows = db.prepare(ROLLUP_SQL + `
-    SELECT r.*, t.title FROM ranked r JOIN tasks t ON t.task_id=r.task_id
-    ORDER BY r.priority, r.updated_at DESC, r.task_id LIMIT ? OFFSET ?`).all(...args, limit, offset);
-
+  const rows = verifiedRows.slice(offset, offset + limit);
   const rawItems = rows.map((r, i) => {
     const selectable =
       isSafeTaskId(r.task_id) &&
@@ -148,13 +179,14 @@ export function overview(db, scope, { offset = 0, limit = 5, redact = redactText
   });
 
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const visibleTotal = verifiedRows.length;
   let items = rawItems;
   let effectiveLimit = limit;
   let trimmed = false;
 
   if (Number.isSafeInteger(maxBytes) && maxBytes >= 512) {
     while (items.length > 1) {
-      const candidateViewId = digest([args, scope.rootStamp, scope.gitHead, offset, items.length, items]);
+      const candidateViewId = digest([args, scope.rootStamp, scope.gitHead, offset, items.length, items, unverified]);
       const probe = {
         basis: 'recorded_only',
         filesChecked: false,
@@ -162,7 +194,7 @@ export function overview(db, scope, { offset = 0, limit = 5, redact = redactText
         total,
         offset,
         limit: items.length,
-        more: offset + items.length < total,
+        more: offset + items.length < visibleTotal,
         viewId: candidateViewId,
         counts,
         items,
@@ -176,7 +208,7 @@ export function overview(db, scope, { offset = 0, limit = 5, redact = redactText
     }
   }
 
-  const viewId = digest([args, scope.rootStamp, scope.gitHead, offset, effectiveLimit, items]);
+  const viewId = digest([args, scope.rootStamp, scope.gitHead, offset, effectiveLimit, items, unverified]);
   const out = {
     viewId,
     offset,
@@ -184,11 +216,15 @@ export function overview(db, scope, { offset = 0, limit = 5, redact = redactText
     items,
     counts,
     total,
-    more: offset + items.length < total,
+    more: offset + items.length < visibleTotal,
     basis: 'recorded_only',
     filesChecked: false,
     externalChecked: false,
   };
+  if (unverified.total > 0) {
+    out.unverifiedSummary = { ...unverified, state: 'unknown' };
+    out.reviewHint = `有 ${unverified.total} 条记录因目录根变更、缺根戳或游标损坏未展示标题，请先核对目录与历史迁移`;
+  }
   if (trimmed) {
     out.requestedLimit = limit;
     out.trimmedByBudget = true;

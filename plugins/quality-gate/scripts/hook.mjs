@@ -204,7 +204,7 @@ export function evaluateStopPayload(payload, deps = {}) {
 
   const mode = deps.mode || process.env.AGY_QUALITY_GATE_MODE || 'enforce';
   if (mode === 'observe') return {};
-  // 与 mailbox-notify/notice-policy 共享跨源故障归一键（若同装或传入 noticeStore 则跨源去重）
+  // 与 mailbox-notify/notice-policy 共享归一键；同步门禁在 markMany 前原子占位，成功后持令牌确认，失败立即释放避免无界续轮或死锁。
   const noticeKey = makeGateNoticeKey(
     convId,
     missingRequired.length || unresolvedFailures.length ? 'blocked' : 'warning',
@@ -212,18 +212,37 @@ export function evaluateStopPayload(payload, deps = {}) {
     toMarkNudged.join('|'),
     deps.buildNoticeKey,
   );
-  if (deps.noticeStore?.acknowledged?.has?.(noticeKey)) return {};
+  const now = deps.now ?? Date.now();
+  let claimToken = null;
+  let claimed = false;
+  if (typeof deps.noticeStore?.claim === 'function') {
+    let claimRes;
+    try { claimRes = deps.noticeStore.claim(noticeKey, 'quality-gate:stop', now); }
+    catch { claimRes = null; }
+    if (claimRes && !claimRes.ok) return {};
+    if (claimRes?.ok) {
+      claimed = true;
+      claimToken = claimRes.token || null;
+    }
+  } else if (deps.noticeStore?.acknowledged?.has?.(noticeKey)) {
+    return {};
+  }
 
   if (deps.markMany) {
     try { deps.markMany(convId, toMarkNudged, { receiptDir: deps.receiptDir }); }
-    catch { return {}; } // 无法持久化去重时，不启动无界续轮
+    catch {
+      if (claimed && typeof deps.noticeStore?.release === 'function') {
+        try { deps.noticeStore.release(noticeKey, claimToken); } catch {}
+      }
+      return {}; // 无法持久化去重时，不启动无界续轮
+    }
   } else if (deps.markNudged) {
     for (const k of toMarkNudged) {
       try { deps.markNudged(convId, k, { receiptDir: deps.receiptDir }); } catch {}
     }
   }
   if (typeof deps.noticeStore?.acknowledge === 'function') {
-    try { deps.noticeStore.acknowledge(noticeKey, 'quality-gate:stop'); } catch {}
+    try { deps.noticeStore.acknowledge(noticeKey, 'quality-gate:stop', now, claimToken); } catch {}
   }
 
   return {

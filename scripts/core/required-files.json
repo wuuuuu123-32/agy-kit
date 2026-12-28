@@ -1,5 +1,21 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
+  "profiles": {
+    "core": [
+      "token-guard"
+    ],
+    "full": [
+      "cover-pipeline",
+      "desktop-control",
+      "mailbox-notify",
+      "open-artifacts",
+      "personal-memory",
+      "personal-skills",
+      "quality-gate",
+      "tandem-codex",
+      "token-guard"
+    ]
+  },
   "core": [
     "scripts/agy-work.mjs",
     "scripts/agy-health.mjs",
@@ -55,5 +71,76 @@
     "skills/gemlatch-web/scripts/relay-scan.mjs",
     "skills/gemlatch-web/scripts/relay-account.mjs",
     "skills/gemlatch-web/scripts/run-gemlatch.ps1"
-  ]
+  ],
+  "plugins": {
+    "mailbox-notify": [
+      "plugins/mailbox-notify/plugin.json",
+      "plugins/mailbox-notify/hooks.json",
+      "plugins/mailbox-notify/scripts/hook.mjs",
+      "plugins/mailbox-notify/scripts/turn.mjs",
+      "plugins/mailbox-notify/scripts/worker.mjs",
+      "plugins/mailbox-notify/scripts/digest.mjs",
+      "plugins/mailbox-notify/scripts/notice-policy.mjs"
+    ],
+    "quality-gate": [
+      "plugins/quality-gate/plugin.json",
+      "plugins/quality-gate/hooks.json",
+      "plugins/quality-gate/scripts/hook.mjs"
+    ],
+    "token-guard": [
+      "plugins/token-guard/plugin.json",
+      "plugins/token-guard/hooks.json",
+      "plugins/token-guard/scripts/hook.mjs"
+    ],
+    "desktop-control": [
+      "plugins/desktop-control/plugin.json",
+      "plugins/desktop-control/scripts/mcp-server.mjs",
+      "plugins/desktop-control/scripts/helper-client.mjs",
+      "plugins/desktop-control/scripts/win32-helper.ps1",
+      "plugins/mcp-frames.mjs"
+    ],
+    "personal-memory": [
+      "plugins/personal-memory/plugin.json",
+      "plugins/personal-memory/scripts/mcp-server.mjs",
+      "plugins/personal-memory/scripts/memory-core.mjs",
+      "plugins/mcp-frames.mjs"
+    ],
+    "personal-skills": [
+      "plugins/personal-skills/plugin.json",
+      "plugins/personal-skills/sync-skills.mjs"
+    ],
+    "open-artifacts": [
+      "plugins/open-artifacts/plugin.json",
+      "plugins/open-artifacts/hooks.json",
+      "plugins/open-artifacts/scripts/mcp-server.mjs",
+      "plugins/open-artifacts/scripts/tasks.mjs",
+      "plugins/open-artifacts/scripts/track-hook.mjs",
+      "plugins/open-artifacts/ui/app.html",
+      "plugins/mcp-frames.mjs"
+    ],
+    "tandem-codex": [
+      "plugins/tandem-codex/plugin.json",
+      "plugins/tandem-codex/scripts/mcp-server.mjs",
+      "plugins/tandem-codex/scripts/bridge/build-info.mjs",
+      "plugins/tandem-codex/scripts/bridge/constants.mjs",
+      "plugins/tandem-codex/scripts/bridge/crypto.mjs",
+      "plugins/tandem-codex/scripts/bridge/errors.mjs",
+      "plugins/tandem-codex/scripts/bridge/evidence.mjs",
+      "plugins/tandem-codex/scripts/bridge/jobs.mjs",
+      "plugins/tandem-codex/scripts/bridge/policy.mjs",
+      "plugins/tandem-codex/scripts/bridge/quota.mjs",
+      "plugins/tandem-codex/scripts/bridge/routing.mjs",
+      "plugins/tandem-codex/scripts/bridge/rpc.mjs",
+      "plugins/tandem-codex/scripts/bridge/runtime.mjs",
+      "plugins/tandem-codex/scripts/bridge/store.mjs",
+      "plugins/tandem-codex/scripts/bridge/tools.mjs",
+      "plugins/tandem-codex/scripts/bridge/worker.mjs",
+      "plugins/mcp-frames.mjs"
+    ],
+    "cover-pipeline": [
+      "plugins/cover-pipeline/plugin.json",
+      "plugins/cover-pipeline/scripts/mcp-server.mjs",
+      "plugins/mcp-frames.mjs"
+    ]
+  }
 }

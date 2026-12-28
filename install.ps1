@@ -268,6 +268,15 @@ function Get-KitVersionMeta([string]$RepoRootDir) {
     }
 }
 
+function Test-SafeManagedRelPath([string]$RelKey) {
+    if (-not $RelKey -or $RelKey -notmatch '^(scripts|skills|plugins)/') { return $false }
+    if ($RelKey -match '[\\:\x00-\x1f]') { return $false }
+    foreach ($seg in ($RelKey -split '/')) {
+        if (-not $seg -or $seg -eq '.' -or $seg -eq '..') { return $false }
+    }
+    return $true
+}
+
 function Get-RequiredFilesSpec([string]$RepoRootDir) {
     $specFile = Join-Path $RepoRootDir "scripts\core\required-files.json"
     if (-not (Test-Path -LiteralPath $specFile -PathType Leaf)) {
@@ -280,13 +289,71 @@ function Get-RequiredFilesSpec([string]$RepoRootDir) {
     }
     $coreList = @($parsed.core | Where-Object { $_ -and [string]$_ })
     $glList = @($parsed.gemlatch | Where-Object { $_ -and [string]$_ })
+    $pluginMap = @{}
+    if ($parsed.plugins) {
+        foreach ($prop in $parsed.plugins.PSObject.Properties) {
+            $pluginMap[$prop.Name] = @($prop.Value | Where-Object { $_ -and [string]$_ })
+            foreach ($pr in $pluginMap[$prop.Name]) {
+                if (-not (Test-SafeManagedRelPath ([string]$pr))) {
+                    throw "Invalid managed path in required-files.json plugins.$($prop.Name): $pr"
+                }
+            }
+        }
+    }
+    foreach ($cr in @($coreList + $glList)) {
+        if (-not (Test-SafeManagedRelPath ([string]$cr))) {
+            throw "Invalid managed path in required-files.json: $cr"
+        }
+    }
+    $profileMap = @{}
+    if ($parsed.profiles) {
+        foreach ($prop in $parsed.profiles.PSObject.Properties) {
+            $profileMap[$prop.Name] = @($prop.Value | Where-Object { $_ -and [string]$_ })
+        }
+    }
     if ($coreList.Count -eq 0) {
         throw "Empty core required list in $specFile"
     }
     return @{
         core = $coreList
         gemlatch = $glList
+        plugins = $pluginMap
+        profiles = $profileMap
     }
+}
+
+function Resolve-SelectedPlugins([string]$RepoRootDir, [string[]]$RequestedPlugins, [string]$ProfileName, [bool]$SkipPluginsFlag, [bool]$SkipMailboxFlag, [hashtable]$RequiredSpec) {
+    $resolved = New-Object System.Collections.Generic.List[string]
+    if ($SkipPluginsFlag) { return ,@() }
+    $pluginsSrc = Join-Path $RepoRootDir "plugins"
+    $selected = if ($RequestedPlugins.Count -gt 0) {
+        $RequestedPlugins -split ","
+    } elseif ($RequiredSpec.profiles -and $RequiredSpec.profiles.ContainsKey($ProfileName)) {
+        @($RequiredSpec.profiles[$ProfileName])
+    } elseif ($ProfileName -eq "core") {
+        @("token-guard")
+    } elseif ($RequiredSpec.plugins -and $RequiredSpec.plugins.Count -gt 0) {
+        @($RequiredSpec.plugins.Keys | Sort-Object)
+    } else {
+        throw "Missing profile '$ProfileName' plugin specification in required-files.json"
+    }
+    $missingPluginDirs = New-Object System.Collections.Generic.List[string]
+    foreach ($req in $selected) {
+        $name = ([string]$req).Trim()
+        if (-not $name) { continue }
+        if ($resolved.Contains($name)) { continue }
+        if ($SkipMailboxFlag -and $name -eq "mailbox-notify") { continue }
+        $pluginDir = Join-Path $pluginsSrc $name
+        if (-not (Test-Path -LiteralPath $pluginDir -PathType Container)) {
+            $missingPluginDirs.Add($name)
+            continue
+        }
+        $resolved.Add($name)
+    }
+    if ($missingPluginDirs.Count -gt 0) {
+        throw ("Source integrity check failed: missing required plugin directory(s): " + ($missingPluginDirs -join ', '))
+    }
+    return ,@($resolved)
 }
 
 function Resolve-RepoSourcePath([string]$RepoRootDir, [string]$RelKey) {
@@ -316,7 +383,7 @@ function Get-ComponentBuildId([string]$Prefix, [string]$ReleaseVersion, [hashtab
     }
 }
 
-function Save-InstallManifest([string]$ManifestPath, [hashtable]$FilesMap, [string]$ReleaseVersion, [int]$ManifestSchemaVersion = 3, [bool]$InstallReady = $true, [string[]]$DriftedSkippedList = @(), [string]$LastBackupDir = "", [string]$InstallId = "") {
+function Save-InstallManifest([string]$ManifestPath, [hashtable]$FilesMap, [string]$ReleaseVersion, [int]$ManifestSchemaVersion = 3, [bool]$InstallReady = $true, [string[]]$DriftedSkippedList = @(), [string]$LastBackupDir = "", [string]$InstallId = "", [string[]]$SelectedPluginsList = @()) {
     $sorted = [ordered]@{}
     foreach ($k in ($FilesMap.Keys | Sort-Object)) {
         $sorted[$k] = [string]$FilesMap[$k]
@@ -332,6 +399,7 @@ function Save-InstallManifest([string]$ManifestPath, [hashtable]$FilesMap, [stri
     $payload = [ordered]@{
         schema_version   = $ManifestSchemaVersion
         gemlatch_managed = (-not $SkipGemlatch -or $FilesMap.ContainsKey("skills/gemlatch-web/SKILL.md"))
+        selected_plugins = @($SelectedPluginsList)
         release_version  = $ReleaseVersion
         install_id       = $InstallId
         build_ids        = $buildIds
@@ -348,10 +416,19 @@ $kitMeta = Get-KitVersionMeta $repoRoot
 $releaseVersion = $kitMeta.version
 $manifestSchemaVersion = $kitMeta.manifestSchemaVersion
 $requiredSpec = Get-RequiredFilesSpec $repoRoot
+$selectedPluginsResolved = Resolve-SelectedPlugins -RepoRootDir $repoRoot -RequestedPlugins $Plugins -ProfileName $Profile -SkipPluginsFlag ([bool]$SkipPlugins) -SkipMailboxFlag ([bool]$SkipMailboxNotify) -RequiredSpec $requiredSpec
 $expectedSourceRels = New-Object System.Collections.Generic.List[string]
-foreach ($rk in $requiredSpec.core) { $expectedSourceRels.Add([string]$rk) }
+$seenExpected = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+foreach ($rk in $requiredSpec.core) { if ($seenExpected.Add([string]$rk)) { $expectedSourceRels.Add([string]$rk) } }
 if (-not $SkipGemlatch) {
-    foreach ($rk in $requiredSpec.gemlatch) { $expectedSourceRels.Add([string]$rk) }
+    foreach ($rk in $requiredSpec.gemlatch) { if ($seenExpected.Add([string]$rk)) { $expectedSourceRels.Add([string]$rk) } }
+}
+foreach ($pName in $selectedPluginsResolved) {
+    if ($requiredSpec.plugins.ContainsKey($pName)) {
+        foreach ($rk in $requiredSpec.plugins[$pName]) {
+            if ($seenExpected.Add([string]$rk)) { $expectedSourceRels.Add([string]$rk) }
+        }
+    }
 }
 $missingSourceRels = New-Object System.Collections.Generic.List[string]
 foreach ($rk in $expectedSourceRels) {
@@ -572,19 +649,10 @@ foreach ($retiredRel in @("scripts/work/study.mjs", "scripts/work/case.mjs")) {
 $installedPlugins = @()
 if (-not $SkipPlugins) {
     $pluginsSrc = Join-Path $repoRoot "plugins"
-    $allPlugins = Get-ChildItem $pluginsSrc -Directory | ForEach-Object { $_.Name }
-    $selected = if ($Plugins.Count -gt 0) { $Plugins -split "," } elseif ($Profile -eq "core") { @("token-guard") } else { $allPlugins }
-
     $framesCopied = $false
-    foreach ($requested in $selected) {
-        $name = $requested.Trim()
+    foreach ($name in $selectedPluginsResolved) {
         if ($installedPlugins -contains $name) { continue }
-        if ($SkipMailboxNotify -and $name -eq "mailbox-notify") { continue }
         $src = Join-Path $pluginsSrc $name
-        if ($name -notin $allPlugins) {
-            Write-Warning "Unknown plugin: $name (skipped)"
-            continue
-        }
         if (-not $framesCopied -and (Test-Path -LiteralPath (Join-Path $src "scripts/mcp-server.mjs"))) {
             $framesCopied = $true
             Copy-ManagedFile -Src (Join-Path $pluginsSrc "mcp-frames.mjs") -Dst (Join-Path $pluginsDst "mcp-frames.mjs") -RelKey "plugins/mcp-frames.mjs"
@@ -729,6 +797,11 @@ if (Test-Path -LiteralPath $avSkillCheckDir -PathType Container) {
 }
 foreach ($pName in $installedPlugins) {
     $requiredChecks.Add((Join-Path $pluginsDst ($pName + "\plugin.json")))
+    if ($requiredSpec.plugins.ContainsKey($pName)) {
+        foreach ($rk in $requiredSpec.plugins[$pName]) {
+            $requiredChecks.Add((Join-Path $TargetRoot ($rk -replace '/', '\')))
+        }
+    }
 }
 if ($InstallGlobalRuleTemplate -or $SyncGlobalRules) {
     $requiredChecks.Add((Join-Path $TargetRoot "GEMINI.md"))
@@ -778,7 +851,7 @@ foreach ($se in $smokeEntries) {
     }
 }
 
-Save-InstallManifest -ManifestPath $manifestPath -FilesMap $manifestFiles -ReleaseVersion $releaseVersion -ManifestSchemaVersion $manifestSchemaVersion -InstallReady $installReady -DriftedSkippedList @($driftedSkipped) -LastBackupDir $savedBackupDir -InstallId $installBatchId
+Save-InstallManifest -ManifestPath $manifestPath -FilesMap $manifestFiles -ReleaseVersion $releaseVersion -ManifestSchemaVersion $manifestSchemaVersion -InstallReady $installReady -DriftedSkippedList @($driftedSkipped) -LastBackupDir $savedBackupDir -InstallId $installBatchId -SelectedPluginsList @($installedPlugins)
 if ($driftedSkipped.Count -gt 0) {
     Write-Host ("[drift] SUMMARY: skipped " + $driftedSkipped.Count + " drifted file(s): " + ($driftedSkipped -join ', ') + " | retained in place") -ForegroundColor Yellow
     Write-Host ("[install] NOT READY (mixed version): " + $driftedSkipped.Count + " drifted file(s) skipped") -ForegroundColor Yellow

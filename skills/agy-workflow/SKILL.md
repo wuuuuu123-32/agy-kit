@@ -20,8 +20,9 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 | “更新生效了吗 / 体检安装” | `node "$HOME/.gemini/config/scripts/agy-health.mjs" --effective --short`（详细看缺口去掉 `--short` 加 `--pretty`）。区分 `currentInstall`（当前安装批次配对证据）与 `historical`（历史活动），8 个功能项与 9 个插件分开计数。 |
 | “先看能不能继续，不要切换” | `task preview --stdin` 传 workspace、taskId。reconcile.unknown/missing/recheck 有值先补查，不自动覆盖。 |
 | “记录进度 / 开始追踪这个任务” | `$json \| node "$HOME/.gemini/config/scripts/agy-work.mjs" task start --stdin` |
-| “先暂停这个，帮我看另一个问题” | 优先 `task pause-branch --stdin` 单事务原子保存父任务位置/证据并创建子任务（支持跨项目插曲不复制父任务私有文件）且切换单会话焦点；后台已提交作业不会因暂停自动取消 |
-| “处理完了，继续原来的任务” | `task finish --stdin`（仅回传简短结论，不灌回调试日志）→ 再按文件摘要与在途作业对账恢复；旧 `blocked` 必须显式传 `unblockConfirmed: true` 方可解锁 |
+| “先暂停这个，帮我看另一个问题” | 优先 `task pause-branch --stdin` 单事务原子保存父任务位置/证据、建立 `return:v1:<childId>` 绑定（仅存键与指纹，不存绝对路径或标题）、创建子任务并切换单会话焦点；跨项目必须传绝对路径 `childWorkspace`；后台已提交作业不会因暂停自动取消 |
+| “这个插曲做完了” | 在子项目目录执行 `task finish --stdin`。跨项目子任务只关闭自身并保留子焦点，返回 `returnStatus: "PARENT_REVIEW_REQUIRED"`、`focus: null`、`parent: null`，绝不自动激活父项目或回传父内容 |
+| “回到刚才的原任务”（仅用户明确要求返回时） | 在主项目目录执行 `task return --stdin`，显式传入 `workspace`、`childWorkspace`、`parentTaskId`、`childTaskId`、`expectedRevision`、`childRevision`、`sessionKey` 与 `operationId`。两端身份、分支、HEAD、根戳、焦点及证据均未变才单事务恢复父任务、消费关系并切回焦点；否则保持只读仅返定位码 |
 | “以后更新说明带上我怎么用” | 先 `proposal classify --stdin` 判意图（纯解释/临时偏好/单次待复测/规则提案），确需长期变更时 `proposal create --stdin` 生成最小差异提案等待确认（拒绝后不再重复打扰；手改过基线拒绝覆盖） |
 | “新对话接着干” | 先用下方 task pickup（无唯一匹配时返回 `NEEDS_SELECTION` 让你选，绝不乱猜） |
 | “这个窗口用上新功能了吗？为什么没用上？” | `node "$HOME/.gemini/config/scripts/agy-health.mjs" --explain-task <id> --pretty`（只读、零生成；拿不到原连接必答 `unknown`） |
@@ -51,7 +52,7 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 - 同会话再次清点用 `--since <上次stamp>`，仍重新核对文件。未变化仍须处理原缺项，overflow 非零按需用 --detail 补读。
 - 续批用 pickup --short，有旧单加 --observeJobs（未知或冲突先查原单）。可在 checkpoint、pickup 和 claim 传同结构 plan，含 format、acceptance、permission 三个版本短码。变化先复核再用 reviewedRevision 更新，旧权限不授权新动作。
 - 比较多次交付用 bench/agy-pairs.mjs，按合格件分列用量，不估算额度。
-- agy-kit 开发用仓库内 `node scripts/agy-regress.mjs --run`，发布加 --release，长输出走 agy-run 留日志。
+- agy-kit 开发用仓库内 `node scripts/agy-regress.mjs --run`，日常双端去重可加 `--fast-dual`（pwsh 7 全量 + PS 5.1 仅宿主），正式发布加 `--release`（始终覆盖 `--fast-dual` 跑完整双 Shell），长输出走 agy-run 留日志。
 
 ## 状态和复验
 - 只问用法时仅解释。切换前保存关键相对路径和本次 SHA-256 到 evidence，位置放 cursor，约束放 constraints。新对话先限定 workspace，再比对实际文件。blocked 或 uncertain 不得直接继续写。

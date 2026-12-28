@@ -54,20 +54,27 @@ export function inbox(dir) {
         reasonCode: 'digest_batch_done',
         episode,
       };
-      const outcome = await deliverNoticeOnce(
-        event,
-        noticeStore,
-        () => deliver(batch.length, batch.map((r) => r.title || '')),
-        { observeOnly: options.observeOnly === true, now },
-      );
-      if (outcome.delivered) {
-        for (const { id } of batch) set.run('sent', id);
-        return batch.length;
+      try {
+        const outcome = await deliverNoticeOnce(
+          event,
+          noticeStore,
+          () => deliver(batch.length, batch.map((r) => r.title || '')),
+          { observeOnly: options.observeOnly === true, now },
+        );
+        if (outcome.delivered) {
+          for (const { id } of batch) set.run('sent', id);
+          return batch.length;
+        }
+        if (outcome.mode === 'observe_digest') {
+          for (const { id } of batch) set.run('pending', id);
+        }
+        return 0;
+      } catch (err) {
+        if (err?.deliverySent === false && err?.deliveryUnknown !== true) {
+          for (const { id } of batch) set.run('pending', id);
+        }
+        throw err;
       }
-      if (outcome.mode === 'observe_digest') {
-        for (const { id } of batch) set.run('pending', id);
-      }
-      return 0;
     },
     close() { db.close(); },
   };

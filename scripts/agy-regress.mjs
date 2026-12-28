@@ -33,7 +33,7 @@ const groups = [
       'tests/autonomous-verify.mjs',
       'tests/quality-gate.mjs',
     ],
-    args: ['--test', 'tests/autonomous-verify.mjs', 'tests/quality-gate.mjs'],
+    args: ['--test', 'tests/autonomous-verify.mjs', 'tests/quality-gate.mjs', 'tests/v202-notice.mjs'],
   },
   {
     name: 'agy-read',
@@ -76,6 +76,7 @@ const groups = [
       'tests/evolution-and-control-center.mjs',
       'tests/v2-contracts.mjs',
       'tests/v201-regressions.mjs',
+      'tests/v202-return.mjs',
     ],
   },
   {
@@ -85,6 +86,7 @@ const groups = [
       'scripts/health/adoption.mjs',
       'scripts/health/format.mjs',
       'scripts/health/manifest.mjs',
+      'scripts/page-qa.mjs',
       'tests/handoff-health.mjs',
       'tests/v190-step1.mjs',
     ],
@@ -94,6 +96,7 @@ const groups = [
       'tests/v190-step1.mjs',
       'tests/v2-contracts.mjs',
       'tests/v201-regressions.mjs',
+      'tests/v202-health.mjs',
     ],
   },
   {
@@ -125,8 +128,9 @@ const groups = [
       'plugins/mailbox-notify/scripts/digest.mjs',
       'plugins/mailbox-notify/scripts/worker.mjs',
       'plugins/mailbox-notify/scripts/hook.mjs',
+      'tests/v202-notice.mjs',
     ],
-    tests: ['tests/v2-contracts.mjs', 'tests/v201-regressions.mjs'],
+    tests: ['tests/v2-contracts.mjs', 'tests/v201-regressions.mjs', 'tests/quality-gate.mjs', 'tests/v202-notice.mjs'],
   },
   {
     name: 'docs-only',
@@ -164,8 +168,15 @@ const full = ['powershell.exe', 'pwsh.exe'].map((shell) => [
   shell, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'tests/check.ps1',
 ]);
 
-export function plan(files, release = false) {
+export function plan(files, release = false, { fastDual = false } = {}) {
   if (release) return { mode: 'full', reason: 'release', commands: full };
+  if (fastDual) {
+    return {
+      mode: 'fast-dual',
+      reason: 'explicit_development_check',
+      commands: [full[1], [...full[0], '-HostOnly']],
+    };
+  }
   if (!files || !files.length) return { mode: 'full', reason: 'no_delta', commands: full };
 
   const activeSet = new Set();
@@ -229,20 +240,21 @@ export function execute(selected, run = spawnSync) {
       windowsHide: true,
       stdio: 'inherit',
     });
-    if (r.status !== 0 && !exit) exit = r.status ?? 1;
+    const code = r?.error ? 127 : (r?.status === 0 ? 0 : (r?.status ?? 1));
+    if (code !== 0 && !exit) exit = code;
   }
   return exit;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const args = process.argv.slice(2);
-  const usage = 'agy-regress.mjs [--release] [--run]  默认仅输出计划，--run 执行，--release 强制双 Shell 全量回归。';
+  const usage = 'agy-regress.mjs [--fast-dual] [--release] [--run]  默认仅输出计划，--run 串行执行；--fast-dual 供日常开发去重（pwsh 7 全量 + PS 5.1 仅宿主），--release 始终强制双 Shell 全量回归。';
   if (args.includes('--help')) console.log(JSON.stringify({ usage }));
-  else if (args.some((a) => !['--run', '--release'].includes(a))) {
+  else if (args.some((a) => !['--run', '--release', '--fast-dual'].includes(a))) {
     console.error(usage);
     process.exitCode = 2;
   } else {
-    const selected = plan(changes(), args.includes('--release'));
+    const selected = plan(changes(), args.includes('--release'), { fastDual: args.includes('--fast-dual') });
     console.log(JSON.stringify(selected));
     if (args.includes('--run')) process.exitCode = execute(selected);
   }

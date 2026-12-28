@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {withReadOnlyWorkDb,withWorkDb} from './db.mjs';
-import {hydrateTask,upsertEvidence,upsertJobRefs} from './tasks.mjs';
+import {hydrateTask,upsertEvidence,upsertJobRefs,hasPendingReturnLinkAsParent} from './tasks.mjs';
 import {observeFile} from './evidence.mjs';
 import {redactText,envelope,isModuleEnabled} from './redact.mjs';
 
@@ -175,13 +175,18 @@ function mutate(db,x,ws,action,source){
   const op=x.operationId;
   check(id(op));
   const opKey='checkpoint:'+ws.workspaceKey+':'+hash(op);
-  const digest=hash(JSON.stringify([action,x,rootStamp,ws.gitBranch]));
+  const digest=hash(JSON.stringify([action,x,rootStamp,ws.gitBranch,ws.gitHead]));
   const old=meta(db,opKey);
   if(old){
     const prior=JSON.parse(old);
     if(prior.invalidated===true)return fail('OPERATION_INVALIDATED',{taskId:prior.taskId||null,reason:prior.reason||'task_removed'});
+    if(prior.rootStamp&&prior.rootStamp!==rootStamp)return fail('ROOT_CHANGED');
+    if(Object.hasOwn(prior,'gitBranch')&&prior.gitBranch!==ws.gitBranch)return fail('BRANCH_CHANGED');
+    if(Object.hasOwn(prior,'gitHead')&&prior.gitHead!==ws.gitHead)return fail('HEAD_CHANGED');
     if(prior.digest!==digest)return fail('OPERATION_CONFLICT');
-    if(prior.result?.taskId&&!scope(db,ws,prior.result.taskId))return fail('OPERATION_INVALIDATED',{taskId:prior.result.taskId,reason:'task_removed'});
+    const savedRow=prior.result?.taskId?scope(db,ws,prior.result.taskId):null;
+    if(prior.result?.taskId&&!savedRow)return fail('OPERATION_INVALIDATED',{taskId:prior.result.taskId,reason:'task_removed'});
+    if(savedRow&&!sameBranch(savedRow,ws))return fail('BRANCH_CHANGED');
     return ok({...prior.result,replayed:true});
   }
   const taskId=x.taskId||'T-'+randomUUID().slice(0,12);
@@ -192,8 +197,16 @@ function mutate(db,x,ws,action,source){
     if(!sameBranch(row,ws))return fail('BRANCH_CHANGED');
     if(Number(x.expectedRevision)!==row.revision)return fail('REVISION_CONFLICT');
     if(closed(row.state)||row.state==='blocked')return fail('NOT_ACTIVE');
+    if(hasPendingReturnLinkAsParent(db,row.task_id))return fail('RETURN_REVIEW_REQUIRED',{taskId:row.task_id});
   }
-  const saved=JSON.parse(row?.cursor_json||'{}')||{};
+  let saved={};
+  if(row?.cursor_json){
+    try{
+      const parsed=JSON.parse(row.cursor_json);
+      if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))return fail('INVALID_CURSOR');
+      saved=parsed;
+    }catch{return fail('INVALID_CURSOR');}
+  }
   const cursor=saved.rootStamp?saved:{};
   if(row&&!saved.rootStamp&&action==='checkpoint')check(x.adopt===true&&x.step,'LEGACY_REVIEW_REQUIRED');
   if(cursor.rootStamp&&cursor.rootStamp!==rootStamp)return fail('ROOT_CHANGED');
@@ -250,7 +263,7 @@ function mutate(db,x,ws,action,source){
       .run(JSON.stringify(cursor),now,ws.gitHead,ws.workspaceKey,taskId);
   check(Number(upd.changes)===1,'REVISION_CONFLICT');
   const result={taskId,revision:(row?.revision||0)+1,saved:true};
-  put(db,opKey,JSON.stringify({digest,result}));
+  put(db,opKey,JSON.stringify({digest,result,rootStamp,gitBranch:ws.gitBranch,gitHead:ws.gitHead}));
   return ok(result);
 }
 export function continuity(action,x,opts={}){

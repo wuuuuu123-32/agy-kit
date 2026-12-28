@@ -1,16 +1,16 @@
-# v1.9.6 / v2.0.0 → v2.0.1 迁移说明与回退操作
+# v1.9.6 / v2.0.x → v2.0.2 迁移说明与回退操作
 
 [返回首页](../../README.md) · [新版使用指南](../guides/quickstart-v2.md) · [v2.0.1 验收记录](acceptance-v2.0.1.md)
 
 ## 一、版本变化摘要
 
-- **唯一版本源与必装清单**：由 `scripts/core/version.json`（`v2.0.1` / `manifestSchemaVersion: 3`）和 `scripts/core/required-files.json` 统一提供，缺件或损坏直接报错中止（不再静默回退版本字面量）。
+- **唯一版本源与必装清单**：由 `scripts/core/version.json`（`v2.0.2` / `manifestSchemaVersion: 3`）和 `scripts/core/required-files.json` 统一提供，缺件或损坏直接报错中止（不再静默回退版本字面量）。
 - **数据库兼容**：保持 **SQLite schema v1**，无需破坏性迁移，v1.9.6 历史工作库可直接只读打开。
 - **安装清单升级（schema v3）**：保留 `updated_at`、`files`、`release_version`、`install_ready`、`drifted_skipped`、`last_backup`，新增每次真实安装刷新的 `install_id` 与组件级确定性 `build_ids`。
 
 ## 二、新旧命令对照
 
-| 场景 | v1.9.6 旧入口 | v2.0.1 推荐入口 | 兼容性 |
+| 场景 | v1.9.6 旧入口 | v2.0.2 推荐入口 | 兼容性 |
 |---|---|---|---|
 | 查待办总览 | `snapshot control-center --short` | `snapshot inbox --short --workspace <绝对路径>` | 旧命令保留兼容 |
 | 选第 N 项继续 | 手工抄 ID 再 `task pickup` | `snapshot select --stdin` | 新增 |
@@ -48,4 +48,4 @@ node scripts/agy-health.mjs --effective --short
 & .\install.ps1 -RollbackInstall -RollbackFrom "<本次备份目录>"
 ```
 
-**注意**：安装回退只还原受管程序文件、清单与已备份规则，不自动回退工作库（v2.0.1 / v2.0.0 与 v1.9.6 共用 schema v1）。
+**注意**：安装回退只还原受管程序文件、清单与已备份规则，不自动回退工作库（v2.0.2 / v2.0.1 / v2.0.0 与 v1.9.6 共用 schema v1）。

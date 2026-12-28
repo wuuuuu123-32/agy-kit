@@ -1,5 +1,21 @@
 # 更新日志
 
+## v2.0.2 (2026-12-29)
+
+- **收尾状态保护与返回关系防重开（`scripts/work/tasks.mjs`）**：
+  - `finishTask` 在写锁 `BEGIN IMMEDIATE` 内先复核完全相同请求的 `operationId` 幂等重放，再检查终态与未决插曲约束。
+  - 禁止新 `operationId` 重复 `finish` 改变已完成（`done`）或已取消（`cancelled`）任务的终态，统一拒绝返回 `NOT_ACTIVE` 且零写库；SQL `UPDATE` 增加 `AND state NOT IN ('done', 'cancelled')` 兜底。
+  - 禁止在父任务存在跨项目待返回关系或同项目未完成子任务时直接 `finish` 父任务（返回 `RETURN_REVIEW_REQUIRED`）。
+  - 跨项目返回关系仅允许从 `open` 状态迁移为 `child_done` / `child_cancelled`，禁止重新打开已 `consumed` / `abandoned` 或已失效的返回关系（返回 `REVIEW_REQUIRED`）。
+- **租约持有者暂停与插曲恢复（`scripts/work/tasks.mjs`）**：
+  - `pauseAndBranchTask` 在通过 `checkLeaseConflict` 校验且调用方确实为当前活动租约持有者时，于同一事务内安全清除父任务游标上的 `owner` 与 `until`（保留 `rootStamp` 等字段，返回 `releasedLease: true`），避免暂停后因 `RETURN_REVIEW_REQUIRED` / `OTHER_WRITER` 无法返回。
+  - 其他窗口或未提供 `owner` 调用 `pause-branch` 时仍返回 `OTHER_WRITER`，不影响他人租约。
+- **通知投递失败状态保护（`plugins/mailbox-notify/scripts/worker.mjs`）**：
+  - 将 `ntfy` 投递结果判定与 `smartDigest` 解耦：无论 `smartDigest` 为 `true` 还是 `false`，非 2xx（如 HTTP 500）或网络异常均记录日志并抛出 `deliveryUnknown = true` 错误，使 `notice_dedup` 锁定为 `review` 而不是误标为 `acked`，且后续同事件重试不再盲目重发。
+- **生产链路回归与验收（`tests/v202-*.mjs`、`scripts/work/`、`plugins/mailbox-notify/`、`plugins/quality-gate/`、`scripts/health/`）**：
+  - 合入 `feat/v2.0.2-helium` 全部核心加固（严格范围、跨项目显式 `return` / `abandon-return` / `rebind-return`、通知跨进程租约令牌与发送前意图持久化、生效证据配对、包完整性核验）。
+  - 在 `tests/v202-return.mjs` 与 `tests/v202-notice.mjs` 新增 `A5` 与 `B3` 回归用例，覆盖收尾终态保护、幂等重放、父有未决插曲禁结束、本人租约安全释放与 `smartDigest=false` 下 HTTP 500 锁定 `review`。
+
 ## v2.0.1 (2026-12-28)
 
 - **统一任务身份、范围隔离、租约与并发保护（`scripts/work/scope.mjs`、`tasks.mjs`、`continuity.mjs`）**：

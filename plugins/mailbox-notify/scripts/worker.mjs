@@ -100,7 +100,7 @@ function buildSubject(tag, rawSubject) {
   return `${prefix} ${encodeHeaderPart(rest)}`;
 }
 
-async function deliver(cfg, subject, text) {
+async function deliver(cfg, subject, text, ctx = null) {
   if (process.env.AGY_NOTIFY_DRYRUN === '1') {
     log(`DRYRUN subject="${subject}" text=${JSON.stringify(text)}`);
     return;
@@ -109,40 +109,61 @@ async function deliver(cfg, subject, text) {
   const upstreamDir = process.env.AGY_MAILBOX_NOTIFY_DIR || path.resolve(PLUGIN_ROOT, '..');
   const upstreamEntry = path.join(upstreamDir, 'index.js');
   if (!fs.existsSync(upstreamEntry)) {
-    throw new Error(`Missing dsh-mailbox-notify/index.js at ${upstreamEntry}. Set AGY_MAILBOX_NOTIFY_DIR to your dsh-mailbox-notify directory.`);
+    const err = new Error(`Missing dsh-mailbox-notify/index.js at ${upstreamEntry}. Set AGY_MAILBOX_NOTIFY_DIR to your dsh-mailbox-notify directory.`);
+    err.deliverySent = false;
+    throw err;
   }
   const dshMod = await import(pathToFileURL(upstreamEntry).href);
   const { sendMail, dropOldMails } = dshMod;
+  const runChannel = async (channelName, fn) => {
+    if (!ctx?.store || !ctx?.event || cfg.channel !== 'both') {
+      await fn();
+      return;
+    }
+    const chEvent = { ...ctx.event, episode: `${ctx.event.episode}:${channelName}` };
+    await deliverNoticeOnce(chEvent, ctx.store, fn, { observeOnly: cfg.observeOnly === true });
+  };
 
   if (cfg.channel === 'mail' || cfg.channel === 'both') {
-    if (cfg.cleanupOld) {
-      try {
-        const deleted = await dropOldMails(cfg);
-        log(`IMAP cleaned old mails: ${deleted}`);
-      } catch (e) {
-        log(`IMAP cleanup warning: ${e?.message || e}`);
+    await runChannel('mail', async () => {
+      if (cfg.cleanupOld) {
+        try {
+          const deleted = await dropOldMails(cfg);
+          log(`IMAP cleaned old mails: ${deleted}`);
+        } catch (e) {
+          log(`IMAP cleanup warning: ${e?.message || e}`);
+        }
       }
-    }
-    const mailCfg = { ...cfg.mail, mailTimeoutMs: cfg.mailTimeoutMs ?? cfg.timeoutMs ?? 15000 };
-    const encodedSubject = buildSubject(cfg.mailTag, subject);
-    await sendMail(mailCfg, encodedSubject, text);
-    log(`SMTP sent: ${subject}`);
+      const mailCfg = { ...cfg.mail, mailTimeoutMs: cfg.mailTimeoutMs ?? cfg.timeoutMs ?? 15000 };
+      const encodedSubject = buildSubject(cfg.mailTag, subject);
+      try {
+        await sendMail(mailCfg, encodedSubject, text);
+      } catch (e) {
+        if (e && typeof e === 'object' && e.deliverySent !== false) e.deliveryUnknown = true;
+        throw e;
+      }
+      log(`SMTP sent: ${subject}`);
+    });
   }
 
   if ((cfg.channel === 'ntfy' || cfg.channel === 'both') && cfg.ntfy?.topic) {
-    try {
-      const url = `${cfg.ntfy.server || 'https://ntfy.sh'}/${encodeURIComponent(cfg.ntfy.topic)}`;
-      const response=await fetch(url, {
-        method: 'POST',
-        headers: { Title: subject },
-        body: text,
-      });
-      if(!response.ok)throw Error('ntfy '+response.status);
-      log(`ntfy sent: ${subject}`);
-    } catch (e) {
-      if(cfg.smartDigest===true)throw Error('通知结果待复核');
-      log(`ntfy warning: ${e?.message || e}`);
-    }
+    await runChannel('ntfy', async () => {
+      try {
+        const url = `${cfg.ntfy.server || 'https://ntfy.sh'}/${encodeURIComponent(cfg.ntfy.topic)}`;
+        const response=await fetch(url, {
+          method: 'POST',
+          headers: { Title: subject },
+          body: text,
+        });
+        if(!response.ok)throw Error('ntfy '+response.status);
+        log(`ntfy sent: ${subject}`);
+      } catch (e) {
+        log(`ntfy warning: ${e?.message || e}`);
+        const reviewErr = Error('通知结果待复核');
+        reviewErr.deliveryUnknown = true;
+        throw reviewErr;
+      }
+    });
   }
 }
 
@@ -169,7 +190,7 @@ async function runSend(payloadPath) {
   };
   const store = createSqliteNoticeStore(STATE_DIR);
   try {
-    await deliverNoticeOnce(event, store, () => deliver(cfg, payload.subject, payload.text), {
+    await deliverNoticeOnce(event, store, () => deliver(cfg, payload.subject, payload.text, { store, event }), {
       observeOnly: cfg.observeOnly === true,
     });
   } finally {
@@ -215,7 +236,7 @@ async function runWait(stateFile, callId, timeoutMsStr) {
   };
   const store = createSqliteNoticeStore(STATE_DIR);
   try {
-    await deliverNoticeOnce(event, store, () => deliver(cfg, subject, lines.join('\n')), {
+    await deliverNoticeOnce(event, store, () => deliver(cfg, subject, lines.join('\n'), { store, event }), {
       observeOnly: cfg.observeOnly === true,
     });
   } finally {

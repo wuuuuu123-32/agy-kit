@@ -7,16 +7,16 @@ import { DatabaseSync } from 'node:sqlite';
 
 export const CURRENT_SCHEMA_VERSION = 1;
 
-export function resolveWorkDbPath(explicitPath = '') {
+export function resolveWorkDbPath(explicitPath = '', env = process.env) {
   if (explicitPath && String(explicitPath).trim()) {
     return path.resolve(String(explicitPath).trim());
   }
-  if (process.env.AGY_WORK_DB && process.env.AGY_WORK_DB.trim()) {
-    return path.resolve(process.env.AGY_WORK_DB.trim());
+  if (env.AGY_WORK_DB && env.AGY_WORK_DB.trim()) {
+    return path.resolve(env.AGY_WORK_DB.trim());
   }
-  const home = process.env.AGY_WORK_HOME && process.env.AGY_WORK_HOME.trim()
-    ? path.resolve(process.env.AGY_WORK_HOME.trim())
-    : path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'agy-kit', 'work');
+  const home = env.AGY_WORK_HOME && env.AGY_WORK_HOME.trim()
+    ? path.resolve(env.AGY_WORK_HOME.trim())
+    : path.join(env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'agy-kit', 'work');
   return path.join(home, 'state.sqlite');
 }
 
@@ -262,15 +262,13 @@ export function ensureWritableDb(db) {
   return { ok: true };
 }
 
-// 快照与复核查询专用。不要在这里初始化、升级、改变日志模式或清理数据。
-export function withReadOnlyWorkDb(dbPath, fn) {
+// 通用只读 SQLite 保护打开器：静止 WAL 使用 ?immutable=1 零旁文件；活跃 WAL 使用正常只读事务读取未 checkpoint 行。
+export function withReadOnlySqliteSafe(dbPath, fn, { requireSchemaVersion = null } = {}) {
   const file = resolveWorkDbPath(dbPath);
   try { fs.statSync(file); } catch (err) {
     if (err.code === 'ENOENT') return fn(null);
     throw err;
   }
-  // 普通只读连接也会给已关闭的 WAL 库创建 -wal/-shm。仅在确认静止时使用不可变读，
-  // 查询后再次检查文件身份及写入活动。活跃库须用正常读事务，不能忽略尚未合并的 WAL。
   const wal = file + '-wal', shm = file + '-shm', journal = file + '-journal';
   const stat = () => {
     const info = fs.statSync(file, { bigint: true });
@@ -285,9 +283,11 @@ export function withReadOnlyWorkDb(dbPath, fn) {
   const db = new DatabaseSync(source, { readOnly: true });
   try {
     db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;');
-    const version = db.prepare("SELECT value FROM meta WHERE key = 'schemaVersion'").get();
-    if (Number(version?.value) !== CURRENT_SCHEMA_VERSION) {
-      throw Object.assign(new Error('不兼容的工作库版本'), { code: 'SCHEMA_UNSUPPORTED' });
+    if (requireSchemaVersion !== null) {
+      const version = db.prepare("SELECT value FROM meta WHERE key = 'schemaVersion'").get();
+      if (Number(version?.value) !== requireSchemaVersion) {
+        throw Object.assign(new Error('不兼容的工作库版本'), { code: 'SCHEMA_UNSUPPORTED' });
+      }
     }
     const result = fn(db);
     if (idle && (before !== stat() || [wal, shm, journal].some(name => fs.existsSync(name)))) {
@@ -295,4 +295,9 @@ export function withReadOnlyWorkDb(dbPath, fn) {
     }
     return result;
   } finally { db.close(); }
+}
+
+// 快照与复核查询专用。不要在这里初始化、升级、改变日志模式或清理数据。
+export function withReadOnlyWorkDb(dbPath, fn) {
+  return withReadOnlySqliteSafe(dbPath, fn, { requireSchemaVersion: CURRENT_SCHEMA_VERSION });
 }

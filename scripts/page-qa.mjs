@@ -6,6 +6,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __pageQaFile = fileURLToPath(import.meta.url);
 
 const argv = process.argv.slice(2);
 const dir = argv[0];
@@ -92,6 +95,7 @@ let scanIdArg = '';
 let manifestPath = '';
 let allPending = false;
 let short = false;
+let auditTrace = process.env.AGY_ENABLE_LOCAL_AUDIT === '1';
 const targets = [];
 
 for (let i = 0; i < rest.length; i++) {
@@ -104,6 +108,8 @@ for (let i = 0; i < rest.length; i++) {
     scanIdArg = String(rest[++i]);
   } else if (a === '--short') {
     short = true;
+  } else if (a === '--audit-trace') {
+    auditTrace = true;
   } else if (a === '--manifest') {
     if(!rest[i+1]||rest[i+1].startsWith('--')||manifestPath){
       console.log(JSON.stringify({ok:false,reason:'invalid_manifest'}));process.exit(2);
@@ -303,19 +309,96 @@ if (cmd === 'scan') {
   process.exit(hasHardFail ? 2 : 0);
 }
 
+// 可选本地审计（默认关闭）：仅当运行于哈希与清单匹配的已安装副本时，成对记录 module_invoke / module_result。
+// 绝不记录文件路径、图片名、用户输入或正文；诊断失败绝不改变业务退出码。
+async function beginInstallAudit() {
+  if (!auditTrace) return null;
+  try {
+    const scriptsDir = path.dirname(__pageQaFile);
+    const configDir = path.resolve(scriptsDir, '..');
+    const manifestPathLocal = path.join(configDir, '.state', 'agy-install-manifest.json');
+    if (!fs.existsSync(manifestPathLocal)) return null;
+    const raw = fs.readFileSync(manifestPathLocal, 'utf8').replace(/^\uFEFF/, '');
+    const manifest = JSON.parse(raw);
+    if (!manifest || manifest.install_ready !== true || !manifest.install_id) return null;
+    const expectedHash = manifest.files?.['scripts/page-qa.mjs'];
+    const buildId = manifest.build_ids?.core_scripts;
+    if (!expectedHash || !buildId) return null;
+    const selfHash = createHash('sha256').update(fs.readFileSync(__pageQaFile)).digest('hex').toLowerCase();
+    if (selfHash !== String(expectedHash).toLowerCase()) return null;
+    const traceModPath = path.join(scriptsDir, 'work', 'trace.mjs');
+    if (!fs.existsSync(traceModPath)) return null;
+    const { logTraceEvent } = await import(pathToFileURL(traceModPath).href);
+    const isTest = process.env.AGY_AUDIT_PURPOSE === 'test';
+    const ctx = {
+      logTraceEvent,
+      installId: String(manifest.install_id),
+      buildId: String(buildId),
+      moduleId: 'page_qa',
+      callId: randomUUID(),
+      purpose: isTest ? 'test' : 'production',
+      synthetic: isTest,
+    };
+    ctx.logTraceEvent({
+      eventType: 'module_invoke',
+      buildId: ctx.buildId,
+      purpose: ctx.purpose,
+      dedupKey: `audit:${ctx.installId}:${ctx.callId}:invoke`,
+      meta: {
+        type: 'invoke',
+        moduleId: ctx.moduleId,
+        installId: ctx.installId,
+        buildId: ctx.buildId,
+        callId: ctx.callId,
+        synthetic: ctx.synthetic,
+        isHelp: false,
+      },
+    }, { internalAudit: true });
+    return ctx;
+  } catch {
+    return null;
+  }
+}
+
+function finishInstallAudit(ctx, success) {
+  if (!ctx) return;
+  try {
+    ctx.logTraceEvent({
+      eventType: 'module_result',
+      buildId: ctx.buildId,
+      purpose: ctx.purpose,
+      dedupKey: `audit:${ctx.installId}:${ctx.callId}:result`,
+      meta: {
+        type: 'result',
+        moduleId: ctx.moduleId,
+        installId: ctx.installId,
+        buildId: ctx.buildId,
+        callId: ctx.callId,
+        synthetic: ctx.synthetic,
+        isHelp: false,
+        success: success === true,
+      },
+    }, { internalAudit: true });
+  } catch {}
+}
+
 // cmd === 'approve'
+const auditCtx = await beginInstallAudit();
 if (!previous.scan_id) {
+  finishInstallAudit(auditCtx, false);
   console.log(JSON.stringify({ ok: false, reason: 'scan_required_before_approve' }));
   process.exit(1);
 }
 if ((expectedCount !== null && expectedCount !== names.length) || !previous.valid || !scanIdArg || scanIdArg !== previous.scan_id ||
     Object.keys(previous.pages).length !== names.length) {
+  finishInstallAudit(auditCtx, false);
   console.log(JSON.stringify({ ok: false, reason: 'stale_scan', expected_scan_id: previous.scan_id, got: scanIdArg }));
   process.exit(1);
 }
 
 for (const name of names) {
   if (previous.pages[name] !== pages[name]) {
+    finishInstallAudit(auditCtx, false);
     console.log(JSON.stringify({ ok: false, reason: 'stale_scan', changed_file: name }));
     process.exit(1);
   }
@@ -328,6 +411,7 @@ if (allPending) {
   }
 } else {
   if (!targets.length) {
+    finishInstallAudit(auditCtx, false);
     console.log(JSON.stringify({ ok: false, reason: 'missing_approve_targets' }));
     process.exit(1);
   }
@@ -341,6 +425,7 @@ if (allPending) {
       matched = names.find((n) => pages[n] === tok) || '';
     }
     if (!matched || previous.pages[matched] !== pages[matched]) {
+      finishInstallAudit(auditCtx, false);
       console.log(JSON.stringify({ ok: false, reason: 'stale_or_unknown_target', target: tok }));
       process.exit(1);
     }
@@ -350,6 +435,7 @@ if (allPending) {
 
 const blocked = suspectBlank.filter(it => approveNames.includes(it.file));
 if (blocked.length) {
+  finishInstallAudit(auditCtx, false);
   console.log(JSON.stringify({ ok: false, reason: 'suspect_blank', suspect_blank: short?pageRanges(blocked.map(it=>it.page)):blocked }));
   process.exit(1);
 }
@@ -370,6 +456,7 @@ writeCacheAtomic(cacheFile, {
   passed,
 });
 
+finishInstallAudit(auditCtx, true);
 emit({
   ok: true,
   scan_id: previous.scan_id,

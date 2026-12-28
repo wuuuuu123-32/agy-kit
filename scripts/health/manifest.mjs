@@ -95,19 +95,30 @@ export function buildInstallEvidenceSnapshot(configDir, historicalModules = [], 
       ready: effectiveReady,
       installId: m.installId,
       buildIds: m.buildIds,
-      buildId: m.buildIds?.core_scripts || null,
       updatedAt: Number.isFinite(updatedMs) ? Math.trunc(updatedMs) : NaN,
       now: options.now ?? Date.now(),
     },
     moduleIds,
     batchEvents,
   );
+  const releaseMatches = expected ? m.releaseVersion === expected.version : null;
+  const applicable = Math.max(0, moduleIds.length - (batchSummary.counts.unavailable || 0));
+  const excluded = batchSummary.counts.unavailable || 0;
+  const coverageTruncated = options.coverageTruncated === true;
   const status = !effectiveReady
     ? (fileMissing ? 'missing_files' : 'not_ready')
     : hasBatchId
       ? (batchSummary.counts.succeeded > 0 ? 'verified_batch' : 'installed_unobserved')
       : 'legacy_unverified';
-  const evidenceComplete = Boolean(hasBatchId && effectiveReady && batchEvents.length > 0 && batchSummary.counts.unverified === 0);
+  const evidenceComplete = Boolean(
+    hasBatchId &&
+    effectiveReady &&
+    releaseMatches !== false &&
+    !coverageTruncated &&
+    applicable > 0 &&
+    batchSummary.counts.succeeded === applicable &&
+    batchSummary.counts.unverified === 0,
+  );
   const recentAfterInstall = historicalModules.filter((mod) => {
     const t = mod.last_used_at ? Date.parse(mod.last_used_at) : NaN;
     return Number.isFinite(updatedMs) && Number.isFinite(t) && t >= updatedMs && mod.levels?.l5_used;
@@ -118,13 +129,19 @@ export function buildInstallEvidenceSnapshot(configDir, historicalModules = [], 
       installId: m.installId,
       release: m.releaseVersion,
       expectedRelease: expected?.version || null,
-      releaseMatches: expected ? m.releaseVersion === expected.version : null,
+      releaseMatches,
       updatedAt: m.updatedAt,
       bundleReady: effectiveReady,
       evidenceComplete,
+      coverageTruncated,
+      applicable,
+      excluded,
       succeeded: batchSummary.counts.succeeded,
       invoked: batchSummary.counts.invoked,
       loaded: batchSummary.counts.loaded,
+      installed: batchSummary.counts.installed,
+      unverified: batchSummary.counts.unverified,
+      unavailable: excluded,
       observedAfterInstall: recentAfterInstall,
       total: historicalModules.length,
     },

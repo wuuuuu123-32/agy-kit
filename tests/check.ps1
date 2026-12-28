@@ -1,4 +1,5 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param([switch]$HostOnly)
+$ErrorActionPreference = 'Stop'
 # Windows PowerShell 5.1 的重定向默认编码可能不匹配 Node UTF-8 输出。
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Set-Location (Split-Path $PSScriptRoot)
@@ -60,34 +61,62 @@ node tests/brief.mjs "$d/full/scripts/agy-brief.mjs"
 Assert-True ($LASTEXITCODE -eq 0) 'agy-brief failed'
 node tests/agy-map.mjs "$d/full/scripts/agy-map.mjs"
 Assert-True ($LASTEXITCODE -eq 0) 'agy-map failed'
+if (-not $HostOnly) {
 node --test tests/v181-enhancements.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v181 enhancements failed'
+}
+if (-not $HostOnly) {
 node --test tests/v190-step1.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v190 step1 tests failed'
+}
+if (-not $HostOnly) {
 node --test tests/v190-step2.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v190 step2 tests failed'
+}
+if (-not $HostOnly) {
 node --test tests/v190-step3.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v190 step3 tests failed'
+}
+if (-not $HostOnly) {
 node --test tests/v190-step4.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v190 step4 tests failed'
+}
+if (-not $HostOnly) {
 node --test tests/v190-step5.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v190 step5 tests failed'
+}
+if (-not $HostOnly) {
 node --test tests/v190-step6.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v190 step6 tests failed'
+}
+if (-not $HostOnly) {
 node --test tests/v191-community-and-core.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v191 community and core tests failed'
+}
+if (-not $HostOnly) {
 node --test tests/v192-reliability-and-recovery.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v192 reliability and recovery tests failed'
+}
+if (-not $HostOnly) {
 node --test tests/v193-batch-and-cleanup.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v193 batch and cleanup tests failed'
+}
+if (-not $HostOnly) {
 node --test tests/v1931-progress-and-mode.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v1931 progress and mode tests failed'
+}
+if (-not $HostOnly) {
 node --test tests/v1932-thinking-and-timeline.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v1932 thinking and timeline tests failed'
+}
+if (-not $HostOnly) {
 node --test tests/v194-desktop-relay.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'v194 desktop relay tests failed'
+}
+if (-not $HostOnly) {
 node --test tests/relay-watch.mjs tests/relay-host.mjs tests/relay-continue.mjs tests/relay-m1.mjs tests/relay-m2.mjs tests/relay-m3.mjs tests/relay-m4.mjs tests/relay-r2.mjs tests/relay-window.mjs tests/p0.mjs tests/relay-raw.mjs tests/course-check.mjs tests/p1-acceptance.mjs tests/p1-contracts.mjs
 Assert-True ($LASTEXITCODE -eq 0) 'relay watch failed'
+}
 'PASS install core/full + scripts + selected'
 
 & ./tests/install-maintenance.ps1 -Root "$d/maintenance"
@@ -277,42 +306,73 @@ $benchJson = $benchOut | ConvertFrom-Json
 Assert-True ($benchJson.ok -and $benchJson.idleAlertVerified) 'agy-hook-bench.cjs assertion failed'
 'PASS bench scripts (syntax + agy-hook-bench)'
 
+if (-not $HostOnly) {
 node --test tests/update.mjs
 if ($LASTEXITCODE) { throw 'update tests failed' }
+}
 
 node tests/swarm.mjs
 if ($LASTEXITCODE) { throw 'swarm manifest tests failed' }
 
+if (-not $HostOnly) {
 node --test tests/conv-titles.mjs
 if ($LASTEXITCODE) { throw 'conv-titles tests failed' }
+}
 
+if (-not $HostOnly) {
 node --test tests/handoff-health.mjs
 if ($LASTEXITCODE) { throw 'handoff-health tests failed' }
+}
 
 foreach ($script in 'dispatch-desktop.ps1','verify-office.ps1','isolated.ps1','run-background-batch.ps1') {
     $text = [IO.File]::ReadAllText((Join-Path $PWD "gemlatch-web/$script"))
     $null = [scriptblock]::Create($text)
 }
+if (-not $HostOnly) {
 node --test tests/desktop.mjs
 if ($LASTEXITCODE) { throw 'desktop tests failed' }
+}
 & ./tests/quiet-browser.ps1
 node tests/model-policy.mjs
 if ($LASTEXITCODE) { throw 'model policy tests failed' }
 
+if (-not $HostOnly) {
 node --test tests/codex-bridge.mjs
 if ($LASTEXITCODE) { throw 'codex-bridge tests failed' }
+}
 
+if (-not $HostOnly) {
 node --test tests/daily-cli.mjs tests/seven-upgrades.mjs tests/work-foundation.mjs tests/continuity.mjs
 if ($LASTEXITCODE) { throw 'seven-upgrades tests failed' }
+}
 
+if (-not $HostOnly) {
 node --test tests/memory-and-quota.mjs
 if ($LASTEXITCODE) { throw 'memory-and-quota tests failed' }
+}
 
+if (-not $HostOnly) {
 node --test tests/evolution-and-control-center.mjs
 if ($LASTEXITCODE) { throw 'evolution-and-control-center tests failed' }
+}
 
+if (-not $HostOnly) {
 node --test tests/autonomous-verify.mjs tests/quality-gate.mjs
 if ($LASTEXITCODE) { throw 'autonomous-verify / quality-gate tests failed' }
+}
 
+if (-not $HostOnly) {
 node --test tests/v2-contracts.mjs tests/v2-links.mjs tests/v201-regressions.mjs
 if ($LASTEXITCODE) { throw 'v2 contracts / links tests failed' }
+}
+# HELIUM_ADD_TESTS
+node --test tests/v202-return.mjs
+if ($LASTEXITCODE) { throw 'v202 failed' }
+node --test tests/v202-notice.mjs
+if ($LASTEXITCODE) { throw 'v202 failed' }
+node --test tests/v202-health.mjs
+if ($LASTEXITCODE) { throw 'v202 failed' }
+node --test tests/v202-package.mjs
+if ($LASTEXITCODE) { throw 'v202 failed' }
+node --test tests/v202-matrix.mjs
+if ($LASTEXITCODE) { throw 'v202 failed' }

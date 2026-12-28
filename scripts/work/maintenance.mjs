@@ -25,6 +25,19 @@ function queryPurgeAnalysis(db, scope, days, now) {
     WHERE t.workspace_key=? AND t.is_git=? AND t.git_branch IS ?
     ORDER BY t.task_id`).all(...args);
 
+  // 保护仍存在未消费跨项目返回关系（return:v1:*）的父/子任务
+  const protectedReturnIds = new Set();
+  const returnMetaRows = db.prepare("SELECT value FROM meta WHERE key LIKE 'return:v1:%'").all();
+  for (const mr of returnMetaRows) {
+    try {
+      const link = JSON.parse(mr.value || '{}');
+      if (link && !link.invalidated && link.state !== 'consumed') {
+        if (link.parentTaskId) protectedReturnIds.add(String(link.parentTaskId));
+        if (link.childTaskId) protectedReturnIds.add(String(link.childTaskId));
+      }
+    } catch {}
+  }
+
   const candidates = [];
   const skipped = {
     activeOrRecent: 0,
@@ -47,7 +60,7 @@ function queryPurgeAnalysis(db, scope, days, now) {
       skipped.activeOrRecent += 1;
       continue;
     }
-    if (row.parent_task_id !== null || row.has_children) {
+    if (row.parent_task_id !== null || row.has_children || protectedReturnIds.has(row.task_id)) {
       skipped.hasParentOrChild += 1;
       continue;
     }
@@ -203,6 +216,20 @@ export function purgeApply(
               JSON.stringify({ invalidated: true, reason: 'purged', taskId: parsed.result.taskId, at: now }),
               now,
               mr.key,
+            );
+          }
+        } catch {}
+      }
+      const linkRows = db.prepare("SELECT key, value FROM meta WHERE key LIKE 'return:v1:%'").all();
+      for (const lr of linkRows) {
+        try {
+          const parsed = JSON.parse(lr.value || '{}');
+          if ((parsed?.parentTaskId && deletedIds.has(parsed.parentTaskId)) ||
+              (parsed?.childTaskId && deletedIds.has(parsed.childTaskId))) {
+            markInvalid.run(
+              JSON.stringify({ ...parsed, invalidated: true, reason: 'purged', updatedAt: now }),
+              now,
+              lr.key,
             );
           }
         } catch {}

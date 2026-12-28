@@ -7,7 +7,8 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 function fileURLToPathSafe(u) { try { return fileURLToPath(u); } catch { return null; } }
 import { buildInstallEvidenceSnapshot, getExpectedRelease, readInstallManifestSafe } from './health/manifest.mjs';
-import { extractBatchAdoptionEvents } from './health/adoption.mjs';
+import { extractBatchAdoptionEventsDetailed } from './health/adoption.mjs';
+import { resolveWorkDbPath } from './work/db.mjs';
 import { summarizeHealthAudit, formatPrettyReport } from './health/format.mjs';
 export { summarizeHealthAudit, formatPrettyReport };
 
@@ -749,6 +750,7 @@ function scanInstallDrift(configDir, resolvedRepo) {
   // 从单源 scripts/core/required-files.json 读取必装清单，防清单缺项/漏装误报 ready
   let specRequiredCore = [];
   let specRequiredGemlatch = [];
+  let specRequiredPlugins = {};
   const reqCandidates = [
     resolvedRepo ? join(resolvedRepo, 'scripts', 'core', 'required-files.json') : null,
     join(configDir, 'scripts', 'core', 'required-files.json'),
@@ -759,12 +761,35 @@ function scanInstallDrift(configDir, resolvedRepo) {
     if (parsedReq && Array.isArray(parsedReq.core)) {
       specRequiredCore = parsedReq.core.filter((x) => typeof x === 'string' && x);
       specRequiredGemlatch = Array.isArray(parsedReq.gemlatch) ? parsedReq.gemlatch.filter((x) => typeof x === 'string' && x) : [];
+      specRequiredPlugins = (parsedReq.plugins && typeof parsedReq.plugins === 'object' && !Array.isArray(parsedReq.plugins))
+        ? parsedReq.plugins : {};
       break;
     }
   }
+  const selectedPlugins = new Set();
+  if (Array.isArray(manifest?.selected_plugins)) {
+    for (const p of manifest.selected_plugins) {
+      if (typeof p === 'string' && p.trim()) selectedPlugins.add(p.trim());
+    }
+  } else if (manifest?.files && typeof manifest.files === 'object') {
+    // 兼容旧清单：从已安装文件路径推断已选插件，确保删文件同时删清单条目仍可检出依赖缺口
+    for (const relKey of Object.keys(manifest.files)) {
+      const m = /^plugins\/([^/]+)\//.exec(relKey);
+      if (m && Object.hasOwn(specRequiredPlugins, m[1])) selectedPlugins.add(m[1]);
+    }
+  }
+  const pluginRequired = [];
+  for (const pName of selectedPlugins) {
+    const list = specRequiredPlugins[pName];
+    if (Array.isArray(list)) {
+      for (const rel of list) {
+        if (typeof rel === 'string' && rel) pluginRequired.push(rel);
+      }
+    }
+  }
   const baseRequired = specRequiredCore.length
-    ? [...new Set([...specRequiredCore, ...(manifest?.gemlatch_managed === false ? [] : [...requiredModules, ...specRequiredGemlatch])])]
-    : (manifest?.gemlatch_managed === false ? [] : requiredModules);
+    ? [...new Set([...specRequiredCore, ...(manifest?.gemlatch_managed === false ? [] : [...requiredModules, ...specRequiredGemlatch]), ...pluginRequired])]
+    : (manifest?.gemlatch_managed === false ? [] : [...requiredModules, ...pluginRequired]);
   const missingRequired = baseRequired.filter((rel) => !existsSync(join(configDir, rel)));
   if (!manifest?.files || typeof manifest.files !== 'object' ||
       Array.isArray(manifest.files) || !Object.keys(manifest.files).length) {
@@ -1390,12 +1415,12 @@ export function runHealthAudit({
     const configDir = join(absGeminiHome, 'config');
     const manifestInfo = readInstallManifestSafe(configDir);
     const updatedMs = manifestInfo.manifest?.updatedAt ? Date.parse(manifestInfo.manifest.updatedAt) : 0;
-    const workDbCandidate = env.AGY_WORK_DB || join(env.LOCALAPPDATA || join(os.homedir(), 'AppData', 'Local'), 'agy-kit', 'work', 'state.sqlite');
-    const batchEvents = manifestInfo.manifest?.installId
-      ? extractBatchAdoptionEvents(workDbCandidate, manifestInfo.manifest.installId, {
+    const workDbCandidate = resolveWorkDbPath(env.AGY_WORK_DB || '', env);
+    const batchExtract = manifestInfo.manifest?.installId
+      ? extractBatchAdoptionEventsDetailed(workDbCandidate, manifestInfo.manifest.installId, {
           updatedAt: Number.isFinite(updatedMs) ? Math.trunc(updatedMs) : 0,
         })
-      : [];
+      : { events: [], coverageTruncated: false, readable: true };
     const expected = (() => {
       try { return getExpectedRelease(); } catch { return null; }
     })();
@@ -1404,7 +1429,8 @@ export function runHealthAudit({
       missingCount: result.effective.install_drift.missing_required.length,
       driftedCount: result.effective.install_drift.drifted.length,
       moduleIds: result.effective.modules.map((m) => m.id),
-      events: batchEvents,
+      events: batchExtract.events,
+      coverageTruncated: batchExtract.coverageTruncated,
     });
     result.effective.currentInstall = ev.currentInstall;
     result.effective.historical = ev.historical;

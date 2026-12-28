@@ -18,6 +18,9 @@ export const TRACE_EVENT_TYPES = Object.freeze([
   'validated',
   'adopted',
   'discarded',
+  'module_loaded',
+  'module_invoke',
+  'module_result',
 ]);
 
 export const ROUTE_REASON_LABELS = Object.freeze({
@@ -65,6 +68,12 @@ export function logTraceEvent(input = {}, opts = {}) {
     const eventId = input.eventId ? String(input.eventId) : `ev-${randomUUID().slice(0, 10)}`;
     const dedupKey = input.dedupKey ? String(input.dedupKey) : null;
     const atUtc = input.atUtc ? String(input.atUtc) : new Date().toISOString();
+    const isModuleEvent = ['module_loaded', 'module_invoke', 'module_result'].includes(eventType);
+    const metaType = input.meta && typeof input.meta === 'object' ? input.meta.type : undefined;
+    const isCliUntrusted = opts.fromCli === true && (isModuleEvent || ['loaded', 'invoke', 'result'].includes(metaType));
+    const effectiveReasonCode = isCliUntrusted
+      ? 'external_log'
+      : (opts.internalAudit === true && isModuleEvent ? 'internal_module_audit' : (input.reasonCode ?? null));
     const row = {
       eventId,
       schemaVersion: 1,
@@ -77,7 +86,7 @@ export function logTraceEvent(input = {}, opts = {}) {
       eventType,
       atUtc,
       elapsedMs: Number.isFinite(input.elapsedMs) ? Math.round(input.elapsedMs) : null,
-      reasonCode: input.reasonCode ?? null,
+      reasonCode: effectiveReasonCode,
       requestedModel: input.requestedModel ?? null,
       reportedModel: input.reportedModel ?? null,
       effortEvidence: input.effortEvidence ?? null,

@@ -1,6 +1,7 @@
 // H1：读取本地任务快照。只暴露展示所需字段，不启动外部通道，不跑恢复或推广流程。
 import { parseJsonSafe, withReadOnlyWorkDb } from './db.mjs';
 import { createRequestObserver, scopedKey } from './evidence.mjs';
+import { resolveTrustedScope } from './scope.mjs';
 import { reconcileTask } from './reconcile.mjs';
 import { envelope, redactText } from './redact.mjs';
 import { readCodexBridgeReceipt, readDesktopRelayReceipt } from './adapters.mjs';
@@ -193,17 +194,38 @@ function collectExternalReceipts(db, rows, { bridgeDbPath, relayJobsDir, account
 export function showSnapshot(input = {}, opts = {}) {
   const scope = scopedKey(input);
   if (!scope) return envelope({ ok: false, code: 'WORKSPACE_MISMATCH' });
+  let trustedWs = null;
+  if (input.workspace && input.allBranches !== true) {
+    try {
+      const cand = resolveTrustedScope(input.workspace, input.workspaceKey || '', { requireVerified: false });
+      if (cand.probeStatus === 'git_ok' || cand.nonGitConfirmed) trustedWs = cand;
+    } catch (err) {
+      if (err?.code === 'WORKSPACE_MISMATCH') return envelope({ ok: false, code: 'WORKSPACE_MISMATCH' });
+    }
+  }
   const asOf = Date.now();
   const data = { asOf, scope: short(scope), tasks: [], sources: [], unknowns: [],
     summary: input.taskId ? '当前工作区未找到指定任务。' : '当前工作区暂无任务记录。' };
   try {
     return withReadOnlyWorkDb(opts.dbPath, db => {
       if (!db) return envelope({ data: { ...data, sources: [{ name: 'work', status: 'absent' }] } });
-      const rows = input.taskId
+      const rawRows = input.taskId
         ? db.prepare('SELECT * FROM tasks WHERE workspace_key=? AND task_id=?').all(scope, String(input.taskId))
         : db.prepare(`SELECT * FROM tasks WHERE workspace_key=? ORDER BY
             CASE WHEN state='blocked' THEN 0 WHEN state IN ('done','cancelled') THEN 2 ELSE 1 END,
             updated_at DESC LIMIT 51`).all(scope);
+      const rows = trustedWs
+        ? rawRows.filter((r) => {
+            if (Boolean(r.is_git) !== trustedWs.isGit || (r.git_branch || null) !== (trustedWs.gitBranch || null)) {
+              return false;
+            }
+            const cur = parseJsonSafe(r.cursor_json, null);
+            if (cur && typeof cur.rootStamp === 'string' && cur.rootStamp.length > 0 && cur.rootStamp !== trustedWs.rootStamp) {
+              return false;
+            }
+            return true;
+          })
+        : rawRows;
       data.sources.push({ name: 'work', status: 'local', observedAt: asOf });
       data.truncated = rows.length > 50;
       const slice = rows.slice(0, 50);

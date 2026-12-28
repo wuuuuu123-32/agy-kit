@@ -1,4 +1,4 @@
-# agy-kit v2.0.1 架构、错误码与数据字典
+# agy-kit v2.0.2 架构、错误码与数据字典
 
 [返回首页](../../README.md) · [新版使用指南](../guides/quickstart-v2.md) · [维护指南](../maintenance.md)
 
@@ -18,7 +18,7 @@ scripts/agy-*.mjs            CLI 入口、帮助、参数校验与兼容
   │    adoption.mjs          严格同窗配对 + trace_events 只读提取
   │    format.mjs            summarizeHealthAudit / formatPrettyReport
   └─ scripts/core/           纯函数、唯一版本源与必装清单
-       version.json          唯一版本源 (v2.0.1 / schema v1 / manifest v3)
+       version.json          唯一版本源 (v2.0.2 / schema v1 / manifest v3)
        required-files.json   预演/安装/体检共用的必装文件清单
        digest.mjs            sha256 / canonicalJson / escapeHtml / truncateUnicode
 plugins/mailbox-notify/      notice-policy.mjs 并发原子占位/SQLite 去重 + digest/worker 接入
@@ -54,7 +54,7 @@ gemlatch-web/                独立自包含目录
 ## 三、安装清单 schema v3 字段
 
 - `schema_version`: `3`
-- `release_version`: 来自 `scripts/core/version.json`（`v2.0.1`）
+- `release_version`: 来自 `scripts/core/version.json`（`v2.0.2`）
 - `install_id`: 每次真实安装刷新的批次 UUID
 - `build_ids`: 组件级确定性哈希（`core_scripts`、`work`、`health`、`gemlatch`、`plugins`、`workflow`）
 - `install_ready`: 是否零漂移跳过
