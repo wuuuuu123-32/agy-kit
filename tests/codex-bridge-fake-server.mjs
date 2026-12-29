@@ -239,6 +239,10 @@ rl.on('line', (line) => {
     return;
   }
 
+  if (method === 'thread/queue/list' && scenario.personalDelayMs) {
+    sendResult(id, { data: [] });
+    return;
+  }
   if (method === 'thread/turns/list') {
     const t = state.threads.get(params?.threadId);
     if (!t) {
@@ -481,18 +485,22 @@ rl.on('line', (line) => {
         th.turns.push({
           id: turnId,
           status: 'completed',
-          items: scenario.onlyCommentary
+          items: scenario.personalDelayMs ? [
+            { type: 'userMessage', id: 'u1', clientId: params.clientUserMessageId },
+            { type: 'agentMessage', id: 'f1', phase: 'final_answer', text: scenario.replyText },
+          ] : scenario.onlyCommentary
             ? [{ id: 'c1', type: 'agentMessage', phase: 'commentary', text: '分析中' }]
             : [{ id: 'f1', type: 'agentMessage', phase: scenario.omitPhase ? null : 'final_answer', text: scenario.replyText || '中文回复✅：方案建议已完成。' }],
         });
       }
 
+      if (scenario.dropPersonalNotification) return;
       sendRaw({
         jsonrpc: '2.0',
         method: 'turn/completed',
         params: { threadId, turn: { id: turnId, status: 'completed' } },
       });
-    }, 30);
+    }, scenario.personalDelayMs || 30);
     return;
   }
 
