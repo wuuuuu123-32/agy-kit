@@ -504,3 +504,15 @@ test('M6 受控原地合并（含 R1 手改/缺摘要/缺元数据/非受管内�
   assert.equal(unm.code, 'UNMANAGED_CONTENT_PRESENT');
   assert.match(fs.readFileSync(target, 'utf8'), new RegExp(manualLine));
 });
+
+test('跨块跳过整条超长记录，等待尾行换行后只消费下一条', t => {
+  const dir = makeTmp(t);
+  const log = path.join(dir, 'oversized.jsonl');
+  const scan = () => discoverMemoryCandidates({sources: [log]}, {proposalsDir: dir}).data;
+  fs.writeFileSync(log, 'x'.repeat(2 * 1024 * 1024) + '默认不要收录超长行的尾部');
+  assert.equal(scan().processedSources[0].oversizedLineSkipped, true);
+  assert.equal(scan().silent, true);
+  fs.appendFileSync(log, '\r\n以后必须保留正常记录\n');
+  assert.deepEqual(scan().candidates.map(c => c.text), ['以后必须保留正常记录']);
+  assert.equal(scan().silent, true);
+});

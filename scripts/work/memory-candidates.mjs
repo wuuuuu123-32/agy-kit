@@ -217,6 +217,7 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
       let hasRemaining = false;
       let pendingTail = false;
       let oversizedLineSkipped = false;
+      let discardUntilNewline = offset > 0 && prev?.discardUntilNewline === true;
       if (toRead > 0) {
         const cap = Math.min(toRead, READ_CAP);
         const buf = Buffer.allocUnsafe(cap);
@@ -225,7 +226,9 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
         // 仅消费到最后一个换行符，半行留待下次增量读取
         const lastNl = chunk.lastIndexOf(10);
         if (lastNl >= 0) {
-          const complete = chunk.subarray(0, lastNl + 1).toString('utf8');
+          const start = discardUntilNewline ? chunk.indexOf(10) + 1 : 0;
+          discardUntilNewline = false;
+          const complete = chunk.subarray(start, lastNl + 1).toString('utf8');
           for (const line of complete.split(/\r?\n/)) {
             for (const rec of extractLinesFromRecord(line)) {
               considerRecord(rec, sourceKey);
@@ -234,11 +237,13 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
           nextOffset = offset + lastNl + 1;
           hasRemaining = (st.size - nextOffset) > 0 && toRead > READ_CAP;
           pendingTail = nextOffset < st.size && !hasRemaining;
-        } else if (toRead > READ_CAP) {
+        } else if (discardUntilNewline || toRead > READ_CAP) {
           // 单行超过 2 MiB 上限：显式跳过本块避免永久原地重复
           oversizedLineSkipped = true;
+          discardUntilNewline = true;
           nextOffset = offset + bytesRead;
           hasRemaining = nextOffset < st.size;
+          pendingTail = !hasRemaining;
         } else {
           pendingTail = true;
         }
@@ -249,6 +254,7 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
         mtimeMs: st.mtimeMs,
         size: st.size,
         offset: nextOffset,
+        discardUntilNewline,
         hasRemaining,
         pendingTail,
         fingerprint: headFp,
