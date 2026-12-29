@@ -581,9 +581,9 @@ if (-not $DryRun) {
     }
 }
 
-$scriptFiles = @("diagnose.ps1", "agy-energy.ps1", "agy-resume.mjs", "agy-work.mjs", "agy-brief.mjs", "agy-run.ps1", "agy-map.mjs", "agy-read.mjs", "agy-health.mjs", "page-qa.mjs", "course-check.mjs", "HANDOFF.md", "conversation-title-core.mjs", "set-conv-title.mjs")
-$benchFiles = @("agy-pairs.mjs", "agy-delivery.mjs", "agy-dashboard.cjs", "agy-audit.cjs", "agy-speed.cjs", "agy-hook-bench.cjs")
-$gemlatchFiles = @("run-gemlatch.ps1", "run-background-batch.ps1", "run-swarm.ps1", "plan-swarm.mjs", "model-policy.mjs", "isolated.ps1", "quiet-browser.ps1", "web-auth.mjs", "web-circuit.mjs", "recover-chat.mjs", "batch-ledger.mjs", "batch-runner.mjs", "extract-core.mjs", "progress-state.mjs", "background-text.mjs", "desktop.mjs", "desktop-relay.mjs", "relay-journal.mjs", "relay-policy.mjs", "relay-scan.mjs", "relay-watch.mjs", "relay-host.mjs", "relay-account.mjs", "serve-host.ps1", "relay-win-uia.ps1", "relay-window-watch.ps1", "relay-window-audit.mjs", "relay-win-ui.mjs", "relay-cost.mjs", "relay-await-guard.mjs", "relay-delivery.mjs", "relay-brief.mjs", "relay-raw.mjs", "relay-ui.mjs", "relay-oneshot.mjs", "relay-t3.mjs", "diagnose-ttft.mjs", "verify-office.ps1", "dispatch-desktop.ps1", "handoff.mjs", "gemlatch-cli.mjs", "mcp-server.mjs", "extract-last-reply.mjs", "ensure-gemlatch.ps1", "start-gemlatch-proxy.ps1", "prepare-web.mjs", "cleanup-chat.mjs", "config.example.json", "README.md")
+$scriptFiles = @($requiredSpec.core | Where-Object { $_ -match '^scripts/[^/]+$' } | ForEach-Object { Split-Path -Leaf $_ })
+$benchFiles = @($requiredSpec.core | Where-Object { $_ -match '^scripts/bench/[^/]+$' } | ForEach-Object { Split-Path -Leaf $_ })
+$gemlatchFiles = @($requiredSpec.gemlatch | Where-Object { $_ -match '^skills/gemlatch-web/scripts/[^/]+$' } | ForEach-Object { Split-Path -Leaf $_ })
 
 foreach ($sf in $scriptFiles) {
     $srcScript = Join-Path $repoRoot ("scripts\" + $sf)
@@ -784,9 +784,6 @@ $requiredChecks = New-Object System.Collections.Generic.List[string]
 foreach ($rk in $requiredSpec.core) {
     $requiredChecks.Add((Join-Path $TargetRoot ($rk -replace '/', '\')))
 }
-foreach ($sf in $scriptFiles) {
-    $requiredChecks.Add((Join-Path $scriptsDst $sf))
-}
 $workSrcCheckDir = Join-Path $repoRoot "scripts\work"
 if (Test-Path -LiteralPath $workSrcCheckDir -PathType Container) {
     Get-ChildItem -LiteralPath $workSrcCheckDir -Filter "*.mjs" -File | Sort-Object Name | ForEach-Object {
@@ -801,16 +798,9 @@ foreach ($subDir in @("core", "cli", "health")) {
         }
     }
 }
-foreach ($bf in $benchFiles) {
-    $requiredChecks.Add((Join-Path $benchDst $bf))
-}
 if (-not $SkipGemlatch) {
     foreach ($rk in $requiredSpec.gemlatch) {
         $requiredChecks.Add((Join-Path $TargetRoot ($rk -replace '/', '\')))
-    }
-    $requiredChecks.Add((Join-Path $skillsDst "gemlatch-web\SKILL.md"))
-    foreach ($f in $gemlatchFiles) {
-        $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\scripts\" + $f)))
     }
     foreach ($glSub in @("cli", "relay")) {
         $glSubCheck = Join-Path $repoRoot ("gemlatch-web\" + $glSub)
@@ -819,16 +809,6 @@ if (-not $SkipGemlatch) {
                 $requiredChecks.Add((Join-Path $skillsDst ("gemlatch-web\scripts\$glSub\" + $_.Name)))
             }
         }
-    }
-}
-$wfSkillCheck = Join-Path $repoRoot "skills\agy-workflow\SKILL.md"
-if (Test-Path -LiteralPath $wfSkillCheck -PathType Leaf) {
-    $requiredChecks.Add((Join-Path $skillsDst "agy-workflow\SKILL.md"))
-}
-$avSkillCheckDir = Join-Path $repoRoot "skills\autonomous-verify-loop"
-if (Test-Path -LiteralPath $avSkillCheckDir -PathType Container) {
-    foreach ($avf in @("SKILL.md", "scripts\auto-verify.mjs", "scripts\receipts.mjs", "references\feature-maps.md", "references\human-boundary.md", "references\eval-playbook.md")) {
-        $requiredChecks.Add((Join-Path $skillsDst ("autonomous-verify-loop\" + $avf)))
     }
 }
 foreach ($pName in $installedPlugins) {

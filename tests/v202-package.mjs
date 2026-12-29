@@ -166,3 +166,27 @@ test('D2: 整目录缺失 mailbox-notify 或 plugins 时双端 full 安装写入
   ], { cwd: srcNoPlugins, encoding: 'utf8', windowsHide: true, timeout: 60000 });
   assert.equal(okNoPlug.status, 0, okNoPlug.stderr || okNoPlug.stdout);
 });
+
+test('预检覆盖基准脚本、验收 Skill 和可选接力依赖，缺件拒绝写入', t => {
+  const root = makeTmp(t);
+  const src = path.join(root, 'bundle');
+  const target = path.join(root, 'empty');
+  copyManagedSource(src);
+  const check = (...args) => spawnSync('pwsh.exe', [
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(src, 'install.ps1'),
+    '-TargetRoot', target, '-Profile', 'core', ...args,
+  ], { cwd: src, encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  for (const rel of ['scripts/bench/agy-pairs.mjs', 'skills/autonomous-verify-loop/scripts/receipts.mjs', 'gemlatch-web/relay-delivery.mjs']) {
+    const file = path.join(src, rel);
+    const original = fs.readFileSync(file);
+    fs.unlinkSync(file);
+    for (const args of [['-DryRun'], []]) {
+      const result = check(...args);
+      assert.notEqual(result.status, 0, rel);
+      assert.ok((result.stderr + result.stdout).includes(path.basename(rel)), result.stderr);
+      assert.equal(fs.existsSync(target), false);
+    }
+    if (rel.startsWith('gemlatch-web/')) assert.equal(check('-DryRun', '-SkipGemlatch').status, 0);
+    fs.writeFileSync(file, original);
+  }
+});
