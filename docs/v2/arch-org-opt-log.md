@@ -45,3 +45,7 @@ J 轮测得一次 effective 检查重复读清单 3 次，可能混用批次。�
 ## fix(cli): 为未知操作统一返回安全帮助并正确解析前置布尔值
 
 K 轮复现 proposal 等入口未知操作无提示、--short false 错认组名、constructor 帮助内部错误。集中在 CLI 输出补只读示例，保留错误码，限定帮助表自有键并按字面量插入路径。daily-cli 和 v2-contracts 三项帮助测试通过。
+
+## fix(cli): 区分内部交付书签与只读续作入口
+
+L 轮复现帮助给出的 task bookmark 实际返回 UNKNOWN_ACTION。书签只在 token-guard 校验主会话后写入。移除不可执行示例，帮助改指只读 pickup，未向 CLI 开放写入权限。真实帮助示例及 Stop 隔离用例两项通过。

@@ -206,11 +206,12 @@ export const WORK_GROUPS = Object.freeze({
         examples: ['node scripts/agy-work.mjs task export --workspace "$((Get-Location).Path)" --limit 20'],
       },
       bookmark: {
-        summary: '记录当前对话步骤书签。',
-        usage: 'node scripts/agy-work.mjs task bookmark --workspace <绝对路径> --conversationId <ID> --step <步骤>',
-        required: ['workspace', 'conversationId', 'step'],
-        optional: ['short', 'db'],
-        examples: ['node scripts/agy-work.mjs task bookmark --workspace "$((Get-Location).Path)" --conversationId conv-1 --step "M1验收"'],
+        summary: '内部交付书签由 token-guard 在主会话 Stop 时记录，CLI 仅提供说明。',
+        usage: 'node scripts/agy-work.mjs task bookmark --help',
+        required: [],
+        optional: [],
+        examples: ['node scripts/agy-work.mjs task pickup --workspace "$((Get-Location).Path)" --short'],
+        risk: '只读查看最近交付位置请使用 pickup。不要手动构造会话编号或写入书签。',
       },
       purge: {
         summary: '清理过期已完成任务；默认仅输出 planId 预览，加 --apply 才执行。',

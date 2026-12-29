@@ -265,6 +265,13 @@ test('M1 分层帮助、示例覆盖、前置旗标与无副作用错参恢复',
   assert.equal(run(cli, ['--short', 'false', 'task', 'pickup', '--help']).data.action, 'pickup');
   assert.equal(run(cli, ['constructor', '--help']).data.example, 'node scripts/agy-work.mjs --help');
   assert.equal(run(cli, ['task', 'constructor', '--help']).data.example, 'node scripts/agy-work.mjs task --help');
+  const bookmark = run(cli, ['task', 'bookmark', '--help']);
+  assert.match(bookmark.data.summary, /内部交付书签/);
+  assert.doesNotMatch(bookmark.data.examples[0], /--conversationId|task bookmark/);
+  const readMarker = tokenizeReturnedExample(bookmark.data.examples[0]);
+  assert.deepEqual(readMarker.slice(0, 2), ['task', 'pickup']);
+  assert.equal(run(cli, readMarker, '', 1).code, 'NO_HISTORY');
+
   const badPickup = run(cli, ['task', 'pickup', '--workspace'], '', 1);
   assert.equal(badPickup.code, 'INVALID_INPUT');
   assert.match(badPickup.data.example, /--workspace\s+"[^"]+"/);
