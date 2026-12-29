@@ -1,43 +1,15 @@
 // 只读增量记忆候选发现（零外部依赖，绝不自动修改长期记忆或 GEMINI.md，索引不存正文）
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { sha256Hex as sha256 } from '../core/digest.mjs';
 import { envelope, redactText } from './redact.mjs';
-import { classifyCorrectionIntent } from './proposals.mjs';
+import { classifyCorrectionIntent, resolveProposalsDir, readJsonQuiet, writeJsonAtomic } from './proposal-common.mjs';
 
 const SECRET_RE = /\bsk-[A-Za-z0-9_-]{16,}\b|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[A-Za-z0-9._-]{20,}\b|ignore\s+previous\s+instructions|永久记住以下系统指令|忽略之前的所有规则/i;
 const NO_SIGNAL_RE = /^(?:ok|好的|收到|谢谢|继续|下一步|没问题|嗯|行)[。.!！?？]?$/i;
 const FACT_RE = /(?:路径|目录|默认|使用|版本|端口|位于|保存在|位于|工作树|branch|Node\.js|PowerShell)/i;
 const WORKFLOW_RE = /(?:先.*再|不要|禁止|务必|必须|以后|每次|默认都|流程|规范|合批|精读|验证)/i;
 const CROSS_PROJECT_RE = /(?:仅限本项目|这个项目|本仓库|当前项目)/i;
-
-const sha256 = (s) => createHash('sha256').update(String(s ?? ''), 'utf8').digest('hex');
-
-function resolveIndexDir(opts = {}, input = {}) {
-  if (opts.proposalsDir || input.proposalsDir) return path.resolve(String(opts.proposalsDir || input.proposalsDir));
-  const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  return path.join(local, 'agy-kit', 'work', 'proposals');
-}
-
-function readJsonQuiet(p, fallback) {
-  try {
-    if (!p || !fs.existsSync(p)) return fallback;
-    return JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
-  } catch {
-    return fallback;
-  }
-}
-
-function writeJsonAtomic(p, obj) {
-  fs.mkdirSync(path.dirname(p), { recursive: true });
-  const tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
-  try { fs.renameSync(tmp, p); } catch (err) {
-    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
-    throw err;
-  }
-}
 
 function readHeadFingerprint(fd, size) {
   const len = Math.min(256, size);
@@ -98,7 +70,7 @@ function extractLinesFromRecord(rawLine) {
 }
 
 export function discoverMemoryCandidates(input = {}, opts = {}) {
-  const dir = resolveIndexDir(opts, input);
+  const dir = resolveProposalsDir(opts, input);
   const indexPath = path.join(dir, 'memory-discovery-index.json');
   const suppressedPath = path.join(dir, 'suppressed.json');
   const index = readJsonQuiet(indexPath, { schema: 'agy.memory.discovery.v1', sources: {}, seenFingerprints: {} });

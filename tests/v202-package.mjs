@@ -88,6 +88,8 @@ test('D: 完整安装可动态 import digest.mjs；删文件且删清单条目�
   ], { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true, timeout: 60000 });
   assert.equal(inst.status, 0, inst.stderr || inst.stdout);
 
+  const proposals = await import(pathToFileURL(path.join(cfgDir, 'scripts/work/proposals.mjs')).href);
+  assert.equal(proposals.classifyCorrectionIntent({text: '这次先别弹窗'}).data.action, 'set_temp_pref');
   // 动态 import 已安装 digest.mjs（不启动 worker 发送）
   const installedDigest = path.join(cfgDir, 'plugins', 'mailbox-notify', 'scripts', 'digest.mjs');
   const mod = await import(pathToFileURL(installedDigest).href + `?t=${Date.now()}`);

@@ -94,6 +94,7 @@ test('E: CLI --help 无副作用、未知参数退出 2、--fast-dual 默认只�
 test('Helium 入口按依赖选测，模板含同步与生效检查，发布仍跑双端', () => {
   for (const [source, required] of [
     ['scripts/work/memory-candidates.mjs', 'tests/memory-and-quota.mjs'],
+    ['scripts/work/proposal-common.mjs', 'tests/memory-and-quota.mjs'],
     ['scripts/work/proposals.mjs', 'tests/evolution-and-control-center.mjs'],
     ['scripts/cli/help.mjs', 'tests/daily-cli.mjs'],
     ['scripts/bench/agy-pairs.mjs', 'tests/p1-contracts.mjs'],

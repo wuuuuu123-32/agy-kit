@@ -48,7 +48,7 @@ const groups = [
   {
     name: 'memory-and-proposals',
     files: [
-      'scripts/work/memory-candidates.mjs', 'scripts/work/proposals.mjs',
+      'scripts/work/memory-candidates.mjs', 'scripts/work/proposals.mjs', 'scripts/work/proposal-common.mjs',
       'plugins/personal-memory/scripts/memory-core.mjs', 'tests/memory-and-quota.mjs',
     ],
     tests: ['tests/memory-and-quota.mjs', 'tests/evolution-and-control-center.mjs', 'tests/daily-cli.mjs'],
