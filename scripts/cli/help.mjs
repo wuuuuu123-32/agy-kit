@@ -16,7 +16,7 @@ function formatAbsWorkspace(cwd = process.cwd()) {
 
 function resolveExampleWorkspace(example, cwd) {
   if (typeof example !== 'string' || !example.includes(WS_PS_EXAMPLE)) return example;
-  return example.replaceAll(WS_PS_EXAMPLE, formatAbsWorkspace(cwd));
+  return example.replaceAll(WS_PS_EXAMPLE, () => formatAbsWorkspace(cwd));
 }
 
 export const WORK_GROUPS = Object.freeze({
@@ -443,7 +443,7 @@ export function getWorkHelp(group, action, cwd = process.cwd()) {
       hint: '用 <组> --help 或 <组> <操作> --help 查看具体参数与示例。用 --stdin 显式传入 JSON 对象；写入前请核对工作区、编号和修订号。',
     };
   }
-  const g = WORK_GROUPS[group];
+  const g = Object.hasOwn(WORK_GROUPS, group) ? WORK_GROUPS[group] : null;
   if (!g) {
     return {
       usage: ROOT_USAGE,
@@ -465,7 +465,7 @@ export function getWorkHelp(group, action, cwd = process.cwd()) {
       hint: `查看单个操作详情：node scripts/agy-work.mjs ${group} <操作> --help`,
     };
   }
-  const a = g.actions[action];
+  const a = Object.hasOwn(g.actions, action) ? g.actions[action] : null;
   if (!a) {
     return {
       group,
@@ -489,9 +489,9 @@ export function getWorkHelp(group, action, cwd = process.cwd()) {
 }
 
 export function getExampleForError(group, action, cwd = process.cwd()) {
-  const g = group && WORK_GROUPS[group];
+  const g = Object.hasOwn(WORK_GROUPS, group) ? WORK_GROUPS[group] : null;
   if (!g) return 'node scripts/agy-work.mjs --help';
-  const a = action && g.actions[action];
+  const a = Object.hasOwn(g.actions, action) ? g.actions[action] : null;
   if (a?.examples?.[0]) return resolveExampleWorkspace(a.examples[0], cwd);
   return `node scripts/agy-work.mjs ${group} --help`;
 }

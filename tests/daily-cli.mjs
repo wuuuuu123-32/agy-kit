@@ -258,6 +258,13 @@ test('M1 分层帮助、示例覆盖、前置旗标与无副作用错参恢复',
   assert.match(badAction.data.example, /task --help/);
   assert.equal(run(cli, tokenizeReturnedExample(badAction.data.example)).ok, true);
 
+  for (const group of ['prefs', 'review', 'proposal', 'trace', 'verify', 'snapshot']) {
+    const unknown = run(cli, [group, 'fakeoperation'], '', 1);
+    assert.equal(unknown.data.example, 'node scripts/agy-work.mjs ' + group + ' --help');
+  }
+  assert.equal(run(cli, ['--short', 'false', 'task', 'pickup', '--help']).data.action, 'pickup');
+  assert.equal(run(cli, ['constructor', '--help']).data.example, 'node scripts/agy-work.mjs --help');
+  assert.equal(run(cli, ['task', 'constructor', '--help']).data.example, 'node scripts/agy-work.mjs task --help');
   const badPickup = run(cli, ['task', 'pickup', '--workspace'], '', 1);
   assert.equal(badPickup.code, 'INVALID_INPUT');
   assert.match(badPickup.data.example, /--workspace\s+"[^"]+"/);

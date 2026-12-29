@@ -245,7 +245,9 @@ function extractHelpTarget(argv) {
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       const key = eq >= 0 ? a.slice(2, eq) : a.slice(2);
-      if (eq < 0 && VALUE_FLAGS.has(key) && argv[i + 1] && !argv[i + 1].startsWith('--')) i += 1;
+      const next = argv[i + 1];
+      if (eq < 0 && next && !next.startsWith('-') &&
+          (VALUE_FLAGS.has(key) || (BOOL_FLAGS.has(key) && ['true', 'false'].includes(next)))) i += 1;
       continue;
     }
     pos.push(a);
@@ -456,6 +458,11 @@ async function dispatch(argv) {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   dispatch(process.argv.slice(2))
     .then((res) => {
+      // 保留各模块原有错误码；未知命令仅引导至已登记的只读帮助。
+      if (['UNKNOWN_ACTION', 'UNKNOWN_GROUP'].includes(res.code) && !res.data?.example) {
+        const group = res.data?.module ?? res.data?.group;
+        res.data = { ...res.data, example: getExampleForError(group) };
+      }
       process.stdout.write(JSON.stringify(res) + '\n');
       if (!res.ok) process.exitCode = 1;
     })
