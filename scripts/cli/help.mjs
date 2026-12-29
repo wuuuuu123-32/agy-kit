@@ -1,6 +1,23 @@
+import path from 'node:path';
+
 // agy-work 分层帮助与错参恢复示例（零外部依赖、纯只读、无副作用）
 
 const ROOT_USAGE = 'agy-work.mjs <task|snapshot|review|verify|prefs|trace|proposal> <操作> [--stdin] [--db <路径>]';
+const WS_PS_EXAMPLE = '"$((Get-Location).Path)"';
+
+function formatAbsWorkspace(cwd = process.cwd()) {
+  const abs = path.resolve(cwd);
+  const normalized = process.platform === 'win32' ? abs.replaceAll('\\', '/') : abs;
+  if (/["$`\\]/.test(normalized)) {
+    return `'${normalized.replaceAll("'", "''")}'`;
+  }
+  return `"${normalized}"`;
+}
+
+function resolveExampleWorkspace(example, cwd) {
+  if (typeof example !== 'string' || !example.includes(WS_PS_EXAMPLE)) return example;
+  return example.replaceAll(WS_PS_EXAMPLE, formatAbsWorkspace(cwd));
+}
 
 export const WORK_GROUPS = Object.freeze({
   snapshot: {
@@ -11,7 +28,7 @@ export const WORK_GROUPS = Object.freeze({
         usage: 'node scripts/agy-work.mjs snapshot inbox --workspace <绝对路径> [--short] [--offset N] [--limit N]',
         required: ['workspace'],
         optional: ['workspaceKey', 'offset', 'limit', 'short', 'db'],
-        examples: ['node scripts/agy-work.mjs snapshot inbox --workspace . --short'],
+        examples: ['node scripts/agy-work.mjs snapshot inbox --workspace "$((Get-Location).Path)" --short'],
       },
       select: {
         summary: '依据上一页 viewId/offset/limit 与 ordinal 重验并只读返回续作卡。',
@@ -44,21 +61,21 @@ export const WORK_GROUPS = Object.freeze({
         usage: 'node scripts/agy-work.mjs task pickup [任务编号] --workspace <绝对路径> [--short] [--observeJobs]',
         required: ['workspace'],
         optional: ['workspaceKey', 'taskId', 'expectedRevision', 'offset', 'limit', 'date', 'title', 'plan', 'observeJobs', 'short', 'db'],
-        examples: ['node scripts/agy-work.mjs task pickup --workspace . --short'],
+        examples: ['node scripts/agy-work.mjs task pickup --workspace "$((Get-Location).Path)" --short'],
       },
       preview: {
         summary: '预览指定任务并核对本地证据（只读）。',
         usage: 'node scripts/agy-work.mjs task preview [任务编号] --workspace <绝对路径> [--short]',
         required: ['workspace', 'taskId'],
         optional: ['workspaceKey', 'sessionKey', 'expectedRevision', 'short', 'db'],
-        examples: ['node scripts/agy-work.mjs task preview T-1 --workspace . --short'],
+        examples: ['node scripts/agy-work.mjs task preview T-1 --workspace "$((Get-Location).Path)" --short'],
       },
       reconcile: {
         summary: '只读对账指定任务与证据摘要，不激活任务。',
         usage: 'node scripts/agy-work.mjs task reconcile [任务编号] --workspace <绝对路径> [--short]',
         required: ['workspace', 'taskId'],
         optional: ['workspaceKey', 'expectedRevision', 'currentDigests', 'receipts', 'short', 'db'],
-        examples: ['node scripts/agy-work.mjs task reconcile T-1 --workspace . --short'],
+        examples: ['node scripts/agy-work.mjs task reconcile T-1 --workspace "$((Get-Location).Path)" --short'],
       },
       checkpoint: {
         summary: '保存短进度检查点（幂等，需 operationId）。',
@@ -72,7 +89,7 @@ export const WORK_GROUPS = Object.freeze({
         usage: 'node scripts/agy-work.mjs task expand --workspace <绝对路径> --taskId <ID> --expectedRevision <N> --section <字段> [--offset 0]',
         required: ['workspace', 'taskId', 'expectedRevision', 'section'],
         optional: ['offset', 'plan', 'observeJobs', 'short', 'db'],
-        examples: ['node scripts/agy-work.mjs task expand --workspace . --taskId T-1 --expectedRevision 1 --section constraints --offset 0'],
+        examples: ['node scripts/agy-work.mjs task expand --workspace "$((Get-Location).Path)" --taskId T-1 --expectedRevision 1 --section constraints --offset 0'],
       },
       claim: {
         summary: '写入前申请 15 分钟租约锁（不锁文件系统）。',
@@ -158,49 +175,49 @@ export const WORK_GROUPS = Object.freeze({
         usage: 'node scripts/agy-work.mjs task resume [任务编号] --workspace <绝对路径>',
         required: ['workspace', 'taskId'],
         optional: ['sessionKey', 'expectedRevision', 'owner', 'activate', 'short', 'db'],
-        examples: ['node scripts/agy-work.mjs task resume T-1 --workspace . --short'],
+        examples: ['node scripts/agy-work.mjs task resume T-1 --workspace "$((Get-Location).Path)" --short'],
       },
       list: {
         summary: '分页列出当前工作区任务索引（只读）。',
         usage: 'node scripts/agy-work.mjs task list --workspace <绝对路径> [--offset 0] [--limit 20] [--short]',
         required: ['workspace'],
         optional: ['workspaceKey', 'offset', 'limit', 'allBranches', 'short', 'db'],
-        examples: ['node scripts/agy-work.mjs task list --workspace . --limit 10 --short'],
+        examples: ['node scripts/agy-work.mjs task list --workspace "$((Get-Location).Path)" --limit 10 --short'],
       },
       inspect: {
         summary: '查看单条任务详情（只读）。',
         usage: 'node scripts/agy-work.mjs task inspect <任务编号> --workspace <绝对路径> [--short]',
         required: ['workspace', 'taskId'],
         optional: ['workspaceKey', 'allBranches', 'short', 'db'],
-        examples: ['node scripts/agy-work.mjs task inspect T-1 --workspace . --short'],
+        examples: ['node scripts/agy-work.mjs task inspect T-1 --workspace "$((Get-Location).Path)" --short'],
       },
       handoff: {
         summary: '生成脱敏短交接摘要（只读）。',
         usage: 'node scripts/agy-work.mjs task handoff [任务编号] --workspace <绝对路径> [--short]',
         required: ['workspace'],
         optional: ['taskId', 'allBranches', 'short', 'db'],
-        examples: ['node scripts/agy-work.mjs task handoff T-1 --workspace . --short'],
+        examples: ['node scripts/agy-work.mjs task handoff T-1 --workspace "$((Get-Location).Path)" --short'],
       },
       export: {
         summary: '导出当前工作区脱敏任务列表（只读）。',
         usage: 'node scripts/agy-work.mjs task export --workspace <绝对路径> [--offset 0] [--limit 50]',
         required: ['workspace'],
         optional: ['offset', 'limit', 'allBranches', 'short', 'db'],
-        examples: ['node scripts/agy-work.mjs task export --workspace . --limit 20'],
+        examples: ['node scripts/agy-work.mjs task export --workspace "$((Get-Location).Path)" --limit 20'],
       },
       bookmark: {
         summary: '记录当前对话步骤书签。',
         usage: 'node scripts/agy-work.mjs task bookmark --workspace <绝对路径> --conversationId <ID> --step <步骤>',
         required: ['workspace', 'conversationId', 'step'],
         optional: ['short', 'db'],
-        examples: ['node scripts/agy-work.mjs task bookmark --workspace . --conversationId conv-1 --step "M1验收"'],
+        examples: ['node scripts/agy-work.mjs task bookmark --workspace "$((Get-Location).Path)" --conversationId conv-1 --step "M1验收"'],
       },
       purge: {
         summary: '清理过期已完成任务；默认仅输出 planId 预览，加 --apply 才执行。',
         usage: 'node scripts/agy-work.mjs task purge --workspace <绝对路径> [--finishedTaskDays 30] [--apply --planId <ID> --confirm-user-authorized]',
         required: ['workspace'],
         optional: ['finishedTaskDays', 'apply', 'planId', 'at', 'confirm-user-authorized', 'db'],
-        examples: ['node scripts/agy-work.mjs task purge --workspace . --finishedTaskDays 30'],
+        examples: ['node scripts/agy-work.mjs task purge --workspace "$((Get-Location).Path)" --finishedTaskDays 30'],
         risk: '加 --apply --confirm-user-authorized 会永久删除匹配的已完成记录，务必先预览并核对 planId。',
       },
       clear: {
@@ -412,7 +429,7 @@ const READ_ONLY_HIGHLIGHTS = Object.freeze([
   'snapshot control-center [--short]  兼容旧版优先级总览',
 ]);
 
-export function getWorkHelp(group, action) {
+export function getWorkHelp(group, action, cwd = process.cwd()) {
   if (!group) {
     return {
       usage: ROOT_USAGE,
@@ -420,8 +437,8 @@ export function getWorkHelp(group, action) {
       readOnly: READ_ONLY_HIGHLIGHTS,
       examples: [
         'node scripts/agy-work.mjs task --help',
-        'node scripts/agy-work.mjs snapshot inbox --workspace . --short',
-        'node scripts/agy-work.mjs task pickup --workspace . --short',
+        resolveExampleWorkspace('node scripts/agy-work.mjs snapshot inbox --workspace "$((Get-Location).Path)" --short', cwd),
+        resolveExampleWorkspace('node scripts/agy-work.mjs task pickup --workspace "$((Get-Location).Path)" --short', cwd),
       ],
       hint: '用 <组> --help 或 <组> <操作> --help 查看具体参数与示例。用 --stdin 显式传入 JSON 对象；写入前请核对工作区、编号和修订号。',
     };
@@ -442,7 +459,7 @@ export function getWorkHelp(group, action) {
       summary: g.summary,
       actions: Object.fromEntries(Object.entries(g.actions).map(([k, v]) => [k, {
         summary: v.summary,
-        example: v.examples[0],
+        example: resolveExampleWorkspace(v.examples[0], cwd),
         ...(v.risk ? { risk: v.risk } : {}),
       }])),
       hint: `查看单个操作详情：node scripts/agy-work.mjs ${group} <操作> --help`,
@@ -466,15 +483,15 @@ export function getWorkHelp(group, action) {
     summary: a.summary,
     required: a.required,
     optional: a.optional,
-    examples: a.examples,
+    examples: a.examples.map((ex) => resolveExampleWorkspace(ex, cwd)),
     ...(a.risk ? { risk: a.risk } : {}),
   };
 }
 
-export function getExampleForError(group, action) {
+export function getExampleForError(group, action, cwd = process.cwd()) {
   const g = group && WORK_GROUPS[group];
   if (!g) return 'node scripts/agy-work.mjs --help';
   const a = action && g.actions[action];
-  if (a?.examples?.[0]) return a.examples[0];
+  if (a?.examples?.[0]) return resolveExampleWorkspace(a.examples[0], cwd);
   return `node scripts/agy-work.mjs ${group} --help`;
 }

@@ -110,7 +110,7 @@ function parseIntStrict(value, field, { min = 0, max = Number.MAX_SAFE_INTEGER }
 
 async function handleInbox(payload, opts) {
   if (!payload.workspace || typeof payload.workspace !== 'string' || !path.isAbsolute(payload.workspace)) {
-    return envelope({ ok: false, code: 'SCOPE_REQUIRED', data: { error: 'snapshot inbox 需要绝对路径 --workspace。' } });
+    return failInput('snapshot inbox 需要绝对路径 --workspace。', 'snapshot', 'inbox', 'SCOPE_REQUIRED');
   }
   const offsetRes = payload.offset === undefined ? { ok: true, value: 0 } : parseIntStrict(payload.offset, 'offset', { min: 0 });
   if (!offsetRes.ok) return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: offsetRes.error } });
@@ -175,7 +175,7 @@ async function handleSelect(payload, opts) {
     return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: 'snapshot select 仅接受 workspace、previous、ordinal。' } });
   }
   if (!payload.workspace || typeof payload.workspace !== 'string' || !path.isAbsolute(payload.workspace)) {
-    return envelope({ ok: false, code: 'SCOPE_REQUIRED', data: { error: 'snapshot select 需要绝对路径 workspace。' } });
+    return failInput('snapshot select 需要绝对路径 workspace。', 'snapshot', 'select', 'SCOPE_REQUIRED');
   }
   const { resolveTrustedScope } = await import('./work/scope.mjs');
   const { withReadOnlyWorkDb } = await import('./work/db.mjs');

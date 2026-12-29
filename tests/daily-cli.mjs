@@ -213,11 +213,14 @@ test('M1 分层帮助、示例覆盖、前置旗标与无副作用错参恢复',
   assert.equal(clearHelp.data.action, 'clear');
   assert.ok(clearHelp.data.risk);
 
-  // 2) 全部公开操作均具备至少一条示例
+  // 2) 全部公开操作均具备至少一条示例，且不得包含会触发 SCOPE_REQUIRED/INVALID_INPUT 的相对 --workspace .
   for (const [g, spec] of Object.entries(WORK_GROUPS)) {
     for (const [a, meta] of Object.entries(spec.actions)) {
       assert.ok(Array.isArray(meta.examples) && meta.examples.length >= 1, `缺少示例: ${g} ${a}`);
       assert.ok(meta.usage && meta.summary, `缺少 usage/summary: ${g} ${a}`);
+      for (const ex of meta.examples) {
+        assert.doesNotMatch(ex, /--workspace\s+\.(?:\s|$)/, `示例不应使用相对路径 --workspace .: ${g} ${a} -> ${ex}`);
+      }
     }
   }
 
@@ -239,23 +242,45 @@ test('M1 分层帮助、示例覆盖、前置旗标与无副作用错参恢复',
   assert.equal(badPageQa.ok, true);
   assert.ok(badPageQa.examples.length >= 1);
 
-  // 3b) R5: UNKNOWN_ACTION 返回纠错示例；常见错参返回的安全示例可在隔离环境实际执行通过
+  // 3b) R5: 从错误返回值直接提取真实 example，并在隔离工作区（含空格路径）实际执行通过
+  const tokenizeReturnedExample = (example) => {
+    const tokens = [];
+    const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+    let m;
+    while ((m = re.exec(example)) !== null) tokens.push(m[1] ?? m[2] ?? m[3]);
+    assert.equal(tokens[0], 'node');
+    assert.equal(tokens[1], 'scripts/agy-work.mjs');
+    return tokens.slice(2);
+  };
+
   const badAction = run(cli, ['task', 'fakeoperation'], '', 1);
   assert.equal(badAction.code, 'UNKNOWN_ACTION');
   assert.match(badAction.data.example, /task --help/);
+  assert.equal(run(cli, tokenizeReturnedExample(badAction.data.example)).ok, true);
 
-  const missWs = run(cli, ['snapshot', 'inbox'], '', 1);
-  assert.equal(missWs.code, 'SCOPE_REQUIRED');
-  const listFix = run(cli, ['task', 'list', '--workspace', workspace, '--short']);
-  assert.equal(listFix.ok, true);
-  const inboxFix = run(cli, ['snapshot', 'inbox', '--workspace', workspace, '--short']);
-  assert.equal(inboxFix.ok, true);
-  const pickupHelpFix = run(cli, ['task', 'pickup', '--help']);
-  assert.equal(pickupHelpFix.ok, true);
-  const prefsListFix = run(cli, ['prefs', 'list']);
-  assert.equal(prefsListFix.ok, true);
-  const proposalListFix = run(cli, ['proposal', 'list']);
-  assert.equal(proposalListFix.ok, true);
+  const badPickup = run(cli, ['task', 'pickup', '--workspace'], '', 1);
+  assert.equal(badPickup.code, 'INVALID_INPUT');
+  assert.match(badPickup.data.example, /--workspace\s+"[^"]+"/);
+  const pickupFixed = run(cli, tokenizeReturnedExample(badPickup.data.example), '', 1);
+  assert.equal(pickupFixed.code, 'NO_HISTORY');
+
+  const missInboxWs = run(cli, ['snapshot', 'inbox'], '', 1);
+  assert.equal(missInboxWs.code, 'SCOPE_REQUIRED');
+  assert.match(missInboxWs.data.example, /snapshot inbox --workspace\s+"[^"]+"/);
+  assert.equal(run(cli, tokenizeReturnedExample(missInboxWs.data.example)).ok, true);
+
+  const relInboxWs = run(cli, ['snapshot', 'inbox', '--workspace', '.', '--short'], '', 1);
+  assert.equal(relInboxWs.code, 'SCOPE_REQUIRED');
+  assert.equal(run(cli, tokenizeReturnedExample(relInboxWs.data.example)).ok, true);
+
+  const badList = run(cli, ['task', 'list', '--workspace'], '', 1);
+  assert.equal(run(cli, tokenizeReturnedExample(badList.data.example)).ok, true);
+
+  const prefsHelp = run(cli, ['prefs', 'list', '--stdin'], '{bad', 1);
+  assert.equal(run(cli, tokenizeReturnedExample(prefsHelp.data.example)).ok, true);
+
+  const proposalHelp = run(cli, ['proposal', 'list', '--stdin'], '{bad', 1);
+  assert.equal(run(cli, tokenizeReturnedExample(proposalHelp.data.example)).ok, true);
 
   // 3c) R6: 危险操作帮助示例不得自带确认写入字段
   for (const [g, a] of [['task', 'clear'], ['task', 'abandon-return'], ['task', 'rebind-return'], ['proposal', 'apply']]) {
