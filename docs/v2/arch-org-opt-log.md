@@ -53,3 +53,23 @@ L 轮复现帮助给出的 task bookmark 实际返回 UNKNOWN_ACTION。书签只
 ## fix(package): 选装插件时校验配套 Skill 和规则
 
 M 轮移除隔离副本的 tandem Skill 和个人技能路由规则后，full 预演仍通过。将现有 7 份入口文档按所属插件登记，不纳入个人配置。full 缺件阻断、core 跳过和正常安装校验共两项测试通过。
+
+## 2026-12-30 隔离验收汇总
+
+代码候选为 9efb5d8，基线为 2159ba6。按提交顺序 A 至 M 各自独立。全部使用合成数据和隔离目录，未部署、未推送。
+
+| 验证范围 | 结果 |
+| --- | --- |
+| 最终 Node 24.21.0 组合测试 | 73/73，0 跳过，34.23 秒 |
+| Windows PowerShell 5.1 与 pwsh 7 安装维护 | 两端均通过预演、部分安装、缺件和退役回滚 |
+| 两个宿主的 core 与 full 临时安装 | 四组分别为 1 或 9 插件，规则 4465 B，缺件及漂移均为 0 |
+| 两端 full 离线 MCP 与 ship verify-install | 初始化和工具枚举通过，分别比对 167 项受管文件 |
+| 清单与源码、规则和编码 | 必装项均有源文件，模板小于 9000 B，tests/check.ps1 的 UTF-8 BOM 保留 |
+
+组合测试在隔离环境运行，命令如下。
+
+```powershell
+node --test --test-concurrency=3 tests/memory-and-quota.mjs tests/evolution-and-control-center.mjs tests/v202-matrix.mjs tests/v2-contracts.mjs tests/daily-cli.mjs tests/continuity.mjs tests/p1-contracts.mjs tests/v2-links.mjs tests/v202-package.mjs tests/v190-step1.mjs tests/v202-health.mjs
+```
+
+没有执行全量双 Shell 发布回归。发布时仍须核对整合版本、运行完整回归并检查脱敏范围。此次未测在线模型消耗，不能推断额度节省。剩余任务状态机、通知投递和接力进程缺少可证明的低风险拆分收益，保持原样。若要整体撤回，按 M 至 A 逆序 revert，尤其先撤回依赖新清单和共享分类模块的改动。
