@@ -55,17 +55,10 @@ function Get-ManagedRuleBlock([string]$TemplatePath) {
     return $tpl.Substring($bIdx, ($eIdx + $ruleEndMarker.Length) - $bIdx)
 }
 
-function Sync-GlobalRulesFile([string]$RuleDst, [string]$TemplatePath) {
+function Get-GlobalRulesPlan([string]$RuleDst, [string]$TemplatePath) {
     $block = Get-ManagedRuleBlock $TemplatePath
-    if (-not (Test-Path -LiteralPath $RuleDst)) {
-        $tplRaw = Read-Utf8NoBom $TemplatePath
-        Write-Utf8NoBom $RuleDst $tplRaw
-        $newBytes = $utf8NoBom.GetByteCount($tplRaw)
-        Write-Host "[rule] Installed template with managed block -> $RuleDst ($newBytes bytes)" -ForegroundColor Green
-        return
-    }
-
-    $orig = Read-Utf8NoBom $RuleDst
+    $exists = Test-Path -LiteralPath $RuleDst -PathType Leaf
+    $orig = if ($exists) { Read-Utf8NoBom $RuleDst } else { "" }
     $bMatches = [regex]::Matches($orig, [regex]::Escape($ruleBeginMarker))
     $eMatches = [regex]::Matches($orig, [regex]::Escape($ruleEndMarker))
     if ($bMatches.Count -gt 1 -or $eMatches.Count -gt 1 -or ($bMatches.Count -ne $eMatches.Count)) {
@@ -76,7 +69,10 @@ function Sync-GlobalRulesFile([string]$RuleDst, [string]$TemplatePath) {
     $action = ""
     $eol = if ($orig.Contains("`r`n")) { "`r`n" } else { "`n" }
     $blockNorm = if ($eol -eq "`r`n") { ($block -replace "`r?`n", "`r`n") } else { ($block -replace "`r`n", "`n") }
-    if ($bMatches.Count -eq 1) {
+    if (-not $exists) {
+        $merged = Read-Utf8NoBom $TemplatePath
+        $action = "create_from_template"
+    } elseif ($bMatches.Count -eq 1) {
         $bIdx = $bMatches[0].Index
         $eIdx = $eMatches[0].Index
         if ($eIdx -le $bIdx) {
@@ -85,27 +81,46 @@ function Sync-GlobalRulesFile([string]$RuleDst, [string]$TemplatePath) {
         $before = $orig.Substring(0, $bIdx)
         $after = $orig.Substring($eIdx + $ruleEndMarker.Length)
         $merged = $before + $blockNorm + $after
-        $action = "updated"
+        $action = "update_managed_block"
     } else {
-        $trimmed = $orig.TrimEnd("`r", "`n")
-        $merged = if ($trimmed.Length -gt 0) { $trimmed + $eol + $eol + $blockNorm + $eol } else { $blockNorm + $eol }
-        $action = "appended"
+        $separator = if (-not $orig -or $orig.EndsWith($eol + $eol)) { "" } elseif ($orig.EndsWith($eol)) { $eol } else { $eol + $eol }
+        $merged = $orig + $separator + $blockNorm + $eol
+        $action = "append_managed_block"
     }
 
-    $origBytes = $utf8NoBom.GetByteCount($orig)
-    $mergedBytes = $utf8NoBom.GetByteCount($merged)
-    if ($orig -ceq $merged) {
-        if ($mergedBytes -ge 15000) {
-            throw "Refusing $RuleDst : merged rules reach/exceed 15000 B hard limit ($mergedBytes bytes). No changes made."
-        }
-        Write-Host "[rule] Managed block already up to date ($mergedBytes bytes)" -ForegroundColor Green
+    $beforeBytes = $utf8NoBom.GetByteCount($orig)
+    $afterBytes = $utf8NoBom.GetByteCount($merged)
+    # Only the summary is safe to serialize.
+    $summary = [ordered]@{
+        action = if ($exists -and $orig -ceq $merged) { "unchanged" } else { $action }
+        beforeBytes = $beforeBytes
+        afterBytes = $afterBytes
+        savedBytes = if ($exists) { $beforeBytes - $afterBytes } else { 0 }
+        budgetLimit = 15000
+        budgetRemaining = 15000 - $afterBytes
+        outsideUnchanged = $true
+        withinHardLimit = ($afterBytes -lt 15000)
+    }
+    return @{ Summary = $summary; Original = $orig; Merged = $merged }
+}
+
+function Sync-GlobalRulesFile([string]$RuleDst, $Plan) {
+    $orig = $Plan.Original
+    $merged = $Plan.Merged
+    $action = $Plan.Summary.action
+    $origBytes = $Plan.Summary.beforeBytes
+    $mergedBytes = $Plan.Summary.afterBytes
+    $exists = Test-Path -LiteralPath $RuleDst -PathType Leaf
+    if ($action -eq "create_from_template") {
+        if ($exists) { throw "Rules appeared during install. Review before retrying." }
+        Write-Utf8NoBom $RuleDst $merged
+        Write-Host "[rule] Installed template -> $RuleDst ($mergedBytes bytes)" -ForegroundColor Green
         return
     }
-    if ($mergedBytes -ge 15000) {
-        $over = $mergedBytes - 14999
-        throw "Refusing to overwrite $RuleDst : merged rules would be $mergedBytes bytes (over <15000 B hard limit by $over bytes). Trim custom content first; no changes made."
+    if (-not $exists -or (Read-Utf8NoBom $RuleDst) -cne $orig) {
+        throw "Rules changed during install. Preserving current file."
     }
-
+    if ($action -eq "unchanged") { return }
     $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss-fff")
     $bakPath = "$RuleDst.bak.$stamp"
     Write-Utf8NoBom $bakPath $orig
@@ -527,6 +542,25 @@ function Copy-ManagedFile {
     $manifestFiles[$RelKey] = $srcHash
 }
 
+# Check before copying any managed files. Do not log the private plan.
+$ruleDst = Join-Path $TargetRoot "GEMINI.md"
+$rulesPlan = $null
+$ruleReady = $true
+if ($SyncGlobalRules -or ($InstallGlobalRuleTemplate -and -not (Test-Path -LiteralPath $ruleDst))) {
+    try {
+        $rulePlan = Get-GlobalRulesPlan $ruleDst (Join-Path $repoRoot "rules\GEMINI.example.md")
+        $rulesPlan = $rulePlan.Summary
+        $ruleReady = $rulesPlan.withinHardLimit
+    } catch {
+        if (-not $DryRun) { throw }
+        $rulesPlan = [ordered]@{ action = "needs_manual_check"; markerError = "invalid_or_unreadable_rules" }
+        $ruleReady = $false
+    }
+    if (-not $DryRun -and -not $ruleReady) {
+        throw "Refusing install: merged rules reach/exceed 15000 B hard limit ($($rulesPlan.afterBytes) bytes)."
+    }
+}
+
 $pluginsDst = Join-Path $TargetRoot "plugins"
 $skillsDst = Join-Path $TargetRoot "skills"
 $scriptsDst = Join-Path $TargetRoot "scripts"
@@ -692,65 +726,12 @@ if (-not $SkipPlugins) {
 }
 
 if ($DryRun) {
-    $rulesPlan = $null
-    if ($SyncGlobalRules) {
-        $ruleDstDry = Join-Path $TargetRoot "GEMINI.md"
-        $tplPathDry = Join-Path $repoRoot "rules\GEMINI.example.md"
-        if (Test-Path -LiteralPath $tplPathDry -PathType Leaf) {
-            $tplRawDry = Read-Utf8NoBom $tplPathDry
-            $bMark = "<!-- AGY-KIT:BEGIN -->"
-            $eMark = "<!-- AGY-KIT:END -->"
-            $tb = [regex]::Matches($tplRawDry, [regex]::Escape($bMark))
-            $te = [regex]::Matches($tplRawDry, [regex]::Escape($eMark))
-            if ($tb.Count -eq 1 -and $te.Count -eq 1 -and $te[0].Index -gt $tb[0].Index) {
-                $blk = $tplRawDry.Substring($tb[0].Index, ($te[0].Index + $eMark.Length) - $tb[0].Index)
-                if (Test-Path -LiteralPath $ruleDstDry -PathType Leaf) {
-                    $origDry = Read-Utf8NoBom $ruleDstDry
-                    $ob = [regex]::Matches($origDry, [regex]::Escape($bMark))
-                    $oe = [regex]::Matches($origDry, [regex]::Escape($eMark))
-                    if ($ob.Count -eq 1 -and $oe.Count -eq 1 -and $oe[0].Index -gt $ob[0].Index) {
-                        $eolDry = if ($origDry.Contains("`r`n")) { "`r`n" } else { "`n" }
-                        $blkNorm = if ($eolDry -eq "`r`n") { ($blk -replace "`r?`n", "`r`n") } else { ($blk -replace "`r`n", "`n") }
-                        $beforeDry = $origDry.Substring(0, $ob[0].Index)
-                        $afterDry = $origDry.Substring($oe[0].Index + $eMark.Length)
-                        $mergedDry = $beforeDry + $blkNorm + $afterDry
-                        $beforeBytes = $utf8NoBom.GetByteCount($origDry)
-                        $afterBytes = $utf8NoBom.GetByteCount($mergedDry)
-                        $rulesPlan = [ordered]@{
-                            action           = if ($origDry -ceq $mergedDry) { "unchanged" } else { "update_managed_block" }
-                            beforeBytes      = $beforeBytes
-                            afterBytes       = $afterBytes
-                            savedBytes       = $beforeBytes - $afterBytes
-                            budgetLimit      = 15000
-                            budgetRemaining  = 15000 - $afterBytes
-                            outsideUnchanged = $true
-                            withinHardLimit  = ($afterBytes -lt 15000)
-                        }
-                    } else {
-                        $rulesPlan = [ordered]@{ action = "needs_manual_check"; markerError = "invalid_or_missing_markers" }
-                    }
-                } else {
-                    $afterBytes = $utf8NoBom.GetByteCount($tplRawDry)
-                    $rulesPlan = [ordered]@{
-                        action           = "create_from_template"
-                        beforeBytes      = 0
-                        afterBytes       = $afterBytes
-                        savedBytes       = 0
-                        budgetLimit      = 15000
-                        budgetRemaining  = 15000 - $afterBytes
-                        outsideUnchanged = $true
-                        withinHardLimit  = ($afterBytes -lt 15000)
-                    }
-                }
-            }
-        }
-    }
     $dryResult = [ordered]@{
         ok             = $true
         dry_run        = $true
         target_root    = $TargetRoot
         release        = $releaseVersion
-        would_be_ready = ($dryPlanDrifted.Count -eq 0)
+        would_be_ready = ($dryPlanDrifted.Count -eq 0 -and $ruleReady)
         retire_files   = @($dryPlanRetire)
         new_files      = @($dryPlanNew)
         update_files   = @($dryPlanUpdate)
@@ -764,18 +745,10 @@ if ($DryRun) {
     exit 0
 }
 
-if ($SyncGlobalRules) {
-    $ruleDst = Join-Path $TargetRoot "GEMINI.md"
-    $tplPath = Join-Path $repoRoot "rules\GEMINI.example.md"
-    Sync-GlobalRulesFile $ruleDst $tplPath
+if ($null -ne $rulesPlan) {
+    Sync-GlobalRulesFile $ruleDst $rulePlan
 } elseif ($InstallGlobalRuleTemplate) {
-    $ruleDst = Join-Path $TargetRoot "GEMINI.md"
-    if (Test-Path $ruleDst) {
-        Write-Host "[rule] $ruleDst already exists; skipped overwriting. Use -SyncGlobalRules to incrementally update the AGY-KIT managed block, or see rules\GEMINI.example.md." -ForegroundColor Yellow
-    } else {
-        Copy-Item (Join-Path $repoRoot "rules\GEMINI.example.md") $ruleDst
-        Write-Host "[rule] Installed template -> $ruleDst" -ForegroundColor Green
-    }
+    Write-Host "[rule] $ruleDst already exists; skipped overwriting. Use -SyncGlobalRules to update the managed block." -ForegroundColor Yellow
 }
 
 if ($RegisterGemlatchMcp -and -not $SkipGemlatch) {

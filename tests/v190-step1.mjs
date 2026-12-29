@@ -19,7 +19,7 @@ function makeTmp(t) {
 }
 
 function runInstall(args) {
-  const shell = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
+  const shell = process.platform === 'win32' && process.env.AGY_TEST_INSTALL_SHELL !== 'pwsh' ? 'powershell.exe' : 'pwsh';
   return spawnSync(
     shell,
     ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', installPs1, ...args],
@@ -210,8 +210,28 @@ test('R4 严格 <15000 B 硬上限阻断与 -DryRun -SyncGlobalRules 脱敏字�
   // 2) 预计合并后 >= 15000 B：实装必须阻断并完整保留原文件
   const customHuge = '# 超长私人规则\n' + 'A'.repeat(12000) + '\n';
   fs.writeFileSync(ruleFile, customHuge + markerBlock, 'utf8');
+  const preview = () => {
+    const r = runInstall(['-TargetRoot', target, '-Profile', 'core', '-SkipGemlatch', '-DryRun', '-SyncGlobalRules']);
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout.trim().split('\n').pop());
+  };
+  const over = preview();
+  assert.equal(over.rules.withinHardLimit, false);
+  assert.equal(over.would_be_ready, false);
   const blocked = runInstall(['-TargetRoot', target, '-Profile', 'core', '-SkipGemlatch', '-SyncGlobalRules']);
   assert.notEqual(blocked.status, 0);
   assert.match(blocked.stdout + blocked.stderr, /15000/);
   assert.equal(fs.readFileSync(ruleFile, 'utf8'), customHuge + markerBlock);
+  assert.deepEqual(fs.readdirSync(target), ['GEMINI.md']);
+  fs.writeFileSync(ruleFile, '<!-- AGY-KIT:END -->');
+  const broken = preview();
+  assert.equal(broken.would_be_ready, false);
+  assert.equal(broken.rules.action, 'needs_manual_check');
+  fs.writeFileSync(ruleFile, 'legacy\r\n');
+  const append = preview();
+  assert.equal(append.rules.action, 'append_managed_block');
+  assert.equal(append.would_be_ready, true);
+  const installed = runInstall(['-TargetRoot', target, '-Profile', 'core', '-SkipGemlatch', '-SyncGlobalRules']);
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.equal(fs.statSync(ruleFile).size, append.rules.afterBytes);
 });
