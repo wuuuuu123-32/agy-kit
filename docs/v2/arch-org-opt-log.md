@@ -49,3 +49,7 @@ K 轮复现 proposal 等入口未知操作无提示、--short false 错认组名
 ## fix(cli): 区分内部交付书签与只读续作入口
 
 L 轮复现帮助给出的 task bookmark 实际返回 UNKNOWN_ACTION。书签只在 token-guard 校验主会话后写入。移除不可执行示例，帮助改指只读 pickup，未向 CLI 开放写入权限。真实帮助示例及 Stop 隔离用例两项通过。
+
+## fix(package): 选装插件时校验配套 Skill 和规则
+
+M 轮移除隔离副本的 tandem Skill 和个人技能路由规则后，full 预演仍通过。将现有 7 份入口文档按所属插件登记，不纳入个人配置。full 缺件阻断、core 跳过和正常安装校验共两项测试通过。

@@ -151,6 +151,7 @@
     ],
     "desktop-control": [
       "plugins/desktop-control/plugin.json",
+      "plugins/desktop-control/skills/desktop-control/SKILL.md",
       "plugins/desktop-control/scripts/mcp-server.mjs",
       "plugins/desktop-control/scripts/helper-client.mjs",
       "plugins/desktop-control/scripts/win32-helper.ps1",
@@ -158,16 +159,20 @@
     ],
     "personal-memory": [
       "plugins/personal-memory/plugin.json",
+      "plugins/personal-memory/skills/personal-memory/SKILL.md",
       "plugins/personal-memory/scripts/mcp-server.mjs",
       "plugins/personal-memory/scripts/memory-core.mjs",
       "plugins/mcp-frames.mjs"
     ],
     "personal-skills": [
       "plugins/personal-skills/plugin.json",
+      "plugins/personal-skills/rules/AGENTS.md",
       "plugins/personal-skills/sync-skills.mjs"
     ],
     "open-artifacts": [
       "plugins/open-artifacts/plugin.json",
+      "plugins/open-artifacts/skills/open-artifacts/SKILL.md",
+      "plugins/open-artifacts/rules/AGENTS.md",
       "plugins/open-artifacts/hooks.json",
       "plugins/open-artifacts/scripts/mcp-server.mjs",
       "plugins/open-artifacts/scripts/tasks.mjs",
@@ -177,6 +182,7 @@
     ],
     "tandem-codex": [
       "plugins/tandem-codex/plugin.json",
+      "plugins/tandem-codex/skills/tandem/SKILL.md",
       "plugins/tandem-codex/scripts/mcp-server.mjs",
       "plugins/tandem-codex/scripts/bridge/build-info.mjs",
       "plugins/tandem-codex/scripts/bridge/constants.mjs",
@@ -198,6 +204,7 @@
     ],
     "cover-pipeline": [
       "plugins/cover-pipeline/plugin.json",
+      "plugins/cover-pipeline/skills/cover-pipeline/SKILL.md",
       "plugins/cover-pipeline/scripts/mcp-server.mjs",
       "plugins/mcp-frames.mjs"
     ]

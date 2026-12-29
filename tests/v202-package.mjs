@@ -211,3 +211,21 @@ test('预检覆盖基准脚本、验收 Skill 和可选接力依赖，缺件拒�
     fs.writeFileSync(file, original);
   }
 });
+
+test('插件协作 Skill 与规则缺件只阻断选中的插件', t => {
+  const root = makeTmp(t);
+  const src = path.join(root, 'src');
+  const target = path.join(root, 'plan');
+  copyManagedSource(src);
+  const absent = ['plugins/tandem-codex/skills/tandem/SKILL.md', 'plugins/personal-skills/rules/AGENTS.md'];
+  for (const rel of absent) fs.unlinkSync(path.join(src, rel));
+  const plan = profile => spawnSync('powershell.exe', [
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(src, 'install.ps1'),
+    '-Profile', profile, '-TargetRoot', target, '-SkipGemlatch', '-DryRun',
+  ], { cwd: src, encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  const full = plan('full');
+  assert.notEqual(full.status, 0);
+  for (const rel of absent) assert.ok(full.stderr.replace(/\s/g, '').includes(rel), rel);
+  assert.equal(plan('core').status, 0);
+  assert.equal(fs.existsSync(target), false);
+});
