@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
+import { runHealthAudit } from '../scripts/agy-health.mjs';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -279,4 +281,30 @@ test('C2: 矛盾顶层类型/指纹事件不计入成功；重装前启动的旧
   });
   assert.equal(h2.status, 0);
   assert.equal(JSON.parse(h2.stdout).currentInstall.succeeded, 0);
+});
+
+test('一次体检的漂移与生效结果来自同一批清单，下一次重新读取', t => {
+  const root = makeTmp(t);
+  const cfg = path.join(root, 'config');
+  const file = path.join(cfg, '.state', 'agy-install-manifest.json');
+  writeManifest(cfg);
+  const read = fs.readFileSync;
+  let reads = 0;
+  t.mock.method(fs, 'readFileSync', function (name, ...args) {
+    if (name === file) reads++;
+    return read.call(fs, name, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const audit = () => runHealthAudit({ workspace: root, geminiHome: root, skipVersion: true, effective: true,
+      env: { AGY_WORK_DB: path.join(root, 'absent.sqlite') } }).effective;
+    assert.equal(audit().currentInstall.installId, 'batch-c');
+    assert.equal(reads, 1);
+    writeManifest(cfg, { install_id: 'batch-next' });
+    assert.equal(audit().currentInstall.installId, 'batch-next');
+    assert.equal(reads, 2);
+  } finally {
+    fs.readFileSync.mock.restore();
+    syncBuiltinESMExports();
+  }
 });

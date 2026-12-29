@@ -4,9 +4,8 @@ import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import os from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-function fileURLToPathSafe(u) { try { return fileURLToPath(u); } catch { return null; } }
-import { buildInstallEvidenceSnapshot, getExpectedRelease, readInstallManifestSafe } from './health/manifest.mjs';
+import { pathToFileURL } from 'node:url';
+import { buildInstallEvidenceSnapshot, getExpectedRelease, scanInstallDrift, readInstallManifestSafe } from './health/manifest.mjs';
 import { extractBatchAdoptionEventsDetailed } from './health/adoption.mjs';
 import { resolveWorkDbPath } from './work/db.mjs';
 import { summarizeHealthAudit, formatPrettyReport } from './health/format.mjs';
@@ -732,135 +731,6 @@ function scanGemlatchJobs(geminiHome, cutoffMs) {
   return { calls, success: calls > 0 ? success : null, fail: calls > 0 ? fail : null, syntheticExcluded, lastTs };
 }
 
-function scanInstallDrift(configDir, resolvedRepo) {
-  const manifestPath = join(configDir, '.state', 'agy-install-manifest.json');
-  const manifest = readJsonSafe(manifestPath);
-  const drifted = [];
-  const requiredModules = [
-    'skills/gemlatch-web/scripts/extract-core.mjs',
-    'skills/gemlatch-web/scripts/progress-state.mjs',
-    'skills/gemlatch-web/scripts/batch-runner.mjs',
-    'skills/gemlatch-web/scripts/run-background-batch.ps1',
-    'skills/gemlatch-web/scripts/web-auth.mjs',
-    'skills/gemlatch-web/scripts/web-circuit.mjs',
-    'skills/gemlatch-web/scripts/recover-chat.mjs',
-    'skills/gemlatch-web/scripts/batch-ledger.mjs',
-    'skills/gemlatch-web/scripts/desktop-relay.mjs',
-    'skills/gemlatch-web/scripts/diagnose-ttft.mjs',
-  ];
-  // 从单源 scripts/core/required-files.json 读取必装清单，防清单缺项/漏装误报 ready
-  let specRequiredCore = [];
-  let specRequiredGemlatch = [];
-  let specRequiredPlugins = {};
-  const reqCandidates = [
-    resolvedRepo ? join(resolvedRepo, 'scripts', 'core', 'required-files.json') : null,
-    join(configDir, 'scripts', 'core', 'required-files.json'),
-    fileURLToPathSafe(new URL('./core/required-files.json', import.meta.url)),
-  ].filter(Boolean);
-  for (const rc of reqCandidates) {
-    const parsedReq = readJsonSafe(rc);
-    if (parsedReq && Array.isArray(parsedReq.core)) {
-      specRequiredCore = parsedReq.core.filter((x) => typeof x === 'string' && x);
-      specRequiredGemlatch = Array.isArray(parsedReq.gemlatch) ? parsedReq.gemlatch.filter((x) => typeof x === 'string' && x) : [];
-      specRequiredPlugins = (parsedReq.plugins && typeof parsedReq.plugins === 'object' && !Array.isArray(parsedReq.plugins))
-        ? parsedReq.plugins : {};
-      break;
-    }
-  }
-  const selectedPlugins = new Set();
-  if (Array.isArray(manifest?.selected_plugins)) {
-    for (const p of manifest.selected_plugins) {
-      if (typeof p === 'string' && p.trim()) selectedPlugins.add(p.trim());
-    }
-  } else if (manifest?.files && typeof manifest.files === 'object') {
-    // 兼容旧清单：从已安装文件路径推断已选插件，确保删文件同时删清单条目仍可检出依赖缺口
-    for (const relKey of Object.keys(manifest.files)) {
-      const m = /^plugins\/([^/]+)\//.exec(relKey);
-      if (m && Object.hasOwn(specRequiredPlugins, m[1])) selectedPlugins.add(m[1]);
-    }
-  }
-  const pluginRequired = [];
-  for (const pName of selectedPlugins) {
-    const list = specRequiredPlugins[pName];
-    if (Array.isArray(list)) {
-      for (const rel of list) {
-        if (typeof rel === 'string' && rel) pluginRequired.push(rel);
-      }
-    }
-  }
-  const baseRequired = specRequiredCore.length
-    ? [...new Set([...specRequiredCore, ...(manifest?.gemlatch_managed === false ? [] : [...requiredModules, ...specRequiredGemlatch]), ...pluginRequired])]
-    : (manifest?.gemlatch_managed === false ? [] : [...requiredModules, ...pluginRequired]);
-  const missingRequired = baseRequired.filter((rel) => !existsSync(join(configDir, rel)));
-  if (!manifest?.files || typeof manifest.files !== 'object' ||
-      Array.isArray(manifest.files) || !Object.keys(manifest.files).length) {
-    const present = existsSync(manifestPath);
-    return {
-      manifest_exists: present,
-      release_version: null,
-      install_ready: false,
-      bundle_ready: false,
-      status_bucket: present ? 'invalid_manifest' : missingRequired.length > 0 ? 'mixed_not_ready' : 'unknown',
-      drifted_skipped: [],
-      missing_required: missingRequired,
-      checked: 0,
-      drifted: present ? [{ file: '安装清单', reason: 'invalid_manifest' }] : drifted,
-    };
-  }
-  const driftedSkipped = Array.isArray(manifest.drifted_skipped) ? manifest.drifted_skipped : [];
-  let checked = 0;
-  for (const [relKey, deployedHash] of Object.entries(manifest.files)) {
-    if (!/^(scripts|skills|plugins)\//.test(relKey) ||
-        /[\\:\x00-\x1f]/.test(relKey) || relKey.split('/').some(p => !p || p === '.' || p === '..')) {
-      drifted.push({ file: '[无效清单项]', reason: 'invalid_path' });
-      continue;
-    }
-    const absDst = join(configDir, relKey);
-    if (!existsSync(absDst)) {
-      if (!missingRequired.includes(relKey)) missingRequired.push(relKey);
-      continue;
-    }
-    try {
-      if (!statSync(absDst).isFile()) throw new Error('not_file');
-      const curHash = createHash('sha256').update(readFileSync(absDst)).digest('hex').toLowerCase();
-      checked += 1;
-      if (!/^[a-f0-9]{64}$/i.test(deployedHash || '')) {
-        drifted.push({ file: relKey, reason: 'invalid_hash' });
-      } else if (curHash !== String(deployedHash).toLowerCase()) {
-        drifted.push({ file: relKey, reason: 'local_modified_since_install' });
-      } else if (resolvedRepo) {
-        const repoMap = relKey.startsWith('skills/gemlatch-web/scripts/')
-          ? join(resolvedRepo, 'gemlatch-web', relKey.slice('skills/gemlatch-web/scripts/'.length))
-          : (relKey === 'skills/gemlatch-web/SKILL.md' ? join(resolvedRepo, 'gemlatch-web', 'skill', 'SKILL.md') : join(resolvedRepo, relKey));
-        if (existsSync(repoMap)) {
-          const repoHash = createHash('sha256').update(readFileSync(repoMap)).digest('hex').toLowerCase();
-          if (repoHash !== curHash) {
-            drifted.push({ file: relKey, reason: 'repo_newer_or_differs' });
-          }
-        }
-      }
-    } catch {
-      drifted.push({ file: relKey, reason: 'comparison_failed' });
-    }
-  }
-  const installReady = manifest.install_ready !== false && driftedSkipped.length === 0;
-  const bundleReady = installReady && missingRequired.length === 0 && drifted.length === 0;
-  const statusBucket = !bundleReady && (driftedSkipped.length > 0 || missingRequired.length > 0 || manifest.install_ready === false)
-    ? 'mixed_not_ready'
-    : (bundleReady ? 'ready' : 'drifted');
-  return {
-    manifest_exists: true,
-    release_version: manifest.release_version || null,
-    install_ready: installReady,
-    bundle_ready: bundleReady,
-    status_bucket: statusBucket,
-    drifted_skipped: driftedSkipped,
-    missing_required: missingRequired,
-    checked,
-    drifted,
-  };
-}
-
 function checkDesktopComplianceReadOnly(env = process.env) {
   const root = String(env.AGY_DESKTOP_ROOT || '').trim();
   const envConfigured = Boolean(root);
@@ -913,6 +783,7 @@ function hasEncodedCommandInFile(filePath) {
 }
 
 export function checkEffective({
+  manifestInfo,
   geminiHome = join(os.homedir(), '.gemini'),
   workspace = process.cwd(),
   repoRoot = '',
@@ -946,7 +817,7 @@ export function checkEffective({
   const tgStates = scanTokenGuardStates(absGeminiHome, cutoffMs);
   const trScan = scanRecentTranscriptUsage(absGeminiHome, cutoffMs);
   const jobScan = scanGemlatchJobs(absGeminiHome, cutoffMs);
-  const installDrift = scanInstallDrift(configDir, resolvedRepo);
+  const installDrift = scanInstallDrift(configDir, resolvedRepo, manifestInfo);
   const desktopCompliance = checkDesktopComplianceReadOnly(env);
 
   const srcIfRepo = (rel) => (resolvedRepo ? join(resolvedRepo, rel) : null);
@@ -1408,15 +1279,16 @@ export function runHealthAudit({
     channels,
   };
   if (effective) {
+    const configDir = join(absGeminiHome, 'config');
+    const manifestInfo = readInstallManifestSafe(configDir);
     result.effective = checkEffective({
+      manifestInfo,
       geminiHome: absGeminiHome,
       workspace: absWorkspace,
       repoRoot,
       days,
       env,
     });
-    const configDir = join(absGeminiHome, 'config');
-    const manifestInfo = readInstallManifestSafe(configDir);
     const updatedMs = manifestInfo.manifest?.updatedAt ? Date.parse(manifestInfo.manifest.updatedAt) : 0;
     const workDbCandidate = resolveWorkDbPath(env.AGY_WORK_DB || '', env);
     const batchExtract = manifestInfo.manifest?.installId
@@ -1428,6 +1300,8 @@ export function runHealthAudit({
       try { return getExpectedRelease(); } catch { return null; }
     })();
     const ev = buildInstallEvidenceSnapshot(configDir, result.effective.modules, {
+      manifestInfo,
+      expected,
       bundleReady: result.effective.install_drift.bundle_ready,
       missingCount: result.effective.install_drift.missing_required.length,
       driftedCount: result.effective.install_drift.drifted.length,
