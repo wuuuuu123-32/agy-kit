@@ -99,6 +99,27 @@ test('D: 完整安装可动态 import digest.mjs；删文件且删清单条目�
   assert.ok(Array.isArray(manifest.selected_plugins));
   assert.ok(manifest.selected_plugins.includes('mailbox-notify'));
 
+  const verifyBundle = () => spawnSync(process.execPath, [
+    VERIFY_CLI, 'ship', 'verify-install', '--repo', REPO_ROOT, '--installed', cfgDir, '--no-receipt', '--json',
+  ], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+  assert.equal(verifyBundle().status, 0, '显式跳过接力模块的完整安装应通过');
+  fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, gemlatch_managed: true }));
+  const noRelay = verifyBundle();
+  assert.equal(noRelay.status, 1);
+  assert.ok(noRelay.stdout.includes('skills/gemlatch-web/scripts/relay-delivery.mjs'));
+  const benchRel = 'scripts/bench/agy-pairs.mjs';
+  const bench = path.join(cfgDir, benchRel);
+  const expected = manifest.files[benchRel];
+  const content = fs.readFileSync(bench);
+  fs.unlinkSync(bench);
+  delete manifest.files[benchRel];
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+  const incomplete = verifyBundle();
+  assert.equal(incomplete.status, 1, '核心脚本与清单记录同时缺失必须报错');
+  assert.ok(incomplete.stdout.includes(benchRel));
+  fs.writeFileSync(bench, content);
+  manifest.files[benchRel] = expected;
+
   // 同时删除 notice-policy.mjs 文件及其在 manifest.files 中的条目
   const depRel = 'plugins/mailbox-notify/scripts/notice-policy.mjs';
   fs.unlinkSync(path.join(cfgDir, depRel));
@@ -113,9 +134,7 @@ test('D: 完整安装可动态 import digest.mjs；删文件且删清单条目�
   assert.equal(report.effective.install_drift.bundle_ready, false);
   assert.ok(report.effective.install_drift.missing_required.includes(depRel));
 
-  const verify = spawnSync(process.execPath, [
-    VERIFY_CLI, 'ship', 'verify-install', '--repo', REPO_ROOT, '--installed', cfgDir, '--no-receipt',
-  ], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+  const verify = verifyBundle();
   assert.notEqual(verify.status, 0, 'ship verify-install must catch missing plugin dependency even if removed from manifest');
 });
 

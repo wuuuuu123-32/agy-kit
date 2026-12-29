@@ -657,29 +657,25 @@ function runShipCheck(sub, flags) {
         if (!items.length || items.some(item => !safeRel(item?.src) || !safeRel(item?.dst))) throw Error();
         if (m.install_ready === false || m.drifted_skipped?.length) mismatched.push('安装器报告存在未解决的版本差异');
         for (const { src, dst } of items) compareFile(path.resolve(repo, src), path.resolve(installed, dst), dst);
-        // 核对单源 required-files.json 中的插件依赖闭环（防止文件与清单条目同时丢失被漏报）
+        // 安装清单可能与文件同时缺项。显式对照表仍只核对指定范围。
         if (!explicitPairs) {
-          const reqPath = [
-            path.join(repo, 'scripts', 'core', 'required-files.json'),
-            path.join(installed, 'scripts', 'core', 'required-files.json'),
-          ].find((p) => fs.existsSync(p));
+          const reqPath = [repo, installed]
+            .map(root => path.join(root, 'scripts', 'core', 'required-files.json'))
+            .find(p => fs.existsSync(p));
           if (reqPath) {
-            try {
-              const reqSpec = JSON.parse(fs.readFileSync(reqPath, 'utf8').replace(/^\uFEFF/, ''));
-              const pluginMap = reqSpec?.plugins && typeof reqSpec.plugins === 'object' ? reqSpec.plugins : {};
-              const selected = Array.isArray(m.selected_plugins)
-                ? m.selected_plugins
-                : [...new Set(Object.keys(m.files || {}).map((k) => /^plugins\/([^/]+)\//.exec(k)?.[1]).filter(Boolean))];
-              const seen = new Set(items.map((it) => it.dst));
-              for (const pName of selected) {
-                for (const rel of (pluginMap[pName] || [])) {
-                  if (seen.has(rel) || !safeRel(rel)) continue;
-                  seen.add(rel);
-                  const dstFile = path.resolve(installed, rel);
-                  if (!fs.existsSync(dstFile)) missing.push(`必需插件依赖缺失: ${rel}`);
-                }
-              }
-            } catch {}
+            const req = JSON.parse(fs.readFileSync(reqPath, 'utf8').replace(/^\uFEFF/, ''));
+            const selected = Array.isArray(m.selected_plugins) ? m.selected_plugins :
+              [...new Set(items.map(({dst}) => /^plugins\/([^/]+)\//.exec(dst)?.[1]).filter(Boolean))];
+            const required = new Set([
+              ...(req.core ?? []),
+              ...(m.gemlatch_managed === true ? req.gemlatch ?? [] : []),
+              ...selected.flatMap(name => req.plugins?.[name] ?? []),
+            ]);
+            for (const { dst } of items) required.delete(dst);
+            for (const rel of required) {
+              if (!safeRel(rel)) throw Error('invalid_required_path');
+              if (!fs.existsSync(path.resolve(installed, rel))) missing.push('必需依赖缺失: ' + rel);
+            }
           }
         }
       } catch {
