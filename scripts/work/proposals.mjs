@@ -207,6 +207,7 @@ export function rejectProposal(input = {}, opts = {}) {
   prop.rejectedReason = redactText(input.reason || 'user_rejected');
   prop.rejectedAt = new Date().toISOString();
   store.suppressed[prop.fingerprint] = {
+    scope: prop.scope,
     proposalId: prop.proposalId,
     rejectedAt: prop.rejectedAt,
     reason: prop.rejectedReason,

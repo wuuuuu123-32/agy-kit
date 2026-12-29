@@ -106,11 +106,15 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
   if (!index.seenFingerprints || typeof index.seenFingerprints !== 'object') index.seenFingerprints = {};
   const suppressed = readJsonQuiet(suppressedPath, {});
   const suppressedCandidateSet = new Set();
+  const suppressedTexts = new Set();
   for (const [k, v] of Object.entries(suppressed && typeof suppressed === 'object' ? suppressed : {})) {
     suppressedCandidateSet.add(k);
     if (v && typeof v === 'object') {
       if (typeof v.candidateFingerprint === 'string') suppressedCandidateSet.add(v.candidateFingerprint);
-      if (typeof v.textSha256 === 'string') suppressedCandidateSet.add(v.textSha256);
+      // 旧记录无作用域时只信任已有的候选指纹，不能推断为全局拒绝。
+      if (typeof v.scope === 'string' && typeof v.textSha256 === 'string') {
+        suppressedTexts.add(JSON.stringify([v.scope, v.textSha256]));
+      }
     }
   }
 
@@ -148,7 +152,7 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
 
     if (
       suppressedCandidateSet.has(fp) ||
-      suppressedCandidateSet.has(textSha) ||
+      suppressedTexts.has(JSON.stringify([project, textSha])) ||
       (rec?.fingerprint && suppressedCandidateSet.has(rec.fingerprint))
     ) {
       skippedSuppressed.count += 1;

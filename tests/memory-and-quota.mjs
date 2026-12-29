@@ -383,6 +383,10 @@ test('M5 增量记忆候选发现：半行恢复、截断轮转、>2MiB续读、
   const disc2 = discoverMemoryCandidates({ records: [{ text: '以后默认先查帮助再试参数', project: 'proj-a' }], project: 'proj-a', updateIndex: false }, { proposalsDir: propDir });
   assert.equal(disc2.data.silent, true);
   assert.equal(disc2.data.skippedSuppressed, 1);
+  const other = discoverMemoryCandidates({ records: [{text: cand.text}], project: 'proj-b', updateIndex: false }, { proposalsDir: propDir });
+  assert.equal(other.data.candidates.length, 1, '同文的其他项目不应被抑制');
+  const rejection = JSON.parse(fs.readFileSync(path.join(propDir, 'suppressed.json'), 'utf8'));
+  assert.equal(rejection[created.data.proposal.fingerprint].scope, 'proj-a');
 
   // 6) R3 >2 MiB 文件续读：首次标 hasRemaining=true，文件未变再次调用仍继续读完尾部
   const bigFile = path.join(dir, 'big.jsonl');
