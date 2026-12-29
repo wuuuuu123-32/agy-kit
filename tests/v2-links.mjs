@@ -8,13 +8,11 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
 const CHECKED_DOCS = [
   'README.md',
-  'docs/maintenance.md',
-  'docs/guides/quickstart-v2.md',
-  'docs/v2/migration.md',
-  'docs/v2/acceptance.md',
-  'docs/v2/acceptance-v2.0.1.md',
-  'docs/architecture/overview.md',
+  'AGENTS.md',
   'skills/agy-workflow/SKILL.md',
+  'skills/autonomous-verify-loop/SKILL.md',
+  ...fs.readdirSync(path.join(REPO_ROOT, 'docs'), { recursive: true })
+    .filter(name => name.endsWith('.md')).map(name => path.join('docs', name)),
 ];
 
 const LINK_RE = /\[[^\]]*\]\(([^)]+)\)/g;

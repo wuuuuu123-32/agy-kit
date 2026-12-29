@@ -7,7 +7,10 @@
 ```text
 scripts/agy-*.mjs            CLI 入口、帮助、参数校验与兼容
   ├─ scripts/cli/args.mjs    严格参数解析、冲突检测、--stdin 读取
+  ├─ scripts/cli/help.mjs    操作元数据、分层帮助与安全示例
+  ├─ scripts/bench/          离线统计，agy-delivery 提供回执，agy-pairs 比较配对
   ├─ scripts/work/           任务、续作、全范围索引、保守清理、SQLite
+  │    proposal-common.mjs   共用分类与文件读写，供 proposals 和 memory-candidates 调用
   │    scope.mjs             可信工作区与 Git 身份探测
   │    index-query.mjs       固定双查询聚合、分页、viewId、序号重验
   │    maintenance.mjs       purge 预演/一致性备份执行、单次观测缓存

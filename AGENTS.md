@@ -28,7 +28,7 @@
 | `plugins/personal-skills` | 本仓库原生 Rule+同步 | `rules/AGENTS.md` + `sync-skills.mjs` |
 | `plugins/open-artifacts` | 同步自 DSH（MCP App+Hook+Rule） | `track-hook.mjs`（仅匹配 `write_file`/`edit_file`）+ `scripts/conversation-title-core.mjs` |
 | `plugins/mailbox-notify` | 同步自 DSH（Hook+Worker） | 仅 `ask_question` 挂 `PreToolUse`/`PostToolUse`；`PreInvocation` 记偏移、`Stop` 增量结算 |
-| `plugins/tandem-codex` | 同步自 DSH（MCP+Skill） | 通过 `AGY_TANDEM_DIR` 桥接本地 `dsh-tandem` |
+| `plugins/tandem-codex` | MCP + Skill | [协作入口](plugins/tandem-codex/skills/tandem/SKILL.md)优先使用 `codex_collab`，旧 `tandem_*` 仅在明确指定时使用 |
 | `plugins/cover-pipeline` | 纯桥接上游（MCP+Skill） | 通过 `AGY_COVER_PIPELINE_DIR` 桥接 `dsh-cover-pipeline` |
 | `plugins/mcp-frames.mjs` | 公共字节分帧模块 | 供上述 5 个插件 `mcp-server.mjs` 共享，兼容 `Content-Length` 与逐行 JSON（安装时自动拷贝） |
 | `gemlatch-web/` | Gemini 网页自动化与交接 | `run-gemlatch.ps1`（单路）、`plan-swarm.mjs` + `run-swarm.ps1`（双路只读 Swarm）、`handoff.mjs` + `gemlatch-cli.mjs` + `mcp-server.mjs`（`.git/info/exclude` 零污染交接、脱敏台账与按需 Stdio MCP）、`prepare-web.mjs`/`extract-last-reply.mjs`/`cleanup-chat.mjs`、`ensure-gemlatch.ps1` |
