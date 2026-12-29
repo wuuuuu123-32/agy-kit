@@ -44,6 +44,7 @@ test('v2 文档相对链接全部有效', () => {
 test('规则模板与仓库约定均严格低于 15 KB（防 24 KB 截断）', () => {
   for (const rel of ['rules/GEMINI.example.md', 'AGENTS.md']) {
     const bytes = fs.statSync(path.join(REPO_ROOT, rel)).size;
-    assert.ok(bytes < 15360, `${rel} 超出 15 KB: ${bytes} bytes`);
+    const limit = rel === 'AGENTS.md' ? 15000 : 9000;
+    assert.ok(bytes < limit, rel + ' 达到字节上限 ' + limit + '，实际 ' + bytes);
   }
 });

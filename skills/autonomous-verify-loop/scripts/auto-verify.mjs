@@ -622,7 +622,8 @@ function runShipCheck(sub, flags) {
       const bytes = fs.statSync(geminiMd).size;
       report.metrics.geminiMdBytes = bytes;
       if (bytes >= 24000) addCheck(report, 'gemini_md_budget', 'fail', `GEMINI.md 已达 ${bytes} bytes (>= 24000 截断红线)`);
-      else if (bytes >= 15000) addCheck(report, 'gemini_md_budget', 'warn', `GEMINI.md 为 ${bytes} bytes (>= 15000 警戒线)`);
+      else if (bytes >= 15000) addCheck(report, 'gemini_md_budget', 'fail', 'GEMINI.md 达到 15000 字节硬上限，当前 ' + bytes + ' 字节');
+      else if (bytes >= 13500) addCheck(report, 'gemini_md_budget', 'warn', 'GEMINI.md 余量偏紧，当前 ' + bytes + ' 字节');
       else addCheck(report, 'gemini_md_budget', 'pass', `GEMINI.md 为 ${bytes} bytes (< 15000 安全)`);
     }
     return finalizeAndEmit(report, flags, repo);

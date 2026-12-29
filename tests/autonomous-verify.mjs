@@ -295,3 +295,15 @@ test('V203 & V206: full streaming SHA-256 catches 3MiB middle-byte mutation (sam
 
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test('ship preflight 与规则同步共用 15000 字节硬边界', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'av-rule-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-q'], { cwd: root });
+  for (const [size, expected] of [[14999, 0], [15000, 1]]) {
+    fs.writeFileSync(path.join(root, 'GEMINI.md'), Buffer.alloc(size, 65));
+    const r = runCli(['ship', 'preflight', '--repo', root, '--installed', root, '--no-receipt']);
+    assert.equal(r.json.metrics.geminiMdBytes, size);
+    assert.equal(r.status, expected, String(size));
+  }
+});
