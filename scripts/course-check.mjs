@@ -608,8 +608,19 @@ function parseArgs(argv) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    const opts = parseArgs(process.argv.slice(2));
+  const cliArgs = process.argv.slice(2);
+  if (cliArgs.includes('--help') || cliArgs.includes('-h')) {
+    console.log(JSON.stringify({
+      ok: true,
+      usage: 'node scripts/course-check.mjs --root <目录> [--manifest <清单.json>] [--baseline <旧基线.json>] [--brief] [--since <stamp>] [--full] [--detail <offset>] [--limit <n>] [--save-baseline <新基线.json>]',
+      examples: [
+        'node scripts/course-check.mjs --root . --brief',
+        'node scripts/course-check.mjs --root ./course --manifest ./manifest.json --brief',
+      ],
+      note: '纯只读清点；无清单不判全部完成，仅显式传 --save-baseline 时新建基线文件。',
+    }));
+  } else try {
+    const opts = parseArgs(cliArgs);
     const manifest = opts.manifest ? JSON.parse(fs.readFileSync(path.resolve(opts.manifest), 'utf8').replace(/^\uFEFF/, '')) : null;
     const baseline = opts.baseline ? JSON.parse(fs.readFileSync(path.resolve(opts.baseline), 'utf8').replace(/^\uFEFF/, '')) : null;
     const report = evaluateCourseCheck(opts.root, { manifest, baseline, includeDirs: opts.includeDirs });
@@ -623,7 +634,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (!report.ok) process.exitCode = 2;
   } catch (err) {
     const code = /^[a-z_]{3,40}$/.test(err?.message || '') ? err.message : 'course_check_failed';
-    console.error(JSON.stringify({ ok: false, code, baselineUpdated: false }));
+    console.error(JSON.stringify({
+      ok: false,
+      code,
+      baselineUpdated: false,
+      example: 'node scripts/course-check.mjs --root <目录> --brief',
+    }));
     process.exitCode = 1;
   }
 }

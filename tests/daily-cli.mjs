@@ -189,3 +189,56 @@ test('体检精简回执隐藏本地路径，损坏清单显示异常', t => {
   assert.notEqual(brief.overall_status, 'ok');
   assert.ok(!JSON.stringify(brief).includes(path.basename(workspace)));
 });
+
+test('M1 分层帮助、示例覆盖、前置旗标与无副作用错参恢复', async t => {
+  const { workspace, run } = setup(t);
+  const { WORK_GROUPS } = await import('../scripts/cli/help.mjs');
+  const cli = 'scripts/agy-work.mjs';
+
+  // 1) 三层帮助：根 -> 组 -> 具体操作
+  const rootHelp = run(cli, ['--help']);
+  assert.ok(rootHelp.data.groups.task && rootHelp.data.groups.snapshot && rootHelp.data.examples.length >= 1);
+
+  const taskHelp = run(cli, ['task', '--help']);
+  assert.equal(taskHelp.data.group, 'task');
+  assert.ok(taskHelp.data.actions.pickup && taskHelp.data.actions.clear);
+
+  const pickupHelp = run(cli, ['--short', 'task', 'pickup', '--help']);
+  assert.equal(pickupHelp.data.group, 'task');
+  assert.equal(pickupHelp.data.action, 'pickup');
+  assert.ok(Array.isArray(pickupHelp.data.examples) && pickupHelp.data.examples.length >= 1);
+
+  const clearHelp = run(cli, ['task', 'clear', '--help']);
+  assert.equal(clearHelp.data.group, 'task');
+  assert.equal(clearHelp.data.action, 'clear');
+  assert.ok(clearHelp.data.risk);
+
+  // 2) 全部公开操作均具备至少一条示例
+  for (const [g, spec] of Object.entries(WORK_GROUPS)) {
+    for (const [a, meta] of Object.entries(spec.actions)) {
+      assert.ok(Array.isArray(meta.examples) && meta.examples.length >= 1, `缺少示例: ${g} ${a}`);
+      assert.ok(meta.usage && meta.summary, `缺少 usage/summary: ${g} ${a}`);
+    }
+  }
+
+  // 3) 错参立即失败并给出单条正确示例（不倾倒整份帮助文档）
+  const badFlags = run(cli, ['task', 'pickup', '--unknown-flag'], '', 1);
+  assert.equal(badFlags.code, 'INVALID_INPUT');
+  assert.match(badFlags.data.example, /task pickup/);
+  assert.ok(!('groups' in badFlags.data) && !('actions' in badFlags.data));
+
+  const badConflict = run(cli, ['task', 'pickup', '--workspace', workspace, '--stdin'], JSON.stringify({ workspace: 'C:/other' }), 1);
+  assert.equal(badConflict.code, 'INVALID_INPUT');
+  assert.match(badConflict.data.example, /task pickup/);
+
+  const badCourse = run('scripts/course-check.mjs', ['--help']);
+  assert.equal(badCourse.ok, true);
+  assert.ok(badCourse.examples.length >= 1);
+
+  const badPageQa = run('scripts/page-qa.mjs', ['--help']);
+  assert.equal(badPageQa.ok, true);
+  assert.ok(badPageQa.examples.length >= 1);
+
+  // 4) 整个过程无任何数据库或文件写入副作用
+  assert.deepEqual(fs.readdirSync(workspace), []);
+});

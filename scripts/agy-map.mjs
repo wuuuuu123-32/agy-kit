@@ -239,7 +239,8 @@ async function main() {
     files:paths.length,top:preview(roots,16),changed:preview(changes,10),hits}));
 }
 main().catch(()=>{
-  if(terms[0]==='--outline') console.error('声明定位失败。使用 --outline [--from 行号] 已跟踪的相对路径，限 JS/TS、Python 或 PowerShell 普通 UTF-8 源码。');
-  else console.error('定位失败。请在 Git 项目根目录使用 0–6 个短字面词，检查 Git 或缩小检索范围（每项上限 4 MiB、8 秒）。');
+  if(terms[0]==='--outline') console.error('声明定位失败。使用 --outline [--from 行号] 已跟踪的相对路径，限 JS/TS、Python 或 PowerShell 普通 UTF-8 源码。示例：node scripts/agy-map.mjs --outline scripts/agy-work.mjs');
+  else if(terms[0]==='--brief') console.error('项目汇总失败。请在 Git 项目根目录使用最多 6 个短字面词。示例：node scripts/agy-map.mjs --brief --query parseStrictCliArgs');
+  else console.error('定位失败。请在 Git 项目根目录使用 0–6 个短字面词，检查 Git 或缩小检索范围（每项上限 4 MiB、8 秒）。示例：node scripts/agy-map.mjs parseStrictCliArgs');
   process.exitCode=1;
 });

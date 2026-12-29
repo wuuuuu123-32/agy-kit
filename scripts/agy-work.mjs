@@ -5,20 +5,9 @@ import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { envelope, redactText } from './work/redact.mjs';
 import { parseStrictCliArgs, readStdinJsonSync, mergeNoConflict } from './cli/args.mjs';
+import { getWorkHelp, getExampleForError } from './cli/help.mjs';
 
 const usage = 'agy-work.mjs <task|snapshot|review|verify|prefs|trace|proposal> <操作> [--stdin] [--db <路径>]';
-const help = {
-  usage,
-  readOnly: [
-    'snapshot inbox --workspace <绝对路径> [--short] [--offset N] [--limit N]  一次查全分组计数与首页待办编号',
-    'snapshot select --stdin  依据上页 viewId/offset/limit 与 ordinal 重验并只读返回续作卡',
-    'snapshot show [任务编号] [--short] [--verify]  查看当前项目或深度核对指定任务',
-    'task pickup [任务编号] --workspace <绝对路径> [--date YYYY-MM-DD] [--short]  核对续作条件，不激活任务',
-    'task preview [任务编号] --workspace <路径>  预览任务并核对证据',
-    'snapshot control-center [--short]  兼容旧版优先级总览',
-  ],
-  hint: '用 --stdin 显式传入 JSON 对象。项目操作默认限定 --workspace 范围；写入操作请先核对工作区、编号和修订号。',
-};
 
 const BOOL_FLAGS = new Set([
   'short', 'observeJobs', 'activate', 'stdin', 'verify',
@@ -236,9 +225,42 @@ async function handleSelect(payload, opts) {
   };
 }
 
+function failInput(error, group, action, code = 'INVALID_INPUT') {
+  return envelope({
+    ok: false,
+    code,
+    data: {
+      error,
+      example: getExampleForError(group, action),
+    },
+  });
+}
+
+function extractHelpTarget(argv) {
+  const pos = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--') break;
+    if (a === '--help' || a === '-h') continue;
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      const key = eq >= 0 ? a.slice(2, eq) : a.slice(2);
+      if (eq < 0 && VALUE_FLAGS.has(key) && argv[i + 1] && !argv[i + 1].startsWith('--')) i += 1;
+      continue;
+    }
+    pos.push(a);
+    if (pos.length >= 2) break;
+  }
+  return pos;
+}
+
 async function dispatch(argv) {
-  // 先处理帮助，避免诸如 task clear --help 进入写入分支。
-  if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') return envelope({ data: help });
+  // 先处理分层帮助，避免诸如 task clear --help 读 stdin、开数据库或进入写入分支。
+  if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
+    const cleaned = argv[0] === 'help' ? argv.slice(1) : argv;
+    const [hg, ha] = extractHelpTarget(cleaned);
+    return envelope({ data: getWorkHelp(hg, ha) });
+  }
 
   // 第一遍先分离旗标与位置参数，避免前置 --short / --db 等旗标掩盖真实 group/action。
   const probe = parseStrictCliArgs(argv, {
@@ -247,7 +269,8 @@ async function dispatch(argv) {
     allowUnknown: true,
   });
   if (!probe.ok) {
-    return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: probe.error } });
+    const [pg, pa] = extractHelpTarget(argv);
+    return failInput(probe.error, pg, pa);
   }
   const [prelimGroup, prelimAction] = probe.positional;
   const strictKnown = Boolean(STRICT_ACTIONS.get(prelimGroup)?.has(prelimAction));
@@ -257,7 +280,7 @@ async function dispatch(argv) {
     ? parseStrictCliArgs(argv, { boolFlags: BOOL_FLAGS, valueFlags: VALUE_FLAGS, allowUnknown: false })
     : probe;
   if (!parsed.ok) {
-    return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: parsed.error } });
+    return failInput(parsed.error, prelimGroup, prelimAction);
   }
   const { positional, flags: rawFlags } = parsed;
   const flags = Object.create(null);
@@ -270,50 +293,38 @@ async function dispatch(argv) {
     return envelope({
       ok: false,
       code: 'INVALID_INPUT',
-      data: { usage, hint: '使用 --help 查看只读示例。' },
+      data: { usage, example: 'node scripts/agy-work.mjs --help', hint: '使用 --help 查看分层操作组与只读示例。' },
     });
   }
   if (extraOverflow !== undefined) {
-    return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: `不支持的额外位置参数: ${extraOverflow}` } });
+    return failInput(`不支持的额外位置参数: ${extraOverflow}`, group, action);
   }
 
   if (group === 'task' && action === 'clear') {
     if (extraArg !== undefined || Object.keys(flags).some((k) => !['db', 'config', 'confirmClearAll', 'backupConfirmed'].includes(k))) {
-      return envelope({
-        ok: false,
-        code: 'INVALID_INPUT',
-        data: { error: 'task clear 清空整个工作库的任务索引，不支持按项目或编号清除。请核对 --db 路径。' },
-      });
+      return failInput('task clear 清空整个工作库的任务索引，不支持按项目或编号清除。请核对 --db 路径。', group, action);
     }
   }
   if (group === 'task' && action === 'purge' && extraArg !== undefined) {
-    return envelope({
-      ok: false,
-      code: 'INVALID_INPUT',
-      data: { error: 'task purge 不支持位置参数或按编号清理。请仅传 --workspace 与可选 --finishedTaskDays。' },
-    });
+    return failInput('task purge 不支持位置参数或按编号清理。请仅传 --workspace 与可选 --finishedTaskDays。', group, action);
   }
   if (group === 'snapshot' && ['inbox', 'select', 'control-center'].includes(action) && extraArg !== undefined) {
-    return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: `snapshot ${action} 不支持额外位置参数` } });
+    return failInput(`snapshot ${action} 不支持额外位置参数`, group, action);
   }
 
   let stdinPayload;
   try { stdinPayload = readStdinJsonSync(Boolean(flags.stdin)); }
-  catch { return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: '--stdin 需要有效的 JSON 对象' } }); }
+  catch { return failInput('--stdin 需要有效的 JSON 对象', group, action); }
 
   const merged = mergeNoConflict(stdinPayload, flags);
   if (!merged.ok) {
-    return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: merged.error } });
+    return failInput(merged.error, group, action);
   }
   const payload = merged.payload;
   if (extraArg !== undefined) {
     const posKey = group === 'prefs' ? 'key' : group === 'case' ? 'caseId' : group === 'review' ? 'designRef' : 'taskId';
     if (Object.hasOwn(payload, posKey) && payload[posKey] !== undefined && String(payload[posKey]) !== String(extraArg)) {
-      return envelope({
-        ok: false,
-        code: 'INVALID_INPUT',
-        data: { error: `位置参数与 --stdin/旗标字段 ${posKey} 冲突` },
-      });
+      return failInput(`位置参数与 --stdin/旗标字段 ${posKey} 冲突`, group, action);
     }
     if (!payload[posKey]) payload[posKey] = extraArg;
   }
@@ -323,31 +334,31 @@ async function dispatch(argv) {
   if (allowedKeys) {
     const badKey = Object.keys(payload).find((k) => !allowedKeys.has(k));
     if (badKey !== undefined) {
-      return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: `${keySpec} 不支持的字段: ${badKey}` } });
+      return failInput(`${keySpec} 不支持的字段: ${badKey}`, group, action);
     }
     for (const bk of BOOLEAN_PAYLOAD_KEYS) {
       if (Object.hasOwn(payload, bk) && payload[bk] !== undefined && typeof payload[bk] !== 'boolean') {
-        return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: `${bk} 须为布尔值` } });
+        return failInput(`${bk} 须为布尔值`, group, action);
       }
     }
     for (const rk of ['expectedRevision', 'childRevision', 'reviewedRevision']) {
       if (!Object.hasOwn(payload, rk) || payload[rk] === undefined) continue;
       if (typeof payload[rk] === 'string' && Object.hasOwn(flags, rk)) {
         const parsedRev = parseIntStrict(payload[rk], rk, { min: 1 });
-        if (!parsedRev.ok) return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: parsedRev.error } });
+        if (!parsedRev.ok) return failInput(parsedRev.error, group, action);
         payload[rk] = parsedRev.value;
       } else if (typeof payload[rk] !== 'number' || !Number.isSafeInteger(payload[rk]) || payload[rk] < 1) {
-        return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: `${rk} 须为正整数` } });
+        return failInput(`${rk} 须为正整数`, group, action);
       }
     }
     if (Object.hasOwn(payload, 'offset') && payload.offset !== undefined && typeof payload.offset === 'string' && Object.hasOwn(flags, 'offset')) {
       const o = parseIntStrict(payload.offset, 'offset', { min: 0 });
-      if (!o.ok) return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: o.error } });
+      if (!o.ok) return failInput(o.error, group, action);
       payload.offset = o.value;
     }
     if (Object.hasOwn(payload, 'limit') && payload.limit !== undefined && typeof payload.limit === 'string' && Object.hasOwn(flags, 'limit')) {
       const l = parseIntStrict(payload.limit, 'limit', { min: 1, max: 500 });
-      if (!l.ok) return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: l.error } });
+      if (!l.ok) return failInput(l.error, group, action);
       payload.limit = l.value;
     }
   }
@@ -356,12 +367,12 @@ async function dispatch(argv) {
   if (group === 'task' && action === 'purge') {
     if (Object.hasOwn(payload, 'finishedTaskDays') && typeof payload.finishedTaskDays === 'string') {
       const d = parseIntStrict(payload.finishedTaskDays, 'finishedTaskDays', { min: 1, max: 3650 });
-      if (!d.ok) return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: d.error } });
+      if (!d.ok) return failInput(d.error, group, action);
       payload.finishedTaskDays = d.value;
     }
     if (Object.hasOwn(payload, 'at') && typeof payload.at === 'string') {
       const a = parseIntStrict(payload.at, 'at', { min: 1 });
-      if (!a.ok) return envelope({ ok: false, code: 'INVALID_INPUT', data: { error: a.error } });
+      if (!a.ok) return failInput(a.error, group, action);
       payload.at = a.value;
     }
   }

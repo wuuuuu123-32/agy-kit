@@ -11,12 +11,23 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __pageQaFile = fileURLToPath(import.meta.url);
 
 const argv = process.argv.slice(2);
+if (argv.includes('--help') || argv.includes('-h')) {
+  console.log(JSON.stringify({
+    ok: true,
+    usage: 'node scripts/page-qa.mjs <dir> <reset|scan|approve> [options]',
+    examples: [
+      'node scripts/page-qa.mjs ./pages scan --short',
+      'node scripts/page-qa.mjs ./pages approve --scan <scan_id> 1 2',
+    ],
+  }));
+  process.exit(0);
+}
 const dir = argv[0];
 const cmd = argv[1];
 const rest = argv.slice(2);
 
 if (!dir || !['reset', 'scan', 'approve'].includes(cmd)) {
-  console.error('Usage: node page-qa.mjs <dir> <reset|scan|approve> [options]');
+  console.error('Usage: node page-qa.mjs <dir> <reset|scan|approve> [options]\nExample: node scripts/page-qa.mjs ./pages scan --short');
   process.exit(1);
 }
 

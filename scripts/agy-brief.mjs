@@ -132,7 +132,7 @@ function main([file,...args]){
       '保留原文件和原命令退出码，按行补读。不会自动脱敏。'}));
     return;
   }
-  if(!file||args.length%2) throw Error('用法 agy-brief.mjs 文件 [--budget 字符数] [--lines 起:止] [--exit 退出码]');
+  if(!file||args.length%2) throw Error('用法 agy-brief.mjs <文件> [--budget 字符数] [--lines 起:止] [--exit 退出码]；示例：node scripts/agy-brief.mjs build.log --budget 1800');
   const opts={};
   let code=0;
   for(let i=0;i<args.length;i+=2){

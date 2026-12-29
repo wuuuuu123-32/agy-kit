@@ -251,7 +251,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const usage = 'agy-regress.mjs [--fast-dual] [--release] [--run]  默认仅输出计划，--run 串行执行；--fast-dual 供日常开发去重（pwsh 7 全量 + PS 5.1 仅宿主），--release 始终强制双 Shell 全量回归。';
   if (args.includes('--help')) console.log(JSON.stringify({ usage }));
   else if (args.some((a) => !['--run', '--release', '--fast-dual'].includes(a))) {
-    console.error(usage);
+    console.error(`${usage}\n示例：node scripts/agy-regress.mjs --fast-dual --run`);
     process.exitCode = 2;
   } else {
     const selected = plan(changes(), args.includes('--release'), { fastDual: args.includes('--fast-dual') });
