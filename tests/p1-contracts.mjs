@@ -178,3 +178,71 @@ test('配对统计分列缓存与用量，拒绝重复编号、缺失覆盖、�
   assert.equal(bad.zeroDeliveryCost.input,220);
   assert.equal(bad.matched,0);
 });
+
+test('M3 三态裁决 --criteria 与规则模板字节预算守卫', () => {
+  const arm = (input, units, extra = {}) => ({
+    model: 'helium', level: 'high', snapshot: 's1', rubric: 'v1', project: 'p1',
+    rework: 0, violations: 0, durationMs: 1000, ...extra,
+    report: {
+      ok: true, incomplete: false, units,
+      coverage: { expected: 1, included: 1, nested: 0, partial: false, openTail: false },
+      total: { input, output: 100, cache: 50, n: 4, missing: 0 },
+    },
+  });
+  const crit = { claim: 'H3 输入量下降>=10%', minPairs: 3, thresholds: { input: 10 } };
+
+  // 1) 恰好达成 -> VERIFIED
+  const exact = [1, 2, 3].map((i) => ({ id: 'e' + i, a: arm(100, 1), b: arm(90, 1) }));
+  const rExact = compare(exact, crit);
+  assert.equal(rExact.verdict, 'VERIFIED');
+  assert.equal(rExact.medianPct, 10);
+  assert.equal(rExact.quotaSaved, null);
+
+  // 2) 未达成 -> NOT VERIFIED
+  const miss = [1, 2, 3].map((i) => ({ id: 'm' + i, a: arm(100, 1), b: arm(95, 1) }));
+  const rMiss = compare(miss, crit);
+  assert.equal(rMiss.verdict, 'NOT VERIFIED');
+  assert.equal(rMiss.verdictReason, 'threshold_not_met');
+
+  // 3) 样本不足 -> INCONCLUSIVE
+  assert.equal(compare(exact.slice(0, 2), crit).verdict, 'INCONCLUSIVE');
+
+  // 4) 返工增加 / 违规 / 零交付 -> NOT VERIFIED
+  const rw = [1, 2, 3].map((i) => ({ id: 'r' + i, a: arm(100, 1), b: arm(80, 1, { rework: i === 1 ? 1 : 0 }) }));
+  assert.equal(compare(rw, crit).verdict, 'NOT VERIFIED');
+  const vio = [1, 2, 3].map((i) => ({ id: 'v' + i, a: arm(100, 1), b: arm(80, 1, { violations: i === 1 ? 1 : 0 }) }));
+  assert.equal(compare(vio, crit).verdict, 'NOT VERIFIED');
+  const zd = [1, 2, 3].map((i) => ({ id: 'z' + i, a: arm(100, 1), b: arm(80, i === 1 ? 0 : 1) }));
+  assert.equal(compare(zd, crit).verdict, 'NOT VERIFIED');
+
+  // 5) 快照不一致 / qcMismatch -> INCONCLUSIVE
+  const mm = [1, 2, 3].map((i) => ({ id: 'x' + i, a: arm(100, 1), b: arm(80, 1, { snapshot: i === 1 ? 's2' : 's1' }) }));
+  assert.equal(compare(mm, crit).verdict, 'INCONCLUSIVE');
+  const qcm = [1, 2, 3].map((i) => ({ id: 'q' + i, a: arm(100, 1), b: arm(80, 1, { qcMismatch: i === 1 ? 1 : 0 }) }));
+  assert.equal(compare(qcm, crit).verdict, 'INCONCLUSIVE');
+
+  // 6) 过期判据 -> throw expired_criteria
+  assert.throws(() => compare(exact, { ...crit, expiresAt: '2020-01-01T00:00:00Z' }), /expired_criteria/);
+
+  // 7) 规则模板字节预算 (< 9,000 B，远低于 15,000 B 硬上限)
+  const tplBytes = fs.statSync(path.resolve('rules/GEMINI.example.md')).size;
+  assert.ok(tplBytes < 9000, `GEMINI.example.md 超出 9000B 建议预算: ${tplBytes}`);
+
+  // 8) CLI --criteria 端到端
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pairs-'));
+  try {
+    const pFile = path.join(tmpDir, 'pairs.json');
+    const cFile = path.join(tmpDir, 'crit.json');
+    fs.writeFileSync(pFile, JSON.stringify(exact));
+    fs.writeFileSync(cFile, JSON.stringify(crit));
+    const okRun = spawnSync(process.execPath, ['scripts/bench/agy-pairs.mjs', pFile, '--criteria', cFile], { encoding: 'utf8', windowsHide: true });
+    assert.equal(okRun.status, 0);
+    assert.equal(JSON.parse(okRun.stdout).verdict, 'VERIFIED');
+    fs.writeFileSync(pFile, JSON.stringify(miss));
+    const missRun = spawnSync(process.execPath, ['scripts/bench/agy-pairs.mjs', pFile, '--criteria', cFile], { encoding: 'utf8', windowsHide: true });
+    assert.equal(missRun.status, 2);
+    assert.equal(JSON.parse(missRun.stdout).verdict, 'NOT VERIFIED');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

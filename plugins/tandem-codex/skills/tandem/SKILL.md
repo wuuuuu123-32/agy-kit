@@ -72,3 +72,10 @@ description: AGY-Codex 官方桥接与个人对话协作。凡用户说「绑定
 - `codex_consult`：显式独立盲审（`explicitIsolation=true`）或低层咨询（已受服务端守卫保护，禁止绕过绑定）
 - `codex_status`：`local` / `probe` / `quota`（`local` 含 `sessionIdentity` 诊断）
 - `codex_preferences`：桥接偏好 `get` / `set` / `reset`（`user` / `project` / `topic`）
+
+## 六、Advisor 有界只读审查约定（复用 `codex_collab`）
+- 仅在 3 个关键节点按需触发（用户已授权且沿用当前绑定，不擅自新建/换绑/盲审）：
+  1. **重大/不可逆决策前**（先有具体方案）；
+  2. **卡死时**（同一根因修 2 次仍败，或正打算加无依据 `retry`/`sleep`/宽泛 `try-except`/跳过测试/降验收条件）；
+  3. **宣称完成前**（修改逻辑或多文件且已授权时复核 1 次）。
+- 顾问只读裁决不改文件；每次带稳定 `requestId`，状态未知先 `recover` 不重发；普通任务建议 ≤2 次，重大任务 3 节点各 1 次。外部回复仍须通过 `agy-work.mjs review verify` 映射本地实测证据。

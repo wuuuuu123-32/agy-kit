@@ -64,3 +64,10 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 2. **如实记录追踪事件**：在长任务路由跳过（如 `SHORT_LOCAL` / `CHANNEL_OFFLINE`）、外部提交、终态与采纳确认时，按需调用 `trace log --stdin`；未观测值保留 `null`，严禁补 `0`。
 3. **诚实汇报红线**：只有命令实际返回成功才宣称“已保存 / 已恢复 / 已核验”；失败时保留原状态；无记录不等于没调用。
 4. **单模块开关**：环境变量 `AGY_WORK_DISABLE=tasks,review,prefs,trace` 或 `%LOCALAPPDATA%\agy-kit\work\config.json` 中 `disabled_modules` 可单独停用，保留已受理作业只读查询。
+
+## Helium 精简工作流与跨模型审查
+- **分层帮助与错参恢复**：不确定参数时用 `node scripts/agy-work.mjs <组> <操作> --help`（零副作用）；报错优先按返回 `example` 一次修正，勿反复通读全量手册。
+- **合批与精读**：独立只读查询同轮合批，位置未知优先一次 `agy-map.mjs --brief --query 词1 --query 词2`（≤6 词）；大文件按 `outline`/`symbol`/`range`/`diff` 精读并适用 `--if-unchanged`。有依赖或写入风险的步骤保持分步。
+- **小任务直完**：一次性小修改不建复杂任务卡、不重复计划，仅核验受影响路径。禁仅凭上下文大小或模型耗时自动换模。
+- **Advisor 三节点**：仅在 ①重大/不可逆决策前 ②同一根因修 2 次卡死或准备用 `retry`/`sleep`/宽泛 `try-except`/降验收时 ③已授权任务的逻辑/多文件完成前，通过 `codex_collab` 请求只读裁决（普通 ≤2 次，重大 ≤3 次，未知先 `recover`）。
+- **五步精简法**：仅优化、架构设计与流程改造任务按「质疑需求 → 删除 → 优化 → 加速 → 自动化」推进并简述删减了什么；普通日常任务不强制输出五步报告。
