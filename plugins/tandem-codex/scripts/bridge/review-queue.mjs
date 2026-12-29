@@ -13,6 +13,54 @@ import {
 import { createQueueClient, resolveRuntimeCandidate } from './runtime.mjs';
 import { selectFinalAnswerFromItems } from './worker.mjs';
 
+// turn/start 的宿主必须活到该轮结束，不能跟随 MCP 等待片结束。
+// 只登记正在执行的首轮；不保存提示词，也不启动常驻轮询器。
+const initialOwners = new Map();
+export function retainInitialTurn(client, job) {
+  const id = job.job_id;
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = async (disconnected = false) => {
+      if (settled) return;
+      settled = true;
+      client.off('notification', onEvent);
+      client.off('disconnect', onDisconnect);
+      let result = null;
+      try {
+        if (!disconnected) {
+          result = await pollBoundReviewOnce({ jobId: id, accountHash: job.account_hash, client });
+        }
+      } catch {
+        // 已投递，正文尚未落盘时仍可按原 jobId recover。
+      } finally {
+        initialOwners.delete(id);
+        resolve(result);
+        await client.close().catch(() => {});
+      }
+    };
+    const onDisconnect = () => void finish(true);
+    const onEvent = msg => {
+      if (msg?.method === 'turn/completed' && msg.params?.threadId === job.target_thread_id
+          && msg.params?.turn?.id === job.target_turn_id) void finish();
+    };
+    // 等待者和 recover 也能用原连接补查，避免通知丢失后永远卡在内存中。
+    initialOwners.set(id, {
+      client,
+      async probe() {
+        if (settled) return;
+        const { match } = await scanTurnsForClientMessage(client, job.target_thread_id,
+          job.client_user_message_id, { expectedTurnId: job.target_turn_id });
+        if (match.turnId === job.target_turn_id &&
+            ['completed', 'failed', 'answer_uncertain'].includes(match.status)) await finish();
+      },
+    });
+    client.on('notification', onEvent);
+    client.once('disconnect', onDisconnect);
+    if (client.closed) onDisconnect();
+    else for (const msg of client.drainBufferedNotifications()) onEvent(msg);
+  });
+}
+
 export function isBoundReviewFeatureEnabled() {
   return process.env.AGY_CODEX_BOUND_REVIEW !== '0';
 }
@@ -73,6 +121,7 @@ function isNonRetryableBridgeError(err) {
 }
 
 export function formatDeliveryStateLabel(state, taskKind = null, phase = null) {
+  if (phase === 'origin_unresolved') return '旧轮未取得正文，已释放占用，可按原任务补查';
   if (phase === 'stopped_waiting_no_interrupt') return '已停止本地等待（原 Codex 仍可能继续）';
   if (phase === 'retracted_from_queue') return '已从队列撤回';
   if (phase === 'verifying_origin_status') return '已送达，正在核实审核状态，未重发';
@@ -111,7 +160,7 @@ export function formatBoundJobSummary(job, { observationSource = 'cache', nextWa
   const verifying = isVerifyingBoundJob(job);
   const canContinue = shouldContinueWaitingBoundJob(job);
   const userStopped = isUserStoppedBoundJob(job);
-  const needsRecheck = verifying || (job.state === 'delivery_unknown' && !userStopped);
+  const needsRecheck = job.phase === 'origin_unresolved' || verifying || (job.state === 'delivery_unknown' && !userStopped);
   const suggestedPollMs = canContinue
     ? (nextWaitDelayMs ?? computeBackoffMs(verifying ? 1 : 0, verifying))
     : null;
@@ -432,6 +481,23 @@ export async function submitBoundReview({
     handoff: sanitized,
   }));
 
+  // 有新请求才复核同一会话遗留的运行单，不重投旧任务。RPC 期间不持有数据库锁。
+  const prior = db.prepare(`
+    SELECT * FROM jobs WHERE target_thread_id = ? AND route = 'boundReview'
+      AND state = 'running' AND account_hash = ? AND session_key = ? LIMIT 1
+  `).get(liveBinding.target_thread_id, accountHash, sessionKey);
+  if (prior &&
+      !getJobByRequestId(db, accountHash, ws.workspaceKey, reqId)) {
+    try {
+      await pollBoundReviewOnce({ jobId: prior.job_id, accountHash, client, deepScan: true });
+    } catch { /* 不确定时仍由事务内 THREAD_BUSY 保护 */ }
+    const current = getReviewBindingById(db, binding.binding_id);
+    if (!current || current.status !== 'active' || current.revision !== liveBinding.revision ||
+        current.target_thread_id !== liveBinding.target_thread_id) {
+      throw new BridgeError(CODES.BINDING_STALE, '复核期间绑定发生变化，未投递');
+    }
+  }
+
   // 事务性幂等检查 + 落盘 submitting（严禁 RPC 先发后落盘）
   db.exec('BEGIN IMMEDIATE');
   let jobId;
@@ -662,6 +728,7 @@ function applyBoundPollTransition(db, jobId, patch, { isFinalCompletion = false 
       return { applied: false, reason: 'already_completed', job: cur };
     }
     if (!isFinalCompletion && (
+      cur.phase === 'origin_unresolved' ||
       cur.phase === 'mixed_user_turn' ||
       cur.phase === 'turn_id_conflict' ||
       cur.phase === 'origin_turn_failed'
@@ -681,6 +748,17 @@ function applyBoundPollTransition(db, jobId, patch, { isFinalCompletion = false 
       db.exec('COMMIT');
       return { applied: true, conflict: true, job: conflictJob };
     }
+    // 相同核实信号不反复刷新 updated_at，以它记录本段连续核实的起点。
+    if (patch.delivery_state === 'verifying' && cur.phase === patch.phase &&
+        cur.state === 'running' && cur.target_turn_id === patch.target_turn_id) {
+      db.exec('COMMIT');
+      return { applied: false, reason: 'still_verifying', job: cur };
+    }
+    if (patch.phase === 'origin_unresolved' && (cur.phase !== patch.expectedPhase ||
+        cur.updated_at !== patch.expectedUpdated || cur.target_turn_id !== patch.target_turn_id)) {
+      db.exec('COMMIT');
+      return { applied: false, reason: 'newer_observation', job: cur };
+    }
     const updated = updateJob(db, jobId, patch);
     db.exec('COMMIT');
     return { applied: true, job: updated };
@@ -697,6 +775,7 @@ async function scanTurnsForClientMessage(client, targetThreadId, clientUserMessa
   const maxPages = (deepScan || expectedTurnId) ? DEFAULTS.boundReviewMaxTurnScanPages : 1;
   let listCursor = null;
   let pagesRead = 0;
+  let newerCompleted = false;
   for (let i = 0; i < maxPages; i += 1) {
     const params = {
       threadId: targetThreadId,
@@ -709,8 +788,11 @@ async function scanTurnsForClientMessage(client, targetThreadId, clientUserMessa
     pagesRead += 1;
     const m = matchTurnByClientMessageId(tResp?.data, clientUserMessageId, targetThreadId, { expectedTurnId });
     if (m.status !== 'not_found') {
-      return { match: m, pagesRead };
+      const index = tResp.data.findIndex(t => t?.id === m.turnId);
+      const newer = tResp.data.slice(0, Math.max(0, index));
+      return { match: m, pagesRead, newerCompleted: newerCompleted || newer.some(t => t?.status === 'completed') };
     }
+    if (Array.isArray(tResp?.data) && tResp.data.some(t => t?.status === 'completed')) newerCompleted = true;
     if (!tResp?.nextCursor || tResp.nextCursor === listCursor) break;
     listCursor = tResp.nextCursor;
   }
@@ -748,7 +830,19 @@ export async function pollBoundReviewOnce({
   if (isUserStoppedBoundJob(job)) {
     return { ...formatBoundJobSummary(job, { observationSource: 'cache' }), result: null };
   }
-  const canPoll = ACTIVE_JOB_STATES.has(job.state)
+  // 其他 app-server 读取尚未落盘的首轮可能误见 interrupted。
+  const owner = initialOwners.get(jobId);
+  if (owner && owner.client !== client) {
+    if (deepScan || nowFn() - job.started_at > DEFAULTS.maxWaitMs) await owner.probe();
+    const latest = getJob(db, jobId);
+    if (latest?.result_stored) {
+      const cached = loadEncryptedResult(jobId);
+      return { ...formatBoundJobSummary(latest, { observationSource: 'cache' }),
+        result: cached?.text ? sliceResultPage(cached.text, cursor) : null };
+    }
+    return { ...formatBoundJobSummary(latest || job, { observationSource: 'cache' }), result: null };
+  }
+  const canPoll = job.phase === 'origin_unresolved' || ACTIVE_JOB_STATES.has(job.state)
     || job.state === 'delivery_unknown'
     || (job.state === 'uncertain' && job.phase === 'answer_uncertain')
     || canReconcileOriginInterrupted(job);
@@ -814,7 +908,7 @@ export async function pollBoundReviewOnce({
       }
     }
 
-    const { match: m } = await scanTurnsForClientMessage(
+    const { match: m, newerCompleted } = await scanTurnsForClientMessage(
       activeClient,
       job.target_thread_id,
       job.client_user_message_id,
@@ -868,6 +962,22 @@ export async function pollBoundReviewOnce({
           source: 'encrypted_cache',
         };
       }
+      return { ...formatBoundJobSummary(tx.job, { observationSource: 'live' }), result: null };
+    }
+
+    // 仅限同线程、同消息、同轮。新轮正文绝不能算作旧任务结果。
+    const verifyingPhase = m.status === 'interrupted' ? 'verifying_origin_status'
+      : m.status === 'answer_uncertain' ? 'verifying_final_answer' : null;
+    if (verifyingPhase && job.target_turn_id && m.turnId === job.target_turn_id &&
+        job.phase === verifyingPhase && !initialOwners.has(jobId) &&
+        (newerCompleted || nowFn() - job.updated_at >= DEFAULTS.boundReviewWaitBudgetMs)) {
+      const tx = applyBoundPollTransition(db, jobId, {
+        expectedPhase: job.phase, expectedUpdated: job.updated_at, target_turn_id: m.turnId,
+        state: 'uncertain', phase: 'origin_unresolved', delivery_state: 'paused',
+        code: CODES.ANSWER_UNCERTAIN, completed_at: null,
+        error_message: '反复核实未取得该轮正文，已释放占用。可按原 jobId 补查，不会自动重发。',
+      });
+      recordAudit(tx.job, 'unresolved_released');
       return { ...formatBoundJobSummary(tx.job, { observationSource: 'live' }), result: null };
     }
 
@@ -1048,11 +1158,11 @@ export async function waitForBoundReview({
   const doSleep = sleepFn || ((ms) => new Promise((r) => setTimeout(r, ms)));
 
   let ownedClient = null;
-  const activeClient = client || (() => {
+  const activeClient = client || (initialOwners.has(jobId) ? null : (() => {
     const rt = resolveRuntimeCandidate();
     ownedClient = createQueueClient(rt);
     return ownedClient;
-  })();
+  })());
 
   let attempt = initialAttempt;
   let last = null;

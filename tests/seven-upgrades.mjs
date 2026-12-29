@@ -281,6 +281,7 @@ specTest('U2-02', async (t) => {
   const sb = makeBridgeSandbox(t, { userId: 'user-A' });
   let captured = null;
   const created = await executeCodexBridgeTool('codex_consult', {
+    agySessionKey: 'fixture-cross-account',
     requestId: 'req-a-1',
     workspace: sb.ws,
     intent: 'design',

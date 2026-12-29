@@ -1500,3 +1500,75 @@ test('T6 乱序与正文延迟：completed 不被迟到 interrupted 倒退；完
   assert.equal(pStale.result.text, '正式结论：通过');
   assert.equal(getJob(db, s.data.jobId).state, 'completed');
 });
+
+for (const drop of [false, true]) test('T7 真实 stdio 延迟首轮，丢失完成通知=' + drop, async () => {
+  const env = { ...process.env };
+  process.env.AGY_CODEX_BIN = path.resolve('tests/codex-bridge-fake-server.mjs');
+  process.env.FAKE_CODEX_SCENARIO = JSON.stringify({
+    authType: 'chatgpt', policy: { verified: true }, personalDelayMs: 600, dropPersonalNotification: drop,
+    fixedThreadId: 'th-retain' + drop, replyText: '首轮延迟结果',
+  });
+  try {
+    const res = await executeCodexBridgeTool('codex_collab', {
+      action: 'create_bind_and_send', workspace: tmpWsDir,
+      agySessionKey: 'agy-retain' + drop, newTitle: '测试首轮等待片', requestId: 'req-retain' + drop,
+      taskKind: 'plan', waitMs: 10, handoff: { goal: '验证首轮进程' },
+    });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    const { jobId } = res.data.job;
+    assert.equal(res.data.job.state, 'running');
+    const db = openStore();
+    const until = Date.now() + 5000;
+    while (getJob(db, jobId).state === 'running' && Date.now() < until) {
+      await new Promise(r => setTimeout(r, 80));
+      if (drop) await pollBoundReviewOnce({ jobId, deepScan: true });
+    }
+    assert.equal(getJob(db, jobId).state, 'completed');
+    const got = await pollBoundReviewOnce({ jobId });
+    assert.equal(got.result.text, '首轮延迟结果');
+  } finally {
+    for (const k of ['AGY_CODEX_BIN', 'FAKE_CODEX_SCENARIO']) {
+      if (env[k] === undefined) delete process.env[k];
+      else process.env[k] = env[k];
+    }
+  }
+});
+
+for (const newer of [true, false]) test('T8 仅释放旧单，不串轮、不重发，可精确补取。后续轮=' + newer, async () => {
+  const db = openStore();
+  const ws = canonicalizeWorkspace(tmpWsDir);
+  const id = 'stale-' + newer;
+  const binding = upsertReviewBinding(db, {
+    accountHash: id, hostId: 'host-test-01', agySessionKey: id,
+    sourceWorkspaceKey: ws.workspaceKey, topicKey: id, targetThreadId: id, displayTitle: id,
+  });
+  const client = makeFakeQueueClient([{ id, turns: [] }]);
+  const send = requestId => submitBoundReview({ requestId, workspace: tmpWsDir, binding, client,
+    intent: 'followup', handoff: { goal: requestId }, sessionKey: id, accountHash: id, hostId: 'host-test-01' });
+  const req = 'req-' + id;
+  const jobId = (await send(req)).data.jobId;
+  client.queues.clear();
+  const old = { id: 'old', status: 'interrupted', items: [{ type: 'userMessage', clientId: req }] };
+  const turns = client.threads.get(id).turns;
+  turns.push(old);
+  const poll = nowFn => pollBoundReviewOnce({ jobId, accountHash: id, client, nowFn });
+  assert.equal((await poll()).phase, 'verifying_origin_status');
+  await assert.rejects(send(req + '-next'), e => e.code === CODES.THREAD_BUSY);
+  if (newer) {
+    turns.unshift({ id: 'other', status: 'completed', items: [{ type: 'agentMessage', id: 'other-answer', phase: 'final_answer', text: '别的轮次' }] });
+  } else {
+    const t = getJob(db, jobId).updated_at;
+    assert.equal((await poll(() => t + 185000)).state, 'running');
+    assert.equal((await poll(() => t + 301000)).shouldContinueWaiting, false);
+  }
+  await send(req + '-next');
+  assert.equal(getJob(db, jobId).phase, 'origin_unresolved');
+  assert.equal(getJob(db, jobId).result_stored, 0);
+  assert.equal((await send(req)).deduplicated, true);
+  assert.equal((await poll()).phase, 'origin_unresolved');
+  old.status = 'completed';
+  old.items.push({ type: 'agentMessage', id: 'old-answer', phase: 'final_answer', text: '原轮结果' });
+  assert.equal((await poll()).result.text, '原轮结果');
+  assert.equal(client.calls.filter(c => c.method === 'thread/queue/add').length, 2);
+  assert.equal(client.calls.some(c => c.method === 'turn/interrupt'), false);
+});

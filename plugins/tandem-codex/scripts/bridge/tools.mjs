@@ -85,6 +85,7 @@ import {
   isVerifyingBoundJob,
   pollBoundReviewOnce,
   probeQueueCapability,
+  retainInitialTurn,
   submitBoundReview,
   waitForBoundReview,
 } from './review-queue.mjs';
@@ -673,25 +674,6 @@ async function handleCreatePersonalThreadAndOptionallySend({
     // 若上一步已成功创建但未绑定，先仅恢复绑定而不重复 turn/start
     const resumeExistingThread = Boolean(rec.target_thread_id && rec.state === 'created');
     let created;
-    let earlyCollected = [];
-    let turnCompletedResolve = null;
-    let turnFinished = false;
-    const turnCompletedPromise = new Promise((resolve) => { turnCompletedResolve = resolve; });
-    const onNotif = (msg) => {
-      if (!msg || typeof msg !== 'object') return;
-      if (msg.method === 'item/completed') {
-        earlyCollected.push(msg.params);
-      } else if (msg.method === 'turn/completed') {
-        if (!created?.threadId || msg.params?.threadId === created.threadId) {
-          turnFinished = true;
-          turnCompletedResolve?.({ status: msg.params?.turn?.status || 'completed', turn: msg.params?.turn });
-        }
-      }
-    };
-    if (typeof client.on === 'function') {
-      client.on('notification', onNotif);
-    }
-
     try {
       created = await createAndVerifyPersonalThread({
         client,
@@ -771,35 +753,28 @@ async function handleCreatePersonalThreadAndOptionallySend({
       last_error: null,
     });
 
-    // 若已发出首条真实任务且 client 支持异步通知，最多等待 waitMs 以立刻取回结果并释放锁
     let finalJob = resumeExistingThread ? (rec.job_id ? getJob(db, rec.job_id) : null) : getJob(db, jobId);
     let resultPage = null;
     if (!resumeExistingThread && created.initialTurnStarted) {
-      const capped = Math.max(0, Math.min(Number(waitMs) || DEFAULTS.defaultWaitMs, DEFAULTS.maxWaitMs));
-      if (capped > 0 && typeof client.on === 'function') {
-        const timer = setTimeout(() => {
-          if (!turnFinished) turnCompletedResolve?.({ status: 'timeout' });
-        }, capped);
-        timer.unref?.();
-        const outcome = await turnCompletedPromise;
-        clearTimeout(timer);
-        if (outcome.status === 'completed') {
-          const polled = await pollBoundReviewOnce({ jobId, accountHash, client });
-          finalJob = getJob(db, jobId);
-          resultPage = polled.result || null;
+      if (ownedClient && created.turnId) {
+        // 工具等待时间只限本次应答，不能在返回时杀掉执行首轮的 app-server。
+        const finished = retainInitialTurn(client, finalJob);
+        ownedClient = null;
+        const capped = Math.max(0, Math.min(Number(waitMs) || 0, DEFAULTS.maxWaitMs));
+        if (capped > 0) {
+          let timer;
+          try {
+            const polled = await Promise.race([
+              finished, new Promise(resolve => { timer = setTimeout(resolve, capped); }),
+            ]);
+            resultPage = polled?.result || null;
+          } finally { clearTimeout(timer); }
         }
       } else {
-        // 同步 mock 或 waitMs=0：立即尝试只读核对一次
-        try {
-          const polled = await pollBoundReviewOnce({ jobId, accountHash, client });
-          finalJob = getJob(db, jobId);
-          resultPage = polled.result || null;
-        } catch {}
+        const polled = await pollBoundReviewOnce({ jobId, accountHash, client }).catch(() => null);
+        resultPage = polled?.result || null;
       }
-    }
-
-    if (typeof client.off === 'function') {
-      client.off('notification', onNotif);
+      finalJob = getJob(db, jobId);
     }
 
     return ok(resultPage ? CODES.OK : CODES.ACCEPTED, {
@@ -820,7 +795,7 @@ async function handleCreatePersonalThreadAndOptionallySend({
       result: resultPage,
       discoverableInList: created.discoverable,
       ...(finalJob && !resultPage ? { nextStep: buildWaitNextStepHint(saved.display_title, finalJob.job_id) } : {}),
-      note: '已新建独立个人 Codex 对话并发送真实首条任务一次（未继承旧历史、未重复排队、已释放写入锁）。',
+      note: '已新建独立个人 Codex 对话并发送真实首条任务一次（未继承旧历史、未重复排队）。',
     });
   } finally {
     if (ownedClient) {
@@ -1196,7 +1171,7 @@ export async function executeCodexBridgeTool(name, args = {}, { hostMeta = null,
               pendingTask: effectiveTask,
               allowedArtifactRoots: args.allowedArtifactRoots || null,
               waitMs: args.waitMs,
-              clientOverride: client,
+              clientOverride, // 选择新建时由内层独立持有执行首轮的连接
             });
           }
 

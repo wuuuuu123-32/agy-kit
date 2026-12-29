@@ -757,13 +757,14 @@ test('install.ps1 临时目录新装与保留旧 mcp_config.json 升级', () => 
 test('空目录工作区独立 detached worker 端到端异步完成与重启读回', async (t) => {
   const env = makeSandboxEnv(t, { earlyEvents: true, chunkBytes: 2, replyText: '独立子进程✅完成' });
   const r = await executeCodexBridgeTool('codex_consult', {
+    agySessionKey: 'fixture-e2e-detached-1',
     requestId: 'e2e-detached-1',
     workspace: env.ws1,
     intent: 'design',
     handoff: { goal: '验证独立 worker' },
   });
   assert.equal(r.ok, true);
-  const waited = await executeCodexBridgeTool('codex_job', {
+  const waited = await executeCodexBridgeTool('codex_job', { agySessionKey: 'fixture-e2e-detached-1',
     action: 'wait',
     jobId: r.data.jobId,
     waitMs: 10000,
@@ -774,7 +775,7 @@ test('空目录工作区独立 detached worker 端到端异步完成与重启读
   // 模拟重启关闭数据库连接后再读原文
   closeStore();
   resetMasterKeyCache();
-  const res = await executeCodexBridgeTool('codex_job', { action: 'result', jobId: r.data.jobId });
+  const res = await executeCodexBridgeTool('codex_job', { agySessionKey: 'fixture-e2e-detached-1', action: 'result', jobId: r.data.jobId });
   assert.equal(res.ok, true);
   assert.equal(res.data.result.text, '独立子进程✅完成');
   assert.equal(env.readLedger().filter((x) => x.method === 'turn/start').length, 1);
@@ -1007,6 +1008,7 @@ test('正式咨询跨 AGY 会话按 topicTitle / topicId 自动复用，且不�
 test('codex_threads topics 查询与 rename 仅允许修改桥接自有议题', async (t) => {
   const env = makeSandboxEnv(t, { replyText: 'ok-tools' });
   const c1 = await executeCodexBridgeTool('codex_consult', {
+    agySessionKey: 'fixture-th-r1',
     requestId: 'th-r1',
     workspace: env.ws1,
     intent: 'design',
@@ -1014,10 +1016,10 @@ test('codex_threads topics 查询与 rename 仅允许修改桥接自有议题', 
     handoff: { goal: '创建测试议题' },
   });
   assert.equal(c1.ok, true);
-  const w1 = await executeCodexBridgeTool('codex_job', { action: 'wait', jobId: c1.data.jobId, waitMs: 10000 });
+  const w1 = await executeCodexBridgeTool('codex_job', { agySessionKey: 'fixture-th-r1', action: 'wait', jobId: c1.data.jobId, waitMs: 10000 });
   assert.equal(w1.data.state, 'completed');
 
-  const listed = await executeCodexBridgeTool('codex_threads', {
+  const listed = await executeCodexBridgeTool('codex_threads', { agySessionKey: 'fixture-th-r1',
     action: 'topics',
     workspace: env.ws1,
     query: '初始',
@@ -1029,7 +1031,7 @@ test('codex_threads topics 查询与 rename 仅允许修改桥接自有议题', 
 
   const realThreadId = openStore().prepare('SELECT bridge_thread_id FROM topics WHERE topic_id = ?').get(w1.data.topicId).bridge_thread_id;
   setScenario({ threads: [{ id: realThreadId, name: '[AGY] worktree1 · 初始标题', turns: [] }] });
-  const renamed = await executeCodexBridgeTool('codex_threads', {
+  const renamed = await executeCodexBridgeTool('codex_threads', { agySessionKey: 'fixture-th-r1',
     action: 'rename',
     workspace: env.ws1,
     topicId: w1.data.topicId,
@@ -1048,7 +1050,7 @@ test('codex_threads topics 查询与 rename 仅允许修改桥接自有议题', 
     bridgeThreadId: 'TH_PERSONAL_X',
     owner: 'personal',
   });
-  const blocked = await executeCodexBridgeTool('codex_threads', {
+  const blocked = await executeCodexBridgeTool('codex_threads', { agySessionKey: 'fixture-th-r1',
     action: 'rename',
     workspace: env.ws1,
     topicId: 'top_personal_fake',
