@@ -297,6 +297,19 @@ export function createConnectedClient(runtime) {
   });
 }
 
+/**
+ * 轻量只读/队列联动客户端：仅用于 thread/list、thread/read、thread/turns/list 及 thread/queue/*。
+ * 不修改全局 config.toml，不调用 thread/resume / thread/start / turn/start / turn/interrupt。
+ */
+export function createQueueClient(runtime) {
+  const cwd = ensureScratchCwd();
+  return new CodexRpcClient({
+    binary: runtime.path,
+    args: ['app-server', '--listen', 'stdio://'],
+    cwd,
+  });
+}
+
 function getAuthFingerprint() {
   const parts = [];
   if (process.env.FAKE_CODEX_SCENARIO) {

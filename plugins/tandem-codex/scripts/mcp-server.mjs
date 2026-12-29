@@ -186,9 +186,10 @@ async function handleMessage(raw) {
     const toolName = params?.name;
     const args = params?.arguments || {};
 
-    // 新官方 Codex 桥接分支：零 DSH 依赖
+    // 新官方 Codex 桥接分支：零 DSH 依赖；透传宿主可选 _meta 供稳定会话身份核验
     if (isCodexBridgeTool(toolName)) {
-      const resp = await executeCodexBridgeTool(toolName, args);
+      const hostMeta = (params && typeof params._meta === 'object' && params._meta) ? params._meta : null;
+      const resp = await executeCodexBridgeTool(toolName, args, { hostMeta });
       send({
         jsonrpc: '2.0',
         id,

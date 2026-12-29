@@ -16,6 +16,12 @@ export const DEFAULTS = Object.freeze({
   resultRetentionDays: 7,
   rolloverTurnThreshold: 12,
   candidateTtlMs: 30 * 60 * 1000,
+  pickerTtlMs: 10 * 60 * 1000,
+  pickerPageSize: 3,
+  pickerNewOptionNumber: 4,
+  pendingCreateTtlMs: 30 * 60 * 1000,
+  queuePollIntervalMs: 2000,
+  queueSettleGraceMs: 20000,
   probeCacheTtlMs: 5 * 60 * 1000,
   maxWaitMs: 20000,
   defaultWaitMs: 15000,
@@ -45,9 +51,46 @@ export const PURPOSES = Object.freeze([
 
 export const REVIEW_MODES = Object.freeze(['verify']);
 
+export const TASK_KINDS = Object.freeze([
+  'review',
+  'plan',
+  'followup',
+  'verify',
+  'diagnose',
+  'discuss',
+]);
+
 export const AUTO_ARCHIVE_SELF_TEST_DEFAULT = false;
 
-export const ROUTES = Object.freeze(['auto', 'new', 'resume', 'fork']);
+export const ROUTES = Object.freeze(['auto', 'new', 'resume', 'fork', 'boundReview']);
+
+export const REVIEW_BINDING_STATUSES = Object.freeze([
+  'pending',
+  'active',
+  'paused',
+  'revoked',
+  'unavailable',
+]);
+
+export const DELIVERY_MODES = Object.freeze([
+  'queue_rpc',
+  'manual_handoff',
+  'unavailable',
+]);
+
+export const REVIEW_DELIVERY_STATES = Object.freeze([
+  'unpaired',
+  'queued',
+  'submitting',
+  'delivered_queued',
+  'reviewing',
+  'returned',
+  'paused',
+  'insufficient_material',
+  'delivery_unknown',
+  'target_unavailable',
+  'cancelled',
+]);
 
 export const JOB_STATES = Object.freeze([
   'queued',
@@ -58,6 +101,7 @@ export const JOB_STATES = Object.freeze([
   'completed',
   'interrupted',
   'uncertain',
+  'delivery_unknown',
   'failed',
   'needs_selection',
 ]);

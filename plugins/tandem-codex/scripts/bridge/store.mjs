@@ -1,7 +1,15 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { DEFAULTS, resolveBridgePaths } from './constants.mjs';
-import { cleanupExpiredResults, randomToken } from './crypto.mjs';
+import { cleanupExpiredResults, randomToken, saltedHash } from './crypto.mjs';
+
+export function resolveHostId() {
+  if (process.env.AGY_CODEX_HOST_ID && process.env.AGY_CODEX_HOST_ID.trim()) {
+    return process.env.AGY_CODEX_HOST_ID.trim();
+  }
+  return saltedHash(`host:${os.hostname().toLowerCase()}`).slice(0, 16);
+}
 
 let singletonDb = null;
 let singletonDbPath = null;
@@ -156,6 +164,18 @@ function initSchema(db) {
   ensureColumn(db, 'jobs', 'review_mode', 'TEXT');
   ensureColumn(db, 'jobs', 'design_ref', 'TEXT');
   ensureColumn(db, 'jobs', 'review_cycle_id', 'TEXT');
+  ensureColumn(db, 'jobs', 'delivery_mode', 'TEXT');
+  ensureColumn(db, 'jobs', 'binding_id', 'TEXT');
+  ensureColumn(db, 'jobs', 'binding_revision', 'INTEGER');
+  ensureColumn(db, 'jobs', 'target_thread_id', 'TEXT');
+  ensureColumn(db, 'jobs', 'queued_submission_id', 'TEXT');
+  ensureColumn(db, 'jobs', 'target_turn_id', 'TEXT');
+  ensureColumn(db, 'jobs', 'parent_job_id', 'TEXT');
+  ensureColumn(db, 'jobs', 'artifact_hash', 'TEXT');
+  ensureColumn(db, 'jobs', 'delivery_state', 'TEXT');
+  ensureColumn(db, 'jobs', 'mixed_turn_detected', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'jobs', 'target_can_read_files', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'jobs', 'task_kind', 'TEXT');
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_topics_key
       ON topics (account_hash, workspace_key, topic_key, topic_kind);
@@ -181,6 +201,88 @@ function initSchema(db) {
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS review_bindings (
+      binding_id TEXT PRIMARY KEY,
+      revision INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'active',
+      account_hash TEXT NOT NULL,
+      host_id TEXT NOT NULL,
+      agy_session_key TEXT NOT NULL,
+      source_workspace_key TEXT NOT NULL,
+      topic_key TEXT NOT NULL DEFAULT 'default',
+      target_workspace_key TEXT,
+      target_workspace_short TEXT,
+      target_workspace_path TEXT,
+      target_thread_id TEXT NOT NULL,
+      target_kind TEXT NOT NULL DEFAULT 'personal-desktop',
+      allowed_intents_json TEXT NOT NULL DEFAULT '["design","diagnose","followup","discuss"]',
+      delivery_mode TEXT NOT NULL DEFAULT 'queue_rpc',
+      confirmed_at INTEGER,
+      last_verified_at INTEGER,
+      display_title TEXT,
+      design_ref TEXT,
+      allowed_artifact_roots_json TEXT,
+      last_error TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_review_bindings_lookup
+      ON review_bindings (account_hash, host_id, agy_session_key, topic_key, status);
+
+    CREATE INDEX IF NOT EXISTS idx_review_bindings_target
+      ON review_bindings (target_thread_id, status);
+
+    CREATE TABLE IF NOT EXISTS review_picker_snapshots (
+      picker_id TEXT PRIMARY KEY,
+      menu_version INTEGER NOT NULL DEFAULT 1,
+      account_hash TEXT NOT NULL,
+      host_id TEXT NOT NULL,
+      agy_session_key TEXT NOT NULL,
+      workspace_key TEXT NOT NULL,
+      topic_key TEXT NOT NULL DEFAULT 'default',
+      purpose TEXT NOT NULL DEFAULT 'bind',
+      query TEXT,
+      page INTEGER NOT NULL DEFAULT 1,
+      page_size INTEGER NOT NULL DEFAULT 3,
+      items_json TEXT NOT NULL,
+      has_next INTEGER NOT NULL DEFAULT 0,
+      has_prev INTEGER NOT NULL DEFAULT 0,
+      total_count INTEGER NOT NULL DEFAULT 0,
+      pending_review_json TEXT,
+      consumed INTEGER NOT NULL DEFAULT 0,
+      cancelled INTEGER NOT NULL DEFAULT 0,
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_picker_lookup
+      ON review_picker_snapshots (account_hash, host_id, agy_session_key, topic_key, created_at);
+
+    CREATE TABLE IF NOT EXISTS pending_personal_creates (
+      create_id TEXT PRIMARY KEY,
+      account_hash TEXT NOT NULL,
+      host_id TEXT NOT NULL,
+      agy_session_key TEXT NOT NULL,
+      topic_key TEXT NOT NULL DEFAULT 'default',
+      request_id TEXT,
+      workspace_key TEXT NOT NULL,
+      workspace_path TEXT,
+      requested_title TEXT,
+      state TEXT NOT NULL,
+      target_thread_id TEXT,
+      job_id TEXT,
+      last_error TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_pending_creates_lookup
+      ON pending_personal_creates (account_hash, host_id, agy_session_key, topic_key, state);
+
+    CREATE INDEX IF NOT EXISTS idx_pending_creates_req
+      ON pending_personal_creates (account_hash, host_id, request_id);
   `);
 }
 
@@ -424,6 +526,9 @@ export function updateJob(db, jobId, patch) {
     'evidence_source', 'rerouted_to', 'model_verified', 'result_stored',
     'result_sha256', 'result_total_chars', 'cancel_requested',
     'worker_pid', 'worker_lease_until', 'worker_gen', 'started_at', 'completed_at',
+    'delivery_mode', 'binding_id', 'binding_revision', 'target_thread_id',
+    'queued_submission_id', 'target_turn_id', 'parent_job_id', 'artifact_hash',
+    'delivery_state', 'mixed_turn_detected', 'target_can_read_files',
   ];
   for (const k of allowed) {
     if (patch[k] !== undefined) {
@@ -617,5 +722,316 @@ export function invalidateAccountEphemeralState(db, activeAccountHash) {
   if (!activeAccountHash) return;
   try {
     db.prepare('DELETE FROM candidates WHERE account_hash != ?').run(activeAccountHash);
+    db.prepare('DELETE FROM review_picker_snapshots WHERE account_hash != ? OR expires_at < ?').run(activeAccountHash, Date.now());
   } catch {}
+}
+
+export function getReviewBindingById(db, bindingId) {
+  if (!bindingId) return null;
+  return db.prepare('SELECT * FROM review_bindings WHERE binding_id = ?').get(bindingId) || null;
+}
+
+export function findActiveReviewBinding(db, {
+  accountHash,
+  hostId,
+  agySessionKey,
+  topicKey = 'default',
+  includePaused = false,
+  strictTopicOnly = false,
+}) {
+  if (!accountHash || !hostId || !agySessionKey) return null;
+  const statuses = includePaused ? "('active','paused','unavailable')" : "('active')";
+  const normTopic = topicKey || 'default';
+  const exact = db.prepare(`
+    SELECT * FROM review_bindings
+    WHERE account_hash = ? AND host_id = ? AND agy_session_key = ? AND topic_key = ?
+      AND status IN ${statuses}
+    ORDER BY updated_at DESC LIMIT 1
+  `).get(accountHash, hostId, agySessionKey, normTopic);
+  if (exact) return exact;
+  if (strictTopicOnly) return null;
+
+  // 会话级默认绑定：传入业务 topicId/topicTitle/workspace 不应丢失本 AGY 会话的默认个人对话绑定
+  if (normTopic !== 'default') {
+    const def = db.prepare(`
+      SELECT * FROM review_bindings
+      WHERE account_hash = ? AND host_id = ? AND agy_session_key = ? AND topic_key = 'default'
+        AND status IN ${statuses}
+      ORDER BY updated_at DESC LIMIT 1
+    `).get(accountHash, hostId, agySessionKey);
+    if (def) return def;
+  }
+
+  // 兼容旧单绑定会话：未命中 default 时，仅在该会话恰好只有唯一活跃/暂停绑定时命中
+  const rows = db.prepare(`
+    SELECT * FROM review_bindings
+    WHERE account_hash = ? AND host_id = ? AND agy_session_key = ?
+      AND status IN ${statuses}
+    ORDER BY updated_at DESC LIMIT 2
+  `).all(accountHash, hostId, agySessionKey);
+  return rows.length === 1 ? rows[0] : null;
+}
+
+export function upsertReviewBinding(db, {
+  accountHash,
+  hostId,
+  agySessionKey,
+  sourceWorkspaceKey,
+  topicKey = 'default',
+  targetWorkspaceKey = null,
+  targetWorkspaceShort = null,
+  targetWorkspacePath = null,
+  targetThreadId,
+  targetKind = 'personal-desktop',
+  allowedIntents = ['design', 'diagnose', 'followup', 'discuss'],
+  deliveryMode = 'queue_rpc',
+  status = 'active',
+  displayTitle = null,
+  designRef = null,
+  allowedArtifactRoots = null,
+  confirmedAt = Date.now(),
+  lastVerifiedAt = Date.now(),
+  lastError = null,
+}) {
+  const now = Date.now();
+  const normTopic = topicKey || 'default';
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // 同一账号、宿主、AGY 会话和议题只允许一个活跃/暂停目标：旧绑定置 revoked 并递增 revision
+    const prevRows = db.prepare(`
+      SELECT * FROM review_bindings
+      WHERE account_hash = ? AND host_id = ? AND agy_session_key = ? AND topic_key = ?
+        AND status IN ('active','paused','pending','unavailable')
+    `).all(accountHash, hostId, agySessionKey, normTopic);
+
+    let maxRev = 0;
+    for (const r of prevRows) {
+      if ((r.revision || 0) > maxRev) maxRev = r.revision;
+      db.prepare(`
+        UPDATE review_bindings
+        SET status = 'revoked', updated_at = ?
+        WHERE binding_id = ?
+      `).run(now, r.binding_id);
+    }
+
+    const bindingId = randomToken('rb', 8);
+    const revision = maxRev + 1;
+    db.prepare(`
+      INSERT INTO review_bindings (
+        binding_id, revision, status, account_hash, host_id, agy_session_key,
+        source_workspace_key, topic_key, target_workspace_key, target_workspace_short,
+        target_workspace_path, target_thread_id, target_kind, allowed_intents_json,
+        delivery_mode, confirmed_at, last_verified_at, display_title, design_ref,
+        allowed_artifact_roots_json, last_error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      bindingId, revision, status, accountHash, hostId, agySessionKey,
+      sourceWorkspaceKey, normTopic, targetWorkspaceKey, targetWorkspaceShort,
+      targetWorkspacePath, targetThreadId, targetKind, JSON.stringify(allowedIntents),
+      deliveryMode, confirmedAt, lastVerifiedAt, displayTitle, designRef,
+      allowedArtifactRoots ? JSON.stringify(allowedArtifactRoots) : null, lastError, now, now
+    );
+    db.exec('COMMIT');
+    return getReviewBindingById(db, bindingId);
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+}
+
+export function updateReviewBinding(db, bindingId, patch) {
+  const fields = [];
+  const values = [];
+  const allowed = [
+    'status', 'delivery_mode', 'last_verified_at', 'display_title',
+    'design_ref', 'last_error', 'target_workspace_short', 'allowed_artifact_roots_json',
+  ];
+  for (const k of allowed) {
+    if (patch[k] !== undefined) {
+      fields.push(`${k} = ?`);
+      values.push(patch[k]);
+    }
+  }
+  if (!fields.length) return getReviewBindingById(db, bindingId);
+  fields.push('updated_at = ?');
+  values.push(Date.now(), bindingId);
+  db.prepare(`UPDATE review_bindings SET ${fields.join(', ')} WHERE binding_id = ?`).run(...values);
+  return getReviewBindingById(db, bindingId);
+}
+
+export function listRecentProjectBindings(db, { accountHash, hostId, sourceWorkspaceKey, limit = 1 }) {
+  return db.prepare(`
+    SELECT * FROM review_bindings
+    WHERE account_hash = ? AND host_id = ? AND source_workspace_key = ?
+      AND status = 'active'
+    ORDER BY updated_at DESC LIMIT ?
+  `).all(accountHash, hostId, sourceWorkspaceKey, Math.max(1, Math.min(5, limit)));
+}
+
+export function listBridgeOwnedThreadIds(db) {
+  try {
+    const rows = db.prepare("SELECT bridge_thread_id FROM topics WHERE owner = 'bridge' AND bridge_thread_id IS NOT NULL").all();
+    return new Set(rows.map((r) => r.bridge_thread_id));
+  } catch {
+    return new Set();
+  }
+}
+
+export function savePickerSnapshot(db, {
+  pickerId = randomToken('pick', 6),
+  menuVersion = 1,
+  accountHash,
+  hostId,
+  agySessionKey,
+  workspaceKey,
+  topicKey = 'default',
+  purpose = 'bind',
+  query = '',
+  page = 1,
+  pageSize = DEFAULTS.pickerPageSize,
+  items = [],
+  hasNext = false,
+  hasPrev = false,
+  totalCount = 0,
+  pendingReview = null,
+  ttlMs = DEFAULTS.pickerTtlMs,
+}) {
+  const now = Date.now();
+  // 同一会话/议题新开菜单时，使旧的未消费菜单失效（取消），防错页回复
+  db.prepare(`
+    UPDATE review_picker_snapshots
+    SET cancelled = 1
+    WHERE account_hash = ? AND host_id = ? AND agy_session_key = ? AND topic_key = ?
+      AND consumed = 0 AND cancelled = 0
+  `).run(accountHash, hostId, agySessionKey, topicKey || 'default');
+
+  db.prepare(`
+    INSERT INTO review_picker_snapshots (
+      picker_id, menu_version, account_hash, host_id, agy_session_key,
+      workspace_key, topic_key, purpose, query, page, page_size,
+      items_json, has_next, has_prev, total_count, pending_review_json,
+      consumed, cancelled, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+  `).run(
+    pickerId, menuVersion, accountHash, hostId, agySessionKey,
+    workspaceKey, topicKey || 'default', purpose, query || '', page, pageSize,
+    JSON.stringify(items), hasNext ? 1 : 0, hasPrev ? 1 : 0, totalCount,
+    pendingReview ? JSON.stringify(pendingReview) : null,
+    now + ttlMs, now
+  );
+  return getPickerSnapshot(db, pickerId);
+}
+
+export function getPickerSnapshot(db, pickerId) {
+  if (!pickerId) return null;
+  return db.prepare('SELECT * FROM review_picker_snapshots WHERE picker_id = ?').get(pickerId) || null;
+}
+
+export function listJobsForBinding(db, bindingId, limit = 10) {
+  if (!bindingId) return [];
+  return db.prepare(`
+    SELECT * FROM jobs WHERE binding_id = ? ORDER BY created_at DESC LIMIT ?
+  `).all(bindingId, Math.max(1, Math.min(50, limit)));
+}
+
+export function countQueuedJobsForTarget(db, targetThreadId) {
+  if (!targetThreadId) return 0;
+  const row = db.prepare(`
+    SELECT COUNT(*) AS c FROM jobs
+    WHERE target_thread_id = ? AND route = 'boundReview'
+      AND state IN ('queued','submitting','running')
+  `).get(targetThreadId);
+  return Number(row?.c || 0);
+}
+
+export function getLatestActivePickerSnapshot(db, {
+  accountHash,
+  hostId,
+  agySessionKey,
+  topicKey = 'default',
+  nowMs = Date.now(),
+}) {
+  if (!accountHash || !hostId || !agySessionKey) return null;
+  return db.prepare(`
+    SELECT * FROM review_picker_snapshots
+    WHERE account_hash = ? AND host_id = ? AND agy_session_key = ? AND topic_key = ?
+      AND consumed = 0 AND cancelled = 0 AND expires_at >= ?
+    ORDER BY created_at DESC LIMIT 1
+  `).get(accountHash, hostId, agySessionKey, topicKey || 'default', nowMs) || null;
+}
+
+export function savePendingPersonalCreate(db, {
+  createId = randomToken('pcre', 6),
+  accountHash,
+  hostId,
+  agySessionKey,
+  topicKey = 'default',
+  requestId = null,
+  workspaceKey,
+  workspacePath = null,
+  requestedTitle = null,
+  state = 'pending_first_message',
+  targetThreadId = null,
+  jobId = null,
+  lastError = null,
+}) {
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO pending_personal_creates (
+      create_id, account_hash, host_id, agy_session_key, topic_key,
+      request_id, workspace_key, workspace_path, requested_title,
+      state, target_thread_id, job_id, last_error, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    createId, accountHash, hostId, agySessionKey, topicKey || 'default',
+    requestId || null, workspaceKey, workspacePath || null, requestedTitle || null,
+    state, targetThreadId || null, jobId || null, lastError || null, now, now
+  );
+  return getPendingPersonalCreateById(db, createId);
+}
+
+export function getPendingPersonalCreateById(db, createId) {
+  if (!createId) return null;
+  return db.prepare('SELECT * FROM pending_personal_creates WHERE create_id = ?').get(createId) || null;
+}
+
+export function getPendingPersonalCreateByRequest(db, { accountHash, hostId, requestId }) {
+  if (!accountHash || !hostId || !requestId) return null;
+  return db.prepare(`
+    SELECT * FROM pending_personal_creates
+    WHERE account_hash = ? AND host_id = ? AND request_id = ?
+    ORDER BY created_at DESC LIMIT 1
+  `).get(accountHash, hostId, requestId) || null;
+}
+
+export function findActivePendingPersonalCreate(db, {
+  accountHash,
+  hostId,
+  agySessionKey,
+  topicKey = 'default',
+}) {
+  if (!accountHash || !hostId || !agySessionKey) return null;
+  return db.prepare(`
+    SELECT * FROM pending_personal_creates
+    WHERE account_hash = ? AND host_id = ? AND agy_session_key = ? AND topic_key = ?
+      AND state IN ('pending_first_message', 'creating', 'created', 'uncertain')
+    ORDER BY updated_at DESC LIMIT 1
+  `).get(accountHash, hostId, agySessionKey, topicKey || 'default') || null;
+}
+
+export function updatePendingPersonalCreate(db, createId, patch) {
+  const fields = [];
+  const values = [];
+  const allowed = ['state', 'target_thread_id', 'job_id', 'last_error', 'requested_title', 'request_id'];
+  for (const k of allowed) {
+    if (patch[k] !== undefined) {
+      fields.push(`${k} = ?`);
+      values.push(patch[k]);
+    }
+  }
+  if (!fields.length) return getPendingPersonalCreateById(db, createId);
+  fields.push('updated_at = ?');
+  values.push(Date.now(), createId);
+  db.prepare(`UPDATE pending_personal_creates SET ${fields.join(', ')} WHERE create_id = ?`).run(...values);
+  return getPendingPersonalCreateById(db, createId);
 }

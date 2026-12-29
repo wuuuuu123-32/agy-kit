@@ -3,18 +3,33 @@ import { BridgeError, CODES, shortId } from './errors.mjs';
 import { randomToken } from './crypto.mjs';
 import {
   ensureReviewCycle,
+  findActiveReviewBinding,
   findFormalTopicBySession,
   findTopicByKeyOrId,
   getBinding,
   getCandidate,
   getJob,
+  getReviewBindingById,
   getReviewCycle,
   getSessionPointers,
   getTopic,
+  resolveHostId,
   saveCandidates,
 } from './store.mjs';
 import { normalizeTopicKey } from './evidence.mjs';
 import { createConnectedClient, resolveRuntimeCandidate } from './runtime.mjs';
+
+export function isValidStableSessionKey(key) {
+  if (typeof key !== 'string') return false;
+  const trimmed = key.trim();
+  if (!trimmed || trimmed.length < 2) return false;
+  if (/^sess_/i.test(trimmed)) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'default' || lower === 'agy-session' || lower === 'unknown' || lower === 'null' || lower === 'undefined') {
+    return false;
+  }
+  return true;
+}
 
 export function sanitizeTitle(title) {
   if (typeof title !== 'string') return '未命名对话';
@@ -274,10 +289,13 @@ export function decideRoute({
   accountHash,
   workspaceKey,
   sessionKey = null,
+  hostId = resolveHostId(),
   intent,
   route = 'auto',
   topicId = null,
   topicTitle = null,
+  bindingId = null,
+  explicitIsolation = false,
   replyToJobId = null,
   sourceRef = null,
   headCommit = null,
@@ -286,6 +304,133 @@ export function decideRoute({
 }) {
   const normalizedTopicKey = normalizeTopicKey(topicTitle || '');
   const attachDb = (t) => (t ? { ...t, _db: db } : null);
+
+  // 规则 0：原对话回审绑定检查（绑定后防止模型在普通审核/规划时擅自改走 fork/new/blindReview）
+  let matchedReviewBinding = null;
+  let sessionDefaultBinding = null;
+  if (sessionKey && db) {
+    sessionDefaultBinding = findActiveReviewBinding(db, {
+      accountHash,
+      hostId,
+      agySessionKey: sessionKey,
+      topicKey: topicId || normalizedTopicKey || 'default',
+      includePaused: true,
+    });
+  }
+  if (bindingId) {
+    matchedReviewBinding = getReviewBindingById(db, bindingId);
+    if (!matchedReviewBinding) {
+      throw new BridgeError(CODES.REVIEW_NOT_BOUND, '指定的 bindingId 不存在');
+    }
+    if (matchedReviewBinding.account_hash !== accountHash || matchedReviewBinding.host_id !== hostId) {
+      throw new BridgeError(CODES.ACCOUNT_MISMATCH, '当前账号或宿主与绑定不一致，已拒绝回审');
+    }
+    if (sessionKey && matchedReviewBinding.agy_session_key !== sessionKey) {
+      throw new BridgeError(CODES.SESSION_IDENTITY_MISMATCH, '指定的 bindingId 不属于当前 AGY 对话，已拒绝跨会话投递');
+    }
+    if (
+      sessionDefaultBinding &&
+      sessionDefaultBinding.status === 'active' &&
+      matchedReviewBinding.binding_id !== sessionDefaultBinding.binding_id
+    ) {
+      throw new BridgeError(CODES.NEEDS_SELECTION, '指定的 bindingId 与当前会话默认绑定冲突，请先确认要发往哪个对话');
+    }
+  } else {
+    matchedReviewBinding = sessionDefaultBinding;
+  }
+
+  // 规则 0a：显式要求走 boundReview
+  if (route === 'boundReview') {
+    if (!matchedReviewBinding) {
+      throw new BridgeError(
+        CODES.REVIEW_NOT_BOUND,
+        '当前 AGY 对话尚未绑定 Codex。请先调用 codex_collab / codex_threads(action="recent") 展示最近 3 个个人对话与新建选项'
+      );
+    }
+    if (matchedReviewBinding.status === 'paused') {
+      throw new BridgeError(CODES.REVIEW_PAUSED, '当前绑定已暂停，待发任务保持挂起（未新建聊天）');
+    }
+    if (matchedReviewBinding.status !== 'active') {
+      throw new BridgeError(
+        CODES.TARGET_UNAVAILABLE,
+        `当前绑定状态为 ${matchedReviewBinding.status}，未新建聊天`
+      );
+    }
+    if (intent === 'blindReview' || intent === 'independent') {
+      throw new BridgeError(
+        CODES.REVIEW_BINDING_REQUIRED,
+        '已绑定个人对话时不能同时发起独立盲审包；普通审核请改用 intent="followup"/"design" + route="boundReview"'
+      );
+    }
+    return {
+      route: 'boundReview',
+      threadMethod: 'thread/queue/add',
+      reason: '命中当前 AGY 对话的个人 Codex 绑定，经官方队列无抢占投递',
+      bindingId: matchedReviewBinding.binding_id,
+      bindingRevision: matchedReviewBinding.revision,
+      targetThreadId: matchedReviewBinding.target_thread_id,
+      topicId: matchedReviewBinding.topic_key,
+      topicKey: matchedReviewBinding.topic_key,
+      topicKind: 'personal-desktop',
+      reusedTopic: true,
+      preserveExistingTopic: true,
+      bridgeThreadId: null,
+      sourceThreadId: null,
+      anchorTurnId: null,
+      rolloverSuggested: false,
+    };
+  }
+
+  // 规则 0b：已有绑定时，若缺少用户明确隔离依据，拦截模型自行推断的 blindReview/independent
+  if (
+    matchedReviewBinding &&
+    matchedReviewBinding.status === 'active' &&
+    (intent === 'blindReview' || intent === 'independent') &&
+    explicitIsolation !== true
+  ) {
+    throw new BridgeError(
+      CODES.REVIEW_BINDING_REQUIRED,
+      '当前 AGY 对话已绑定 Codex。缺少用户明确隔离依据时，禁止新建独立/盲审线程；请改走 boundReview（仅当用户明确要求另开独立盲审时传 explicitIsolation=true）',
+      {
+        bindingId: matchedReviewBinding.binding_id,
+        targetTitle: matchedReviewBinding.display_title || null,
+        suggestedRoute: 'boundReview',
+      }
+    );
+  }
+
+  // 规则 0c：已有绑定且非显式隔离盲审 -> 无论模型传 auto/new/fork、sourceRef、旧 topicId 或 replyToJobId，一律强制回到当前绑定！
+  if (
+    matchedReviewBinding &&
+    !(explicitIsolation === true && (intent === 'blindReview' || intent === 'independent'))
+  ) {
+    if (matchedReviewBinding.status === 'paused') {
+      throw new BridgeError(CODES.REVIEW_PAUSED, '当前绑定已暂停，待发任务保持挂起（禁止改走分支或新建）');
+    }
+    if (matchedReviewBinding.status !== 'active') {
+      throw new BridgeError(CODES.TARGET_UNAVAILABLE, `当前绑定状态为 ${matchedReviewBinding.status}，请重新选择对话（禁止改走分支或新建）`);
+    }
+    const redirectedFrom = (route === 'fork' || route === 'new' || sourceRef || replyToJobId)
+      ? `（已拦截模型传入的 ${route}${sourceRef ? '/sourceRef' : ''}${replyToJobId ? '/replyToJobId' : ''} 并纠正回当前绑定）`
+      : '';
+    return {
+      route: 'boundReview',
+      threadMethod: 'thread/queue/add',
+      reason: `当前 AGY 对话已绑定个人 Codex 对话，统一回到原目标${redirectedFrom}`,
+      bindingId: matchedReviewBinding.binding_id,
+      bindingRevision: matchedReviewBinding.revision,
+      targetThreadId: matchedReviewBinding.target_thread_id,
+      topicId: matchedReviewBinding.topic_key,
+      topicKey: matchedReviewBinding.topic_key,
+      topicKind: 'personal-desktop',
+      reusedTopic: true,
+      preserveExistingTopic: true,
+      bridgeThreadId: null,
+      sourceThreadId: null,
+      anchorTurnId: null,
+      rolloverSuggested: false,
+    };
+  }
 
   // 规则 1：冲突指令检测
   if ((intent === 'independent' || intent === 'blindReview') && (route === 'resume' || route === 'fork' || replyToJobId || sourceRef)) {

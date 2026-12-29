@@ -129,6 +129,8 @@
       "plugins/tandem-codex/scripts/bridge/jobs.mjs",
       "plugins/tandem-codex/scripts/bridge/policy.mjs",
       "plugins/tandem-codex/scripts/bridge/quota.mjs",
+      "plugins/tandem-codex/scripts/bridge/review-picker.mjs",
+      "plugins/tandem-codex/scripts/bridge/review-queue.mjs",
       "plugins/tandem-codex/scripts/bridge/routing.mjs",
       "plugins/tandem-codex/scripts/bridge/rpc.mjs",
       "plugins/tandem-codex/scripts/bridge/runtime.mjs",

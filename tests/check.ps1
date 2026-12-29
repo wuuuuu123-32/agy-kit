@@ -339,6 +339,8 @@ if ($LASTEXITCODE) { throw 'model policy tests failed' }
 if (-not $HostOnly) {
 node --test tests/codex-bridge.mjs
 if ($LASTEXITCODE) { throw 'codex-bridge tests failed' }
+node --test tests/codex-origin-review.mjs
+if ($LASTEXITCODE) { throw 'codex-origin-review tests failed' }
 }
 
 if (-not $HostOnly) {

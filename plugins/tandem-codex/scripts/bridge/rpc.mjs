@@ -251,14 +251,18 @@ export class CodexRpcClient extends EventEmitter {
     this._write(payload);
   }
 
-  async initialize() {
+  async initialize({ experimentalApi = false } = {}) {
     this.start();
-    const res = await this.call('initialize', {
+    const params = {
       clientInfo: {
         name: CLIENT_NAME,
         version: BRIDGE_VERSION,
       },
-    });
+    };
+    if (experimentalApi) {
+      params.capabilities = { experimentalApi: true };
+    }
+    const res = await this.call('initialize', params);
     this.notify('initialized');
     return res;
   }

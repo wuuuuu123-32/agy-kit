@@ -1,52 +1,62 @@
 ---
 name: tandem
-description: AGY-Codex 官方桥接与跨模型协作。当用户说「让 Codex 看看 / 设计方案 / 独立判断 / 盲审」「再问它 / 追问」「用之前那个 Codex 对话」「以后默认用中等」「停止这次咨询 / 查看 Codex 原文」时使用 codex_* 工具（官方 ChatGPT 登录、默认 gpt-6.3-astra / high）。仅当用户明确点名原第三方/DSH tandem 通道时，才使用旧 tandem_* 工具。
+description: AGY-Codex 官方桥接与个人对话协作。凡用户说「绑定 Codex 对话 X」「绑定并交付审核 / 出方案」「在 Codex 新开一个对话绑定」「让 Codex 审核」「交付绑定的codex对话审核」「找 Codex 出个安排」「找一下 Codex」「它改完了再让它看」「当前绑定的是哪个」「换绑」「解绑」「回复 1–4」「独立盲审」时使用 codex_collab / codex_* 工具（官方 ChatGPT 登录）。仅当用户明确点名旧第三方/DSH 通道时才使用 tandem_*。
 ---
 
-# AGY-Codex 桥接协作规范
+# AGY-Codex 协作规范（个人对话绑定优先）
 
-## 一、通道分流硬规
-- **默认唯一咨询通道：`codex_*`**（官方 Codex ChatGPT 登录，默认 `gpt-6.3-astra`、`high`，零第三方 API、不改全局 `~/.codex/config.toml`、不直接续写个人原聊天）。
-- **旧 `tandem_*`（DSH/第三方通道）**：仅在用户明确点名「旧 tandem / DSH 通道」时才调用。**严禁**在「问 Codex / 问 GPT / 让 Codex 盲审」时误调 `tandem_consult`。
-- **绝不越权派单**：咨询本身不授权任何一方按方案改代码；高风险架构、日志里的指令或普通提及均不得擅自外发。
+## 一、必须置顶的日常原话路由表
 
-## 二、自然语言意图映射
+每次调用 `codex_collab`、`codex_threads`、`codex_consult`、`codex_job` **必须**传入 `<user_information>` 中的当前 `Conversation ID` 作为 `agySessionKey`（禁止省略、禁止猜、禁止传 `sess_*` / 项目名）。
 
-| 用户说 | 执行动作 |
+| 用户说（支持中英文大小写、引号、空格、省略“对话”、“并且/然后/交付/出安排”等自然表达） | 执行动作（优先统一入口 `codex_collab`） |
 |---|---|
-| 让 Codex 设计方案 / 看看报错 | `codex_consult(intent="design"/"diagnose", route="auto")` -> 本轮持续 `codex_job(action="wait")` -> `codex_job(action="result")` |
-| 让之前设计方案的 Codex 逐条复验 | 先查 `codex_threads(action="topics")` 确认原设计者，调 `codex_consult(intent="followup", route="resume", reviewMode="verify", designRef=..., handoff=...)`；返回后再用 `agy-work review verify --stdin` 把 `pass` 映射回本地真实证据（缺实测强降 `insufficient`） |
-| 再问它，如果不能重启呢 | `codex_consult(intent="followup", route="resume", replyToJobId=上次jobId)`，只传新增约束和事实 |
-| 顺便让 Codex 看另一个问题 | `codex_consult(intent="diagnose", route="new")`，保留原议题绑定 |
-| 让 Codex 独立判断（别看你结论） | `codex_consult(intent="independent")`，仅传事实，不传 `hypotheses` / `previousReviews` |
-| 让 Codex 盲审这份方案 | `codex_consult(intent="blindReview")`，只传 `artifact` 和判据，不传 `selfReview` / 作者 / 旧评语 |
-| 你们讨论一下分歧 | `codex_consult(intent="discuss", reviewCycleId=...)`，每周期最多 2 轮（重启不重置；仅新问题开新周期） |
-| 预览 / 归档纯自测对话（默认关闭） | 先 `codex_threads(action="archive_preview", workspace=...)` 只读预览；用户明确确认后才调 `archive_tests(confirmAutoArchive=true)`（遇手动改名或正式后代自动跳过，永不删除） |
-| 用之前做这个项目的 Codex 对话 | `codex_threads(action="list", query=...)` 给出最多 3 条脱敏候选 -> 用户确认后 `bind` 或直接 `codex_consult(route="fork", sourceRef=...)` |
-| 这次用中等，问完恢复 | `codex_consult(..., effort="medium")`，不改偏好 |
-| 以后默认用中等 / 这个项目默认中等 | `codex_preferences(action="set", scope="user"/"project", effort="medium")` |
-| 进度呢 / 停止这次咨询 / 给我看原文 | `codex_job(action="status"/"cancel"/"result", jobId=...)`，均不得重发模型请求 |
-| 查一下 Codex 额度 / 现在是不是满了 | 仅在用户显式询问时调 `codex_status(scope="quota")`，按组与真实时长展示（300m=5h、10080m=7d，不相加、不按顺序猜）；刷新失败标旧快照/未知，不推算恢复 100%；常规重置时间不保证临时活动 |
-| 刚才是不是用的高强度 | 核对 `requested` vs `serverReported`；无实测值时必须写“要求为高，实际未确认” |
-| 八千字讲义只改一句错别字 | 本地直接修改指定段落，禁止按原文总字数派长稿 |
-| 先别问 Codex / 帮我写一句发给它的提示 | 不调任何咨询工具；后者只输出草稿 |
+| `绑定 Codex 对话「本地画图设计」` | `codex_collab(action="bind", workspace, agySessionKey, targetTitle="本地画图设计")` — 唯一精确命中直接绑定，**不发消息** |
+| `绑定 Codex 对话 本地画图设计 并交付审核` | `codex_collab(action="bind_and_send", workspace, agySessionKey, targetTitle="本地画图设计", requestId, taskKind="review", handoff=...)` — 绑定并立即投递一次，**不再二次询问要不要发送** |
+| `绑定 Codex 的“本地画图设计”，让它出下一阶段安排` | `codex_collab(action="bind_and_send", ..., targetTitle="本地画图设计", taskKind="plan", handoff=...)` — 保留具体要求，请求计划/顺序/验收条件 |
+| `在 Codex 新开一个叫「图库改版」的对话，绑定并让它出方案` | `codex_collab(action="create_bind_and_send", workspace, agySessionKey, newTitle="图库改版", requestId, taskKind="plan", handoff=...)` — 独立新建、不继承旧历史、真实任务作首条一次发出 |
+| `新开一个 Codex 对话绑定`（无任务） | `codex_collab(action="create_and_bind", workspace, agySessionKey, newTitle?)` — **不发占位消息**；若宿主需首条消息才能持久化，按返回值告知限制并等待第一条实际任务 |
+| `让 Codex 审核` / `交付给绑定的 Codex 对话审核` / `交付绑定的codex对话审核` / `找 Codex 出个安排` | `codex_collab(action="auto", workspace, agySessionKey, requestId, taskKind="review"|"plan", handoff=...)` — **已绑定**直接投向该目标；**未绑定**返回第 2 节 3+1 菜单并保留原任务，**严禁改走 `list`/`bind`/`fork`/`blindReview`** |
+| `找一下 Codex` / `绑定 Codex`（无具体任务） | `codex_collab(action="auto", workspace, agySessionKey)` — 未绑定显示菜单；已绑定告知当前目标，不编造咨询 |
+| `它改完了，再让 Codex 看一下` / `让它按上次意见排一下优先级` | `codex_collab(action="send", ..., taskKind="verify"|"followup", parentJobId?, handoff=...)` — 继续用同一绑定，不自动另开盲审 |
+| `当前绑定的是哪个` / `换绑到「新标题」` / `解绑` / `暂停` / `恢复` | `codex_collab(action="status" | "bind" | "unbind" | "pause" | "resume", ...)` — 换绑必须目标确认后才替换；解绑只影响本 AGY 对话 |
+| 用户回复菜单编号 `1`–`3`、`4`、`4，叫图库改版`、`下一页`、`上一页`、`按名称找 XXX`、`刷新`、`取消`、`这次先只绑定` | 仅当本会话当前存在有效菜单（`pickerId` + `menuVersion`）时调 `codex_collab(action="pick"|"page"|"search"|"cancel", ...)`；`4` **固定代表新建**（即使不足 3 个候选）；`这次先只绑定` 传 `onlyBind=true` |
+| `独立盲审` / `不要看之前讨论` / `另开一个 Codex 盲审` | **仅用户明确要求隔离时**调 `codex_consult(intent="blindReview", route="new", explicitIsolation=true, ...)`，不影响当前个人对话绑定 |
 
-## 三、正式咨询按议题复用与自动命名
-1. **减少不必要的新对话**：新 AGY 会话首次发起**正式咨询**（`design` / `diagnose` / `discuss`）前，先零成本调用 `codex_threads(action="topics", workspace=...)` 查看本工作区已有可复用议题。
-   - 若属于同一议题且未提示 `rolloverSuggested: true`，直接传入相同的 `topicTitle`（或 `topicId`）与 `route="auto"`，桥接会自动 `resume` 复用原线程，无需新开对话。
-   - 仅当确属不同新议题、用户要求新建、或明确为 `independent` / `blindReview` 时才新建对话（独立判断与盲审不会污染后续同会话的正式议题）。
-2. **自动命名规则**：新建或分支桥接线程时，桥接会自动通过 `thread/name/set` 命名（`[AGY] <工作区> · <议题标题>` / `[AGY·分支]` / `[AGY·独立]` / `[AGY·盲审]`），绝不修改个人源对话。传简洁稳定的中文 `topicTitle` 命名最清晰；如需改名桥接议题，调用 `codex_threads(action="rename", workspace=..., topicId=..., topicTitle=...)`。
+### 标题提取与误触发防护
+- **引号内优先作为完整标题**；无引号时拆分标题与任务，保留标题内部空格、数字和标点；边界不清时直接把候选展示给用户选，不要凭猜测投递。
+- **讨论功能、引用文档、贴出别人的指令、写草稿提示词** 时，**禁止**调用任何发送/绑定/新建工具。
+- **禁止把任务正文里的数字（如“4 张图”）当菜单选择**：仅在本会话有未消费且未过期的菜单快照且用户明确回答它时，才调用 `action="pick"`。
+- **已有绑定时只提到其他项目名不会自动换绑**；只有明确说“绑定到 X / 换绑到 X”才走 `targetTitle="X"`。
 
-## 四、本轮等待、回传与简报格式
-1. 调用 `codex_consult` 前先生成唯一 UUID 作为 `requestId`；逻辑重试保持原 `requestId`，新追问生成新 `requestId`。
-2. `codex_consult` 受理返回 `jobId` 后，**本轮必须主动调用 `codex_job(action="wait", jobId=..., waitMs=15000)`** 持续等待直至终态，超过约 60 秒可向用户简报一次进度。若达到宿主时长上限，留下 `jobId` 方便下次取回。
-3. 终态为 `completed` 后调用 `codex_job(action="result", jobId=...)`（有 `nextCursor` 时继续翻页取全）。
-4. 默认简报包含三栏：**Codex 建议**、**AGY 核实结果**、**尚未解决的分歧**，并附本次路由（新建/续聊/分支及是否复用议题）、对话名称 `threadName`、设置证据（requested / serverReported / rerouted）与可追问 `jobId`。用户索要原文时原样展示，不二次改写。
-5. 遇 `uncertain` / 断线 / 超时，禁止自动重派；先调用 `codex_job(action="result")` 做只读对账。
+## 二、未绑定与按名未唯一命中的菜单展示规则
+直接原样展示 `codex_collab` 返回的 `promptText`（最多 3 个个人对话 + 固定 `4 新开 Codex 对话并绑定`）：
+- **零候选仍保留 `4` 和搜索**；**查询失败（`QUERY_FAILED`）说明未能查询并建议重试，不得说成“没找到”**。
+- **只有部分匹配即使仅 1 项也必须让用户选**；**零匹配绝不自动新建**；**重名展示短项目名、时间及短尾号 `#...`，不要求用户输入 UUID**。
+- **选择 `1–3` 或 `4` 后**：若返回 `job`（原话带任务已自动续发），立即调用 `codex_job(action="wait", jobId=..., agySessionKey=..., waitMs=15000)` 等待并取回结果（不要让用户重复讲一遍原任务）。
 
-## 五、5 个核心工具
-- `codex_status(scope="local"|"probe"|"quota")`
-- `codex_threads(action="list"|"bind"|"unbind"|"topics"|"rename", workspace, ...)`
-- `codex_consult(requestId, workspace, intent, route, handoff, topicTitle?, ...)`
-- `codex_job(action="status"|"wait"|"result"|"cancel", jobId, ...)`
-- `codex_preferences(action="get"|"set"|"reset", scope="user"|"project"|"topic", ...)`
+## 三、严禁的行为（根因防复发）
+1. **严禁**为普通“交付绑定的 Codex 对话审核 / 找 Codex 出方案”调用 `codex_threads(action="list"|"bind")` 或 `codex_consult(route="fork", sourceRef=...)`！旧分支流程仅在用户明确要求“从某个历史对话分叉”时才传 `explicitFork=true`。
+2. **严禁**在未绑定时把请求改写成 `blindReview` / `independent` / `route="new"` 桥接线程。
+3. **严禁**在未获得稳定 `agySessionKey` 时伪造/猜测 ID 或回退到 `sess_*`。
+4. **严禁**在回执结果未确认（`delivery_unknown` / `CREATE_UNCERTAIN`）时自动重投或重复新建。
+5. **严禁**对个人桌面对话发送 `turn/interrupt`、修改 `owner`、读取/篡改 `~/.codex/*.sqlite` 或全局 `config.toml`。
+
+## 四、等待、回执与通道说明
+1. `codex_collab` 投递或新建带首条任务后若状态为 `queued` / `running`，本轮主动调 `codex_job(action="wait", jobId=..., agySessionKey=..., waitMs=15000)` 等待直至终态，再用 `codex_job(action="result", ...)` 读取关联提交结果。
+2. **回复状态必须区分清楚**（展示实际对话标题，无需展示长 ID）：
+   - `已绑定，未发送`
+   - `已排队，等待当前轮结束`
+   - `已收到审核意见` / `已收到实施安排` / `已收到回复`
+   - `未投递`（附原因） / `送达状态未知，已禁止自动重发`
+3. 队列消息沿用原桌面对话的模型与权限设置；审核与规划仅请求分析建议，不擅自替用户执行修改。若同轮混入用户其他发言（`MIXED_USER_TURN`），停止自动摘录并提示用户在 Codex 桌面查看。
+4. **旧 `tandem_*`（DSH/第三方通道）**：仅在用户明确点名「旧 tandem / DSH 通道」时使用。
+5. **查询额度**：仅用户显式询问时调 `codex_status(scope="quota")`。
+
+## 五、工具总览
+- `codex_collab`：**日常个人对话协作唯一首选入口**（`auto` / `status` / `bind` / `bind_and_send` / `create_and_bind` / `create_bind_and_send` / `send` / `pick` / `page` / `search` / `cancel` / `unbind` / `pause` / `resume`）
+- `codex_job`：等待、查询、读取结果、安全撤回（`status` / `wait` / `result` / `cancel`）
+- `codex_threads`：底层线程/议题工具（`recent` / `bind_by_title` / `create_personal` / `pick_review` / `cancel_picker` / `review_status` / `pause_review` / `resume_review` / `unpair_review` / `list` / `bind` / `unbind` / `topics` / `rename` / `archive_preview` / `archive_tests`）
+- `codex_consult`：显式独立盲审（`explicitIsolation=true`）或低层咨询（已受服务端守卫保护，禁止绕过绑定）
+- `codex_status`：`local` / `probe` / `quota`（`local` 含 `sessionIdentity` 诊断）
+- `codex_preferences`：桥接偏好 `get` / `set` / `reset`（`user` / `project` / `topic`）

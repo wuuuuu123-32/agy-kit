@@ -237,8 +237,9 @@ test('X-17 两单元一成功一缺回执：逐项列状态，overallReady=false
   assert.match(r.receipt.summary, /2 份/);
 });
 
-test('X-14/X-16 Bridge 保持正好 5 工具、local 零启动、quota 按时长解析/失效标 stale/跨账号隔离', async (t) => {
-  assert.equal(CODEX_TOOL_DEFINITIONS.length, 5);
+test('X-14/X-16 Bridge 保持正好 6 工具（含统一协作入口 codex_collab）、local 零启动、quota 按时长解析/失效标 stale/跨账号隔离', async (t) => {
+  assert.equal(CODEX_TOOL_DEFINITIONS.length, 6);
+  assert.ok(CODEX_TOOL_DEFINITIONS.some((t) => t.name === 'codex_collab'));
   const dir = makeTmp(t, 'agy-quota-');
   const prevEnv = {
     AGY_CODEX_BRIDGE_DIR: process.env.AGY_CODEX_BRIDGE_DIR,
