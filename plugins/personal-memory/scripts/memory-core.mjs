@@ -608,12 +608,202 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
     return { ok: true, removed, remaining: Object.keys(nextEntries).length };
   }
 
+  const MANAGED_SECTIONS = Object.freeze([
+    '## Learned User Preferences',
+    '## Learned Workspace Facts',
+  ]);
+  const MAX_BULLETS_PER_SECTION = 12;
+  const META_LABEL_RE = /(?:\[(?:confidence|evidence|source)[^\]]*\]|(?:置信度|证据|来源)\s*[:：]|过程说明\s*[:：])/i;
+
+  function normBullet(s) {
+    return String(s || '')
+      .replace(/^[-*]\s+/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function parseManagedSummary(text) {
+    const out = Object.fromEntries(MANAGED_SECTIONS.map((h) => [h, []]));
+    let cur = null;
+    for (const raw of String(text || '').replace(/\r\n/g, '\n').split('\n')) {
+      const t = raw.trim();
+      if (MANAGED_SECTIONS.includes(t)) {
+        cur = t;
+        continue;
+      }
+      if (cur && /^[-*]\s+/.test(t)) {
+        out[cur].push(normBullet(t));
+      }
+    }
+    return out;
+  }
+
+  function renderManagedSummary(sections) {
+    const parts = [];
+    for (const h of MANAGED_SECTIONS) {
+      parts.push(h);
+      for (const b of sections[h] || []) parts.push(`- ${b}`);
+      parts.push('');
+    }
+    return parts.join('\n').trimEnd() + '\n';
+  }
+
+  function toSimilarityTokens(text) {
+    const s = normBullet(text).toLowerCase().replace(/[\s,，;；。.、:/\\()（）"'"‘’“”]+/g, '');
+    const out = new Set();
+    if (s.length <= 2) {
+      if (s) out.add(s);
+      return out;
+    }
+    for (let i = 0; i <= s.length - 2; i += 1) {
+      out.add(s.slice(i, i + 2));
+    }
+    return out;
+  }
+
+  function bulletSimilarity(a, b) {
+    const stripNeg = (x) => normBullet(x).replace(/(?:不要|禁止|关闭|禁用)/g, '');
+    const ta = toSimilarityTokens(stripNeg(a));
+    const tb = toSimilarityTokens(stripNeg(b));
+    if (!ta.size || !tb.size) return 0;
+    let inter = 0;
+    for (const w of ta) if (tb.has(w)) inter += 1;
+    return inter / Math.min(ta.size, tb.size);
+  }
+
+  // 受控原地合并：仅作用于 effectiveNotesDir/managed-summary.md，绝不碰 ~/.mnemon 或用户历史笔记
+  function mergeManagedSummary({ section, bullets = [], apply = false, expectedSha256 = null } = {}) {
+    if (!effectiveNotesDir) return { ok: false, code: 'NOTES_DIR_MISSING' };
+    if (!MANAGED_SECTIONS.includes(section)) {
+      return { ok: false, code: 'INVALID_SECTION', allowed: MANAGED_SECTIONS };
+    }
+    if (!Array.isArray(bullets)) return { ok: false, code: 'INVALID_INPUT' };
+
+    const targetPath = path.join(effectiveNotesDir, 'managed-summary.md');
+    const metaPath = path.join(effectiveNotesDir, '.managed-summary.meta.json');
+    const exists = fs.existsSync(targetPath);
+    const liveRaw = exists ? fs.readFileSync(targetPath, 'utf8') : '';
+    const liveSha = exists ? sha256Hex(liveRaw) : null;
+
+    if (expectedSha256 !== null && liveSha !== expectedSha256) {
+      return {
+        ok: false,
+        code: 'BASELINE_DRIFT_RECOMPARE_REQUIRED',
+        currentSha256: liveSha,
+        userChangesPreserved: true,
+      };
+    }
+
+    const sections = exists ? parseManagedSummary(liveRaw) : Object.fromEntries(MANAGED_SECTIONS.map((h) => [h, []]));
+    const nextList = [...sections[section]];
+    const skippedDuplicates = [];
+    const mergePreview = [];
+    const rejected = [];
+    const conflicts = [];
+
+    for (const raw of bullets) {
+      const b = normBullet(raw);
+      if (!b) continue;
+      if (SECRET_OR_INJECTION_PATTERNS.some((re) => re.test(b))) {
+        rejected.push({ bullet: '<redacted>', reason: 'secret_or_injection' });
+        continue;
+      }
+      if (META_LABEL_RE.test(b)) {
+        rejected.push({ bullet: b, reason: 'metadata_label_forbidden' });
+        continue;
+      }
+      const lower = b.toLowerCase();
+      if (nextList.some((x) => x.toLowerCase() === lower)) {
+        skippedDuplicates.push(b);
+        continue;
+      }
+      // 检测否定/冲突偏好（如“默认启用” vs “禁止/不要”）
+      const negA = /(?:不要|禁止|关闭|禁用)/.test(b);
+      const conflictIdx = nextList.findIndex((x) => bulletSimilarity(x, b) >= 0.6 && /(?:不要|禁止|关闭|禁用)/.test(x) !== negA);
+      if (conflictIdx >= 0) {
+        conflicts.push({ existing: nextList[conflictIdx], incoming: b });
+        continue;
+      }
+      const nearIdx = nextList.findIndex((x) => bulletSimilarity(x, b) >= 0.75);
+      if (nearIdx >= 0) {
+        mergePreview.push({ existing: nextList[nearIdx], incoming: b, action: 'merge_in_place_candidate' });
+        continue;
+      }
+      nextList.push(b);
+    }
+
+    if (nextList.length > MAX_BULLETS_PER_SECTION) {
+      return {
+        ok: false,
+        code: 'SECTION_LIMIT_EXCEEDED',
+        maxBullets: MAX_BULLETS_PER_SECTION,
+        currentCount: sections[section].length,
+        proposedCount: nextList.length,
+        skippedDuplicates,
+        mergePreview,
+        conflicts,
+        rejected,
+        applied: false,
+      };
+    }
+
+    sections[section] = nextList;
+    const rendered = renderManagedSummary(sections);
+    const nextSha = sha256Hex(rendered);
+
+    if (apply) {
+      if (conflicts.length > 0) {
+        return {
+          ok: false,
+          code: 'CONFLICT_REQUIRES_CONFIRMATION',
+          conflicts,
+          mergePreview,
+          skippedDuplicates,
+          rejected,
+          applied: false,
+        };
+      }
+      fs.mkdirSync(effectiveNotesDir, { recursive: true });
+      const tmp = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, rendered, 'utf8');
+      fs.renameSync(tmp, targetPath);
+
+      const meta = {
+        schema: 'agy.managed.summary.meta.v1',
+        updatedAt: new Date().toISOString(),
+        sha256: nextSha,
+        sectionCounts: Object.fromEntries(MANAGED_SECTIONS.map((h) => [h, sections[h].length])),
+        bulletDigests: Object.fromEntries(MANAGED_SECTIONS.map((h) => [h, sections[h].map((x) => sha256Hex(x))])),
+      };
+      const metaTmp = `${metaPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(metaTmp, JSON.stringify(meta, null, 2), 'utf8');
+      fs.renameSync(metaTmp, metaPath);
+    }
+
+    return {
+      ok: true,
+      code: 'OK',
+      targetPath,
+      section,
+      count: nextList.length,
+      maxBullets: MAX_BULLETS_PER_SECTION,
+      baselineSha256: liveSha,
+      nextSha256: nextSha,
+      skippedDuplicates,
+      mergePreview,
+      conflicts,
+      rejected,
+      applied: Boolean(apply),
+    };
+  }
+
   return {
     searchMemories,
     readProfile,
     saveMemory,
     deactivateMemory,
     cleanupStaleDerivedIndex,
+    mergeManagedSummary,
     closeWatchers,
   };
 }

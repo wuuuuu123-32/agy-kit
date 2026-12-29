@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { envelope, redactText } from './redact.mjs';
+import { discoverMemoryCandidates } from './memory-candidates.mjs';
 
 function sha256Text(text) {
   return createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex');
@@ -373,6 +374,7 @@ export function formatUpdateReport({ items = [], hostLoadedStatus = 'unknown' } 
 export function handleProposalCommand(action, payload = {}, opts = {}) {
   switch (action) {
     case 'classify': return classifyCorrectionIntent(payload);
+    case 'discover': return discoverMemoryCandidates(payload, opts);
     case 'create': return createProposal(payload, opts);
     case 'reject': return rejectProposal(payload, opts);
     case 'apply': return applyProposal(payload, opts);

@@ -311,3 +311,134 @@ test('X-14/X-16 Bridge 保持正好 6 工具（含统一协作入口 codex_colla
   assert.equal(ledgerLines.some((e) => e.method === 'thread/start' || e.method === 'turn/start'), false);
   closeStore();
 });
+
+import { discoverMemoryCandidates } from '../scripts/work/memory-candidates.mjs';
+
+test('M5 增量记忆候选发现：半行恢复、截断轮转、去重、拒绝提案、敏感过滤、无更新静默与跨项目隔离', (t) => {
+  const dir = makeTmp(t, 'agy-m5-');
+  const propDir = path.join(dir, 'proposals');
+  const logFile = path.join(dir, 'session.jsonl');
+
+  // 1) 初始写入：1 条高信号 + 1 条临时偏好 + 1 条无信号 + 1 条敏感 + 1 条未完成半行
+  fs.writeFileSync(
+    logFile,
+    [
+      JSON.stringify({ text: '默认先用 agy-map 定位再按片段精读', project: 'proj-a' }),
+      JSON.stringify({ text: '今天先不要弹窗提示', project: 'proj-a' }),
+      JSON.stringify({ text: '好的', project: 'proj-a' }),
+      JSON.stringify({ text: '密钥是 sk-1234567890abcdef1234567890', project: 'proj-a' }),
+      '{"text":"这是未写完的半行默认必须验证',
+    ].join('\n'),
+    'utf8',
+  );
+  const r1 = discoverMemoryCandidates({ sources: [logFile], project: 'proj-a' }, { proposalsDir: propDir });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.data.silent, false);
+  assert.equal(r1.data.writesPerformed, false);
+  assert.equal(r1.data.candidates.length, 1);
+  assert.equal(r1.data.filteredSensitive, 1);
+  assert.doesNotMatch(JSON.stringify(r1), /sk-1234567890/);
+
+  // 2) 索引文件不保存原始正文
+  const idxRaw = fs.readFileSync(path.join(propDir, 'memory-discovery-index.json'), 'utf8');
+  assert.doesNotMatch(idxRaw, /agy-map/);
+
+  // 3) 无变化再次扫描 -> 静默返回
+  const r2 = discoverMemoryCandidates({ sources: [logFile], project: 'proj-a' }, { proposalsDir: propDir });
+  assert.equal(r2.data.silent, true);
+  assert.equal(r2.data.message, 'No high-signal memory updates.');
+
+  // 4) 补全刚才的半行 + 增加其他项目记录（应被隔离）
+  fs.appendFileSync(logFile, '路径完整性"}\n' + JSON.stringify({ text: '其他项目默认禁止提交', project: 'proj-b' }) + '\n', 'utf8');
+  const r3 = discoverMemoryCandidates({ sources: [logFile], project: 'proj-a' }, { proposalsDir: propDir });
+  assert.equal(r3.data.silent, false);
+  assert.equal(r3.data.candidates.length, 1);
+  assert.match(r3.data.candidates[0].text, /半行默认必须验证路径完整性/);
+
+  // 5) 已拒绝提案不重复打扰
+  const rejectedFp = 'fp-rejected-test';
+  fs.writeFileSync(path.join(propDir, 'suppressed.json'), JSON.stringify({ [rejectedFp]: { reason: 'no' } }), 'utf8');
+  const rSup = discoverMemoryCandidates({
+    records: [{ text: '以后默认先查帮助再试参数', fingerprint: rejectedFp, project: 'proj-a' }],
+    project: 'proj-a',
+  }, { proposalsDir: propDir });
+  assert.equal(rSup.data.silent, true);
+  assert.equal(rSup.data.skippedSuppressed, 1);
+
+  // 6) 文件截断/轮转检测：重置 offset=0 仍不重复报告旧指纹
+  fs.writeFileSync(logFile, JSON.stringify({ text: '工作树路径位于 E:/new-tree', project: 'proj-a' }) + '\n', 'utf8');
+  const rTrunc = discoverMemoryCandidates({ sources: [logFile], project: 'proj-a' }, { proposalsDir: propDir });
+  assert.equal(rTrunc.data.processedSources[0].resetReason, 'truncated');
+  assert.equal(rTrunc.data.candidates.length, 1);
+});
+
+test('M6 受控原地合并：重复跳过、相近建议、冲突阻断、禁元数据、12条硬上限与手改保护', (t) => {
+  const dir = makeTmp(t, 'agy-m6-');
+  const notesDir = path.join(dir, 'notes');
+  const store = createMemoryStore({ mnemonRoot: path.join(dir, 'mnemon'), notesDir });
+  t.after(() => store.closeWatchers());
+  const sec = '## Learned User Preferences';
+
+  // 1) 预览不落盘
+  const prev = store.mergeManagedSummary({ section: sec, bullets: ['默认使用简体中文'], apply: false });
+  assert.equal(prev.ok, true);
+  assert.equal(prev.applied, false);
+  assert.equal(fs.existsSync(path.join(notesDir, 'managed-summary.md')), false);
+
+  // 2) 应用写入并分离独立元数据
+  const w1 = store.mergeManagedSummary({ section: sec, bullets: ['默认使用简体中文', '结果附 [confidence: 0.9]'], apply: true });
+  assert.equal(w1.ok, true);
+  assert.equal(w1.applied, true);
+  assert.equal(w1.count, 1);
+  assert.equal(w1.rejected[0].reason, 'metadata_label_forbidden');
+  assert.ok(fs.existsSync(path.join(notesDir, '.managed-summary.meta.json')));
+  const mdRaw = fs.readFileSync(path.join(notesDir, 'managed-summary.md'), 'utf8');
+  assert.doesNotMatch(mdRaw, /confidence|sha256/i);
+
+  // 3) 重复跳过 + 相近建议 + 冲突阻断
+  const dup = store.mergeManagedSummary({ section: sec, bullets: ['默认使用简体中文'], apply: false });
+  assert.equal(dup.skippedDuplicates.length, 1);
+  assert.equal(dup.count, 1);
+
+  const conflict = store.mergeManagedSummary({
+    section: sec,
+    bullets: ['不要默认使用简体中文'],
+    apply: true,
+    expectedSha256: w1.nextSha256,
+  });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.code, 'CONFLICT_REQUIRES_CONFIRMATION');
+
+  const near = store.mergeManagedSummary({
+    section: sec,
+    bullets: ['回答时默认使用简体中文回复'],
+    apply: false,
+    expectedSha256: w1.nextSha256,
+  });
+  assert.equal(near.mergePreview.length, 1);
+
+  // 4) 超出 12 条上限暂停写入
+  const many = [
+    '构建先跑增量单测再全量回归', '日志过滤优先保留首末错误行', '代码变更禁止提交私密凭证文件',
+    '图表输出尽量选用矢量格式存档', '接口报错需附带可复制调用样例', '桌面窗口最小化时勿抢前台焦点',
+    '实验数据只认零错配同条件样本', '数学推导禁止跳步直接给出结论', '前端样式修改后需检查窄屏换行',
+    '磁盘清理候选必须交由人工点名', '长稿交付优先走独立文件夹接力', '版本升级保留已有个人定制配置',
+  ];
+  const limitRes = store.mergeManagedSummary({ section: sec, bullets: many, apply: true, expectedSha256: w1.nextSha256 });
+  assert.equal(limitRes.ok, false);
+  assert.equal(limitRes.code, 'SECTION_LIMIT_EXCEEDED');
+  assert.equal(limitRes.maxBullets, 12);
+
+  // 5) 手改目标后拒绝覆盖
+  const target = path.join(notesDir, 'managed-summary.md');
+  fs.appendFileSync(target, '- 用户手动追加\n', 'utf8');
+  const drift = store.mergeManagedSummary({
+    section: sec,
+    bullets: ['新增条目'],
+    apply: true,
+    expectedSha256: w1.nextSha256,
+  });
+  assert.equal(drift.ok, false);
+  assert.equal(drift.code, 'BASELINE_DRIFT_RECOMPARE_REQUIRED');
+  assert.equal(drift.userChangesPreserved, true);
+});
