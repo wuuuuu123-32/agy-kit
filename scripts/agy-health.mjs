@@ -12,7 +12,8 @@ import { resolveWorkDbPath } from './work/db.mjs';
 import { summarizeHealthAudit, formatPrettyReport } from './health/format.mjs';
 export { summarizeHealthAudit, formatPrettyReport };
 
-const WARN_RULE_BYTES = 15360; // 15 KB
+const WARN_RULE_BYTES = 15000; // 硬上限 < 15,000 B（严格对齐全局预算红线）
+const TIGHT_RULE_BYTES = 13500; // 偏紧非阻断提示线
 const CRITICAL_RULE_BYTES = 24576; // 24 KB 截断上限
 const RULE_BEGIN_MARKER = '<!-- AGY-KIT:BEGIN -->';
 const RULE_END_MARKER = '<!-- AGY-KIT:END -->';
@@ -1007,14 +1008,16 @@ export function checkEffective({
   // 1. global_rules_managed
   {
     const ruleExists = ruleText !== null;
-    const ruleSizeOk = ruleExists && ruleBytes <= WARN_RULE_BYTES;
+    const ruleSizeOk = ruleExists && ruleBytes < WARN_RULE_BYTES;
+    const ruleTight = ruleExists && ruleSizeOk && ruleBytes >= TIGHT_RULE_BYTES;
     const l2 = ruleExists && ruleMarkerCheck.valid && ruleSizeOk;
     const l3 = l2;
     const l4 = l3 && (manualVerifyOk('global_rules_managed') || (ruleHasKeyword(/高上下文保模|缓存/) && ruleHasKeyword(/agy-health\.mjs["']?\s+--effective/)));
     const gaps = [];
     if (!ruleExists) gaps.push('缺少全局 GEMINI.md');
     else if (!ruleMarkerCheck.valid) gaps.push(`受管区块标记异常(${ruleMarkerCheck.reason})，可用 install.ps1 -SyncGlobalRules 同步`);
-    if (ruleExists && !ruleSizeOk) gaps.push(`规则体积超 15KB (${ruleBytes} bytes)`);
+    if (ruleExists && !ruleSizeOk) gaps.push(`规则体积超 15000 B 硬上限 (${ruleBytes} bytes)`);
+    else if (ruleTight) gaps.push(`规则体积偏紧 (${ruleBytes}/15000 bytes，建议瘦身)`);
     modules.push(makeModule({
       id: 'global_rules_managed',
       name: '全局受管规则区块',

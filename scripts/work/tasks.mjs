@@ -2264,6 +2264,14 @@ export function handleTaskCommand(action, payload = {}, opts = {}) {
       explicitDb: opts.explicitDb === true,
       confirmClearAll: payload.confirmClearAll === true && payload.backupConfirmed === true,
     });
-    default: return envelope({ ok: false, code: 'UNKNOWN_ACTION', data: { module: 'task', action } });
+    default: return envelope({
+      ok: false,
+      code: 'UNKNOWN_ACTION',
+      data: {
+        module: 'task',
+        action,
+        example: 'node scripts/agy-work.mjs task --help',
+      },
+    });
   }
 }

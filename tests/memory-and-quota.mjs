@@ -313,8 +313,9 @@ test('X-14/X-16 Bridge 保持正好 6 工具（含统一协作入口 codex_colla
 });
 
 import { discoverMemoryCandidates } from '../scripts/work/memory-candidates.mjs';
+import { createProposal, rejectProposal } from '../scripts/work/proposals.mjs';
 
-test('M5 增量记忆候选发现：半行恢复、截断轮转、去重、拒绝提案、敏感过滤、无更新静默与跨项目隔离', (t) => {
+test('M5 增量记忆候选发现：半行恢复、截断轮转、>2MiB续读、去重、拒绝全链路、回执诚实、敏感过滤与跨项目隔离', (t) => {
   const dir = makeTmp(t, 'agy-m5-');
   const propDir = path.join(dir, 'proposals');
   const logFile = path.join(dir, 'session.jsonl');
@@ -334,10 +335,18 @@ test('M5 增量记忆候选发现：半行恢复、截断轮转、去重、拒�
   const r1 = discoverMemoryCandidates({ sources: [logFile], project: 'proj-a' }, { proposalsDir: propDir });
   assert.equal(r1.ok, true);
   assert.equal(r1.data.silent, false);
-  assert.equal(r1.data.writesPerformed, false);
+  assert.equal(r1.data.sourceModified, false);
+  assert.equal(r1.data.memoryModified, false);
+  assert.equal(r1.data.indexUpdated, true);
+  assert.equal(r1.data.writesPerformed, true);
   assert.equal(r1.data.candidates.length, 1);
   assert.equal(r1.data.filteredSensitive, 1);
   assert.doesNotMatch(JSON.stringify(r1), /sk-1234567890/);
+
+  // 1b) updateIndex:false 真正零写入
+  const rDry = discoverMemoryCandidates({ records: [{ text: '默认开启检查但不写入索引', project: 'proj-a' }], updateIndex: false }, { proposalsDir: propDir });
+  assert.equal(rDry.data.indexUpdated, false);
+  assert.equal(rDry.data.writesPerformed, false);
 
   // 2) 索引文件不保存原始正文
   const idxRaw = fs.readFileSync(path.join(propDir, 'memory-discovery-index.json'), 'utf8');
@@ -355,47 +364,79 @@ test('M5 增量记忆候选发现：半行恢复、截断轮转、去重、拒�
   assert.equal(r3.data.candidates.length, 1);
   assert.match(r3.data.candidates[0].text, /半行默认必须验证路径完整性/);
 
-  // 5) 已拒绝提案不重复打扰
-  const rejectedFp = 'fp-rejected-test';
-  fs.writeFileSync(path.join(propDir, 'suppressed.json'), JSON.stringify({ [rejectedFp]: { reason: 'no' } }), 'utf8');
-  const rSup = discoverMemoryCandidates({
-    records: [{ text: '以后默认先查帮助再试参数', fingerprint: rejectedFp, project: 'proj-a' }],
-    project: 'proj-a',
+  // 5) R3 真实拒绝链路：discover -> create -> reject -> 再 discover 不重复出现
+  const candFile = path.join(dir, 'target.md');
+  fs.writeFileSync(candFile, '# target\n', 'utf8');
+  const disc1 = discoverMemoryCandidates({ records: [{ text: '以后默认先查帮助再试参数', project: 'proj-a' }], project: 'proj-a', updateIndex: false }, { proposalsDir: propDir });
+  assert.equal(disc1.data.candidates.length, 1);
+  const cand = disc1.data.candidates[0];
+  const created = createProposal({
+    targetFile: candFile,
+    afterText: cand.text,
+    scope: 'proj-a',
+    candidateFingerprint: cand.fingerprint,
+    textSha256: cand.textSha256,
   }, { proposalsDir: propDir });
-  assert.equal(rSup.data.silent, true);
-  assert.equal(rSup.data.skippedSuppressed, 1);
+  assert.equal(created.ok, true);
+  const rej = rejectProposal({ proposalId: created.data.proposal.proposalId }, { proposalsDir: propDir });
+  assert.equal(rej.ok, true);
+  const disc2 = discoverMemoryCandidates({ records: [{ text: '以后默认先查帮助再试参数', project: 'proj-a' }], project: 'proj-a', updateIndex: false }, { proposalsDir: propDir });
+  assert.equal(disc2.data.silent, true);
+  assert.equal(disc2.data.skippedSuppressed, 1);
 
-  // 6) 文件截断/轮转检测：重置 offset=0 仍不重复报告旧指纹
+  // 6) R3 >2 MiB 文件续读：首次标 hasRemaining=true，文件未变再次调用仍继续读完尾部
+  const bigFile = path.join(dir, 'big.jsonl');
+  const padLine = JSON.stringify({ text: 'ok' }) + '\n';
+  const bigHead = padLine.repeat(Math.ceil((2.3 * 1024 * 1024) / padLine.length));
+  const tailLine = JSON.stringify({ text: '默认必须保留大文件尾部高信号规则', project: 'proj-a' }) + '\n';
+  fs.writeFileSync(bigFile, bigHead + tailLine, 'utf8');
+  const b1 = discoverMemoryCandidates({ sources: [bigFile], project: 'proj-a' }, { proposalsDir: propDir });
+  assert.equal(b1.data.processedSources[0].hasRemaining, true);
+  assert.equal(b1.data.candidates.length, 0);
+  const b2 = discoverMemoryCandidates({ sources: [bigFile], project: 'proj-a' }, { proposalsDir: propDir });
+  assert.equal(b2.data.processedSources[0].hasRemaining, false);
+  assert.equal(b2.data.candidates.length, 1);
+  assert.match(b2.data.candidates[0].text, /大文件尾部高信号规则/);
+
+  // 7) 文件截断/轮转检测：重置 offset=0 仍不重复报告旧指纹
   fs.writeFileSync(logFile, JSON.stringify({ text: '工作树路径位于 E:/new-tree', project: 'proj-a' }) + '\n', 'utf8');
   const rTrunc = discoverMemoryCandidates({ sources: [logFile], project: 'proj-a' }, { proposalsDir: propDir });
   assert.equal(rTrunc.data.processedSources[0].resetReason, 'truncated');
   assert.equal(rTrunc.data.candidates.length, 1);
 });
 
-test('M6 受控原地合并：重复跳过、相近建议、冲突阻断、禁元数据、12条硬上限与手改保护', (t) => {
+test('M6 受控原地合并（含 R1 手改/缺摘要/缺元数据/非受管内容严防覆盖）', (t) => {
   const dir = makeTmp(t, 'agy-m6-');
   const notesDir = path.join(dir, 'notes');
   const store = createMemoryStore({ mnemonRoot: path.join(dir, 'mnemon'), notesDir });
   t.after(() => store.closeWatchers());
   const sec = '## Learned User Preferences';
+  const target = path.join(notesDir, 'managed-summary.md');
+  const metaFile = path.join(notesDir, '.managed-summary.meta.json');
 
   // 1) 预览不落盘
   const prev = store.mergeManagedSummary({ section: sec, bullets: ['默认使用简体中文'], apply: false });
   assert.equal(prev.ok, true);
   assert.equal(prev.applied, false);
-  assert.equal(fs.existsSync(path.join(notesDir, 'managed-summary.md')), false);
+  assert.equal(fs.existsSync(target), false);
 
-  // 2) 应用写入并分离独立元数据
+  // 2) 首次创建并分离独立元数据
   const w1 = store.mergeManagedSummary({ section: sec, bullets: ['默认使用简体中文', '结果附 [confidence: 0.9]'], apply: true });
   assert.equal(w1.ok, true);
   assert.equal(w1.applied, true);
   assert.equal(w1.count, 1);
   assert.equal(w1.rejected[0].reason, 'metadata_label_forbidden');
-  assert.ok(fs.existsSync(path.join(notesDir, '.managed-summary.meta.json')));
-  const mdRaw = fs.readFileSync(path.join(notesDir, 'managed-summary.md'), 'utf8');
+  assert.ok(fs.existsSync(metaFile));
+  const mdRaw = fs.readFileSync(target, 'utf8');
   assert.doesNotMatch(mdRaw, /confidence|sha256/i);
 
-  // 3) 重复跳过 + 相近建议 + 冲突阻断
+  // 3) 已有文件未传 expectedSha256 必须拒绝写入（R1 核心修复）
+  const noSha = store.mergeManagedSummary({ section: sec, bullets: ['禁止无校验覆盖'], apply: true });
+  assert.equal(noSha.ok, false);
+  assert.equal(noSha.code, 'BASELINE_SHA_REQUIRED');
+  assert.equal(noSha.applied, false);
+
+  // 4) 重复跳过 + 相近建议 + 冲突阻断
   const dup = store.mergeManagedSummary({ section: sec, bullets: ['默认使用简体中文'], apply: false });
   assert.equal(dup.skippedDuplicates.length, 1);
   assert.equal(dup.count, 1);
@@ -417,7 +458,7 @@ test('M6 受控原地合并：重复跳过、相近建议、冲突阻断、禁�
   });
   assert.equal(near.mergePreview.length, 1);
 
-  // 4) 超出 12 条上限暂停写入
+  // 5) 超出 12 条上限暂停写入
   const many = [
     '构建先跑增量单测再全量回归', '日志过滤优先保留首末错误行', '代码变更禁止提交私密凭证文件',
     '图表输出尽量选用矢量格式存档', '接口报错需附带可复制调用样例', '桌面窗口最小化时勿抢前台焦点',
@@ -429,16 +470,37 @@ test('M6 受控原地合并：重复跳过、相近建议、冲突阻断、禁�
   assert.equal(limitRes.code, 'SECTION_LIMIT_EXCEEDED');
   assert.equal(limitRes.maxBullets, 12);
 
-  // 5) 手改目标后拒绝覆盖
-  const target = path.join(notesDir, 'managed-summary.md');
-  fs.appendFileSync(target, '- 用户手动追加\n', 'utf8');
-  const drift = store.mergeManagedSummary({
-    section: sec,
-    bullets: ['新增条目'],
-    apply: true,
-    expectedSha256: w1.nextSha256,
-  });
-  assert.equal(drift.ok, false);
-  assert.equal(drift.code, 'BASELINE_DRIFT_RECOMPARE_REQUIRED');
-  assert.equal(drift.userChangesPreserved, true);
+  // 6) 元数据缺失时拒绝覆盖
+  const savedMeta = fs.readFileSync(metaFile, 'utf8');
+  fs.unlinkSync(metaFile);
+  const noMeta = store.mergeManagedSummary({ section: sec, bullets: ['新增条目'], apply: true, expectedSha256: w1.nextSha256 });
+  assert.equal(noMeta.ok, false);
+  assert.equal(noMeta.code, 'META_MISSING_OR_INVALID');
+  fs.writeFileSync(metaFile, savedMeta, 'utf8');
+
+  // 7) 正常受管更新成功（有基线摘要且元数据匹配）
+  const w2 = store.mergeManagedSummary({ section: sec, bullets: ['日志过滤优先保留首末错误行'], apply: true, expectedSha256: w1.nextSha256 });
+  assert.equal(w2.ok, true);
+  assert.equal(w2.count, 2);
+
+  // 8) 手改目标后（含即使重新读取手改后的 sha），均拒绝覆盖且保留手改内容
+  const manualLine = '用户手动追加的一段非受管说明';
+  fs.appendFileSync(target, `\n${manualLine}\n`, 'utf8');
+  const driftOld = store.mergeManagedSummary({ section: sec, bullets: ['新增条目'], apply: true, expectedSha256: w2.nextSha256 });
+  assert.equal(driftOld.ok, false);
+  assert.equal(driftOld.code, 'BASELINE_DRIFT_RECOMPARE_REQUIRED');
+  const manualSha = createHash('sha256').update(fs.readFileSync(target, 'utf8'), 'utf8').digest('hex');
+  const driftNewSha = store.mergeManagedSummary({ section: sec, bullets: ['新增条目'], apply: true, expectedSha256: manualSha });
+  assert.equal(driftNewSha.ok, false);
+  assert.equal(driftNewSha.code, 'BASELINE_DRIFT_RECOMPARE_REQUIRED');
+  assert.match(fs.readFileSync(target, 'utf8'), new RegExp(manualLine));
+
+  // 9) 即使元数据被伪造同步为当前手改文件 sha，存在非受管结构仍拒绝覆盖
+  const forged = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+  forged.sha256 = manualSha;
+  fs.writeFileSync(metaFile, JSON.stringify(forged), 'utf8');
+  const unm = store.mergeManagedSummary({ section: sec, bullets: ['新增条目'], apply: true, expectedSha256: manualSha });
+  assert.equal(unm.ok, false);
+  assert.equal(unm.code, 'UNMANAGED_CONTENT_PRESENT');
+  assert.match(fs.readFileSync(target, 'utf8'), new RegExp(manualLine));
 });

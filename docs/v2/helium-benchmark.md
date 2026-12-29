@@ -26,7 +26,8 @@
 
 | 编号 | 待验证声明 | 测量指标 | 通过阈值 | 当前裁决 | 证据说明 |
 |---|---|---|---|---|---|
-| H1 | CLI 常见错误返回可复制有效示例，一次修正成功 | 预设常见错参示例命中率 & 隔离环境一次执行通过率 | `100%` | `VERIFIED`（契约级） | `tests/daily-cli.mjs` 全绿，覆盖三层帮助、全部公开操作示例、错参单条示例及无副作用 |
+| H1a | CLI 分层帮助、示例字段覆盖、错参单条示例及危险示例无确认字段 | 公开操作覆盖率 & 无副作用契约 | `100%` | `VERIFIED`（离线契约级） | `tests/daily-cli.mjs` 含 `UNKNOWN_ACTION` 与 R6 守卫通过 |
+| H1b | 预设常见错误返回的示例在隔离环境实际一次执行通过 | 预设安全错参实测一次通过率 | `100%` | `VERIFIED`（隔离样本级，待扩展） | `daily-cli.mjs` 已实测 `task list`、`snapshot inbox`、`task pickup --help`、`prefs list`、`proposal list` |
 | H2 | 独立只读查询合批减少模型往返 | 固定独立查询场景每例模型往返差值 | 每例至少 `-1`，中位至少 `-1` | `INCONCLUSIVE` | 尚无同条件在线 Helium 会话配对样本 |
 | H3 | 精简流程降低单位合格交付输入量 | `perAcceptedUnit.input.medianPct` | `≥ 10%` 下降 | `INCONCLUSIVE` | `agy-pairs --criteria` 已就绪，但无真实 ≥3 对在线任务配对回执（`quotaSaved: null`） |
 | H4 | 精简流程降低单位交付模型记录数 | `perAcceptedUnit.n.medianPct` | `≥ 10%` 下降 | `INCONCLUSIVE` | 同上，禁止为凑样本伪造 `units=1` |
@@ -42,5 +43,5 @@
 | M2 | 精简 `rules/GEMINI.example.md`（`7,272 B → 4,465 B`）与技能工作流，保留全部 `agy-health.mjs` 锚点并新增模板预算守卫 | 完成 | `context-policy` / `model-policy` / `v190-step1` 全绿 |
 | M3 | 扩展 `scripts/bench/agy-pairs.mjs` 支持 `--criteria` 三态裁决（完全兼容旧版 `compare()`） | 完成 | `p1-contracts` 三态全矩阵通过 |
 | M4 | 在 `autonomous-verify-loop`、`agy-workflow`、`tandem` 固化 Advisor 三节点有界审查规范 | 完成 | `codex-bridge` + `codex-origin-review` 全绿 |
-| M5 | 新增 `scripts/work/memory-candidates.mjs`，接入 `proposal discover`（只读增量、半行/截断/轮转/去重/拒绝保护/静默返回） | 完成 | `memory-and-quota` M5 测试待最终回归确认 |
-| M6 | `memory-core.mjs` 新增受控原地合并（≤12 条纯 bullet、独立元数据、冲突阻断、手改拒覆盖）+ 五步精简法 + 最终双 Shell 回归 | 完成 | `agy-regress.mjs --release --run`（PS 5.1 + pwsh 7 `tests/check.ps1`）`exit 0` 全绿（耗时 `19m12s`） |
+| M5 | 新增 `scripts/work/memory-candidates.mjs`，接入 `proposal discover`（只读源材料增量、>2MiB 续读、半行/截断/轮转/敏感过滤/去重/拒绝全链路/诚实写入回执） | 完成（含 R3 修复） | `memory-and-quota` + 双 Shell 回归通过 |
+| M6 | `memory-core.mjs` 新增受控原地合并（≤12 条纯 bullet、独立元数据、冲突阻断、强制摘要/元数据/非受管内容护栏）+ 五步精简法 + 最终双 Shell 回归 | 完成（含 R1/R4/R5/R6/R7 修复） | 本轮定向测试与合入 `main @ 4b41f2b` 后回归为准 |

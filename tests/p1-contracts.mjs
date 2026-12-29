@@ -224,6 +224,34 @@ test('M3 三态裁决 --criteria 与规则模板字节预算守卫', () => {
   // 6) 过期判据 -> throw expired_criteria
   assert.throws(() => compare(exact, { ...crit, expiresAt: '2020-01-01T00:00:00Z' }), /expired_criteria/);
 
+  // 6b) R2 四个亲测回归场景：
+  const durCrit = { claim: 'H6 总耗时下降>=10%', minPairs: 3, thresholds: { durationMs: 10 } };
+  // (i) 3 对合格但仅 1 对有耗时 -> INCONCLUSIVE
+  const partialDur = [
+    { id: 'd1', a: arm(100, 1, { durationMs: 100, qcMismatch: 0 }), b: arm(90, 1, { durationMs: 80, qcMismatch: 0 }) },
+    { id: 'd2', a: arm(100, 1, { durationMs: undefined, qcMismatch: 0 }), b: arm(90, 1, { durationMs: undefined, qcMismatch: 0 }) },
+    { id: 'd3', a: arm(100, 1, { durationMs: undefined, qcMismatch: 0 }), b: arm(90, 1, { durationMs: undefined, qcMismatch: 0 }) },
+  ];
+  assert.equal(compare(partialDur, durCrit).verdict, 'INCONCLUSIVE');
+  // (ii) 3 对耗时全部缺少 qcMismatch -> INCONCLUSIVE
+  const missingQc = [1, 2, 3].map((i) => ({ id: 'mq' + i, a: arm(100, 1, { durationMs: 100 }), b: arm(90, 1, { durationMs: 80 }) }));
+  assert.equal(compare(missingQc, durCrit).verdict, 'INCONCLUSIVE');
+  assert.equal(compare(missingQc, durCrit).verdictReason, 'qc_missing');
+  // (iii) A 耗时 100，B 耗时 120 且单位翻倍：总耗时 H6 NOT VERIFIED，单位耗时 unitDurationMs VERIFIED
+  const doubleUnits = [1, 2, 3].map((i) => ({
+    id: 'du' + i,
+    a: arm(100, 1, { durationMs: 100, qcMismatch: 0 }),
+    b: arm(100, 2, { durationMs: 120, qcMismatch: 0 }),
+  }));
+  assert.equal(compare(doubleUnits, durCrit).verdict, 'NOT VERIFIED');
+  const unitDurCrit = { claim: '单位耗时下降>=10%', minPairs: 3, thresholds: { unitDurationMs: 10 } };
+  assert.equal(compare(doubleUnits, unitDurCrit).verdict, 'VERIFIED');
+  // (iv) 原始精度 9.96% 低于 10%，不得被四舍五入误判为 VERIFIED
+  const roundingEdge = [1, 2, 3].map((i) => ({ id: 're' + i, a: arm(10000, 1), b: arm(9004, 1) }));
+  const rEdge = compare(roundingEdge, crit);
+  assert.equal(rEdge.verdict, 'NOT VERIFIED');
+  assert.equal(rEdge.verdictReason, 'threshold_not_met');
+
   // 7) 规则模板字节预算 (< 9,000 B，远低于 15,000 B 硬上限)
   const tplBytes = fs.statSync(path.resolve('rules/GEMINI.example.md')).size;
   assert.ok(tplBytes < 9000, `GEMINI.example.md 超出 9000B 建议预算: ${tplBytes}`);

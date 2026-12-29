@@ -105,6 +105,14 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
   if (!index.sources || typeof index.sources !== 'object') index.sources = {};
   if (!index.seenFingerprints || typeof index.seenFingerprints !== 'object') index.seenFingerprints = {};
   const suppressed = readJsonQuiet(suppressedPath, {});
+  const suppressedCandidateSet = new Set();
+  for (const [k, v] of Object.entries(suppressed && typeof suppressed === 'object' ? suppressed : {})) {
+    suppressedCandidateSet.add(k);
+    if (v && typeof v === 'object') {
+      if (typeof v.candidateFingerprint === 'string') suppressedCandidateSet.add(v.candidateFingerprint);
+      if (typeof v.textSha256 === 'string') suppressedCandidateSet.add(v.textSha256);
+    }
+  }
 
   const sources = Array.isArray(input.sources) ? input.sources : [];
   const records = Array.isArray(input.records) ? input.records : [];
@@ -134,10 +142,15 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
 
     const project = rec?.project || scopeProject || 'global';
     const fp = sha256(`${project}|${cls.kind}|${clean.toLowerCase()}`);
+    const textSha = sha256(clean);
     if (batchSeen.has(fp)) return;
     batchSeen.add(fp);
 
-    if (Object.hasOwn(suppressed, fp) || (rec?.fingerprint && Object.hasOwn(suppressed, rec.fingerprint))) {
+    if (
+      suppressedCandidateSet.has(fp) ||
+      suppressedCandidateSet.has(textSha) ||
+      (rec?.fingerprint && suppressedCandidateSet.has(rec.fingerprint))
+    ) {
       skippedSuppressed.count += 1;
       return;
     }
@@ -147,6 +160,7 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
 
     candidates.push({
       fingerprint: fp,
+      textSha256: textSha,
       kind: cls.kind,
       project,
       text: clean,
@@ -175,8 +189,14 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
       // 截断、替换或轮转检测：大小缩小或首块指纹变更则重置 offset=0
       let offset = 0;
       let resetReason = null;
-      if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs && prev.fingerprint === headFp) {
-        skippedSources.push({ sourceKey, reason: 'unchanged' });
+      if (
+        prev &&
+        prev.size === st.size &&
+        prev.mtimeMs === st.mtimeMs &&
+        prev.fingerprint === headFp &&
+        !prev.hasRemaining
+      ) {
+        skippedSources.push({ sourceKey, reason: prev.pendingTail ? 'awaiting_newline' : 'unchanged' });
         continue;
       }
       if (prev) {
@@ -191,10 +211,14 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
         }
       }
 
+      const READ_CAP = 2 * 1024 * 1024;
       const toRead = st.size - offset;
       let nextOffset = offset;
+      let hasRemaining = false;
+      let pendingTail = false;
+      let oversizedLineSkipped = false;
       if (toRead > 0) {
-        const cap = Math.min(toRead, 2 * 1024 * 1024);
+        const cap = Math.min(toRead, READ_CAP);
         const buf = Buffer.allocUnsafe(cap);
         const bytesRead = fs.readSync(fd, buf, 0, cap, offset);
         const chunk = buf.subarray(0, bytesRead);
@@ -208,6 +232,15 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
             }
           }
           nextOffset = offset + lastNl + 1;
+          hasRemaining = (st.size - nextOffset) > 0 && toRead > READ_CAP;
+          pendingTail = nextOffset < st.size && !hasRemaining;
+        } else if (toRead > READ_CAP) {
+          // 单行超过 2 MiB 上限：显式跳过本块避免永久原地重复
+          oversizedLineSkipped = true;
+          nextOffset = offset + bytesRead;
+          hasRemaining = nextOffset < st.size;
+        } else {
+          pendingTail = true;
         }
       }
 
@@ -216,10 +249,19 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
         mtimeMs: st.mtimeMs,
         size: st.size,
         offset: nextOffset,
+        hasRemaining,
+        pendingTail,
         fingerprint: headFp,
         lastProcessed: Date.now(),
       };
-      processedSources.push({ sourceKey, resetReason, advancedBytes: nextOffset - offset });
+      processedSources.push({
+        sourceKey,
+        resetReason,
+        advancedBytes: nextOffset - offset,
+        hasRemaining,
+        pendingTail,
+        ...(oversizedLineSkipped ? { oversizedLineSkipped: true } : {}),
+      });
     } catch {
       skippedSources.push({ sourceKey, reason: 'unreadable' });
     } finally {
@@ -233,9 +275,17 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
     considerRecord(records[i], `record:${i}`);
   }
 
-  if (updateIndex && (sources.length > 0 || records.length > 0)) {
+  const indexUpdated = Boolean(updateIndex && (sources.length > 0 || records.length > 0));
+  if (indexUpdated) {
     writeJsonAtomic(indexPath, index);
   }
+
+  const writeFlags = {
+    sourceModified: false,
+    memoryModified: false,
+    indexUpdated,
+    writesPerformed: indexUpdated,
+  };
 
   const netNew = candidates.filter((c) => !c.deduplicated);
   if (netNew.length === 0) {
@@ -252,7 +302,7 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
         filteredSensitive: filteredSensitive.count,
         skippedSuppressed: skippedSuppressed.count,
         conflictDetected,
-        writesPerformed: false,
+        ...writeFlags,
       },
     });
   }
@@ -269,7 +319,7 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
       filteredSensitive: filteredSensitive.count,
       skippedSuppressed: skippedSuppressed.count,
       conflictDetected,
-      writesPerformed: false,
+      ...writeFlags,
     },
   });
 }

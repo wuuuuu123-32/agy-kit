@@ -189,6 +189,8 @@ export function createProposal(input = {}, opts = {}) {
     status: 'pending',
     createdAt: new Date().toISOString(),
     appliedSha256: null,
+    ...(typeof input.candidateFingerprint === 'string' && input.candidateFingerprint.trim() ? { candidateFingerprint: input.candidateFingerprint.trim() } : {}),
+    ...(typeof input.textSha256 === 'string' && input.textSha256.trim() ? { textSha256: input.textSha256.trim() } : {}),
   };
 
   store.items.push(proposal);
@@ -208,6 +210,8 @@ export function rejectProposal(input = {}, opts = {}) {
     proposalId: prop.proposalId,
     rejectedAt: prop.rejectedAt,
     reason: prop.rejectedReason,
+    ...(prop.candidateFingerprint ? { candidateFingerprint: prop.candidateFingerprint } : {}),
+    ...(prop.textSha256 ? { textSha256: prop.textSha256 } : {}),
   };
   writeJsonAtomic(store.itemsPath, store.items);
   writeJsonAtomic(store.suppressedPath, store.suppressed);

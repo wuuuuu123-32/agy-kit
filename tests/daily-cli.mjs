@@ -239,6 +239,30 @@ test('M1 分层帮助、示例覆盖、前置旗标与无副作用错参恢复',
   assert.equal(badPageQa.ok, true);
   assert.ok(badPageQa.examples.length >= 1);
 
+  // 3b) R5: UNKNOWN_ACTION 返回纠错示例；常见错参返回的安全示例可在隔离环境实际执行通过
+  const badAction = run(cli, ['task', 'fakeoperation'], '', 1);
+  assert.equal(badAction.code, 'UNKNOWN_ACTION');
+  assert.match(badAction.data.example, /task --help/);
+
+  const missWs = run(cli, ['snapshot', 'inbox'], '', 1);
+  assert.equal(missWs.code, 'SCOPE_REQUIRED');
+  const listFix = run(cli, ['task', 'list', '--workspace', workspace, '--short']);
+  assert.equal(listFix.ok, true);
+  const inboxFix = run(cli, ['snapshot', 'inbox', '--workspace', workspace, '--short']);
+  assert.equal(inboxFix.ok, true);
+  const pickupHelpFix = run(cli, ['task', 'pickup', '--help']);
+  assert.equal(pickupHelpFix.ok, true);
+  const prefsListFix = run(cli, ['prefs', 'list']);
+  assert.equal(prefsListFix.ok, true);
+  const proposalListFix = run(cli, ['proposal', 'list']);
+  assert.equal(proposalListFix.ok, true);
+
+  // 3c) R6: 危险操作帮助示例不得自带确认写入字段
+  for (const [g, a] of [['task', 'clear'], ['task', 'abandon-return'], ['task', 'rebind-return'], ['proposal', 'apply']]) {
+    const exText = JSON.stringify(WORK_GROUPS[g].actions[a].examples);
+    assert.doesNotMatch(exText, /confirmClearAll|confirmAbandon|confirmRebindFocus|userConfirmed/);
+  }
+
   // 4) 整个过程无任何数据库或文件写入副作用
   assert.deepEqual(fs.readdirSync(workspace), []);
 });

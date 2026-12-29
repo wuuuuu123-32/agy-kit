@@ -671,6 +671,21 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
     return inter / Math.min(ta.size, tb.size);
   }
 
+  function hasUnmanagedContent(text) {
+    let cur = null;
+    for (const raw of String(text || '').replace(/\r\n/g, '\n').split('\n')) {
+      const t = raw.trim();
+      if (!t) continue;
+      if (MANAGED_SECTIONS.includes(t)) {
+        cur = t;
+        continue;
+      }
+      if (cur && /^[-*]\s+/.test(t)) continue;
+      return true;
+    }
+    return false;
+  }
+
   // 受控原地合并：仅作用于 effectiveNotesDir/managed-summary.md，绝不碰 ~/.mnemon 或用户历史笔记
   function mergeManagedSummary({ section, bullets = [], apply = false, expectedSha256 = null } = {}) {
     if (!effectiveNotesDir) return { ok: false, code: 'NOTES_DIR_MISSING' };
@@ -684,6 +699,7 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
     const exists = fs.existsSync(targetPath);
     const liveRaw = exists ? fs.readFileSync(targetPath, 'utf8') : '';
     const liveSha = exists ? sha256Hex(liveRaw) : null;
+    const unmanagedPresent = exists ? hasUnmanagedContent(liveRaw) : false;
 
     if (expectedSha256 !== null && liveSha !== expectedSha256) {
       return {
@@ -691,7 +707,56 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
         code: 'BASELINE_DRIFT_RECOMPARE_REQUIRED',
         currentSha256: liveSha,
         userChangesPreserved: true,
+        applied: false,
       };
+    }
+
+    if (apply && exists) {
+      if (expectedSha256 === null || !String(expectedSha256).trim()) {
+        return {
+          ok: false,
+          code: 'BASELINE_SHA_REQUIRED',
+          currentSha256: liveSha,
+          userChangesPreserved: true,
+          applied: false,
+        };
+      }
+      let meta = null;
+      try {
+        if (fs.existsSync(metaPath)) {
+          meta = JSON.parse(fs.readFileSync(metaPath, 'utf8').replace(/^\uFEFF/, ''));
+        }
+      } catch {
+        meta = null;
+      }
+      if (!meta || meta.schema !== 'agy.managed.summary.meta.v1' || typeof meta.sha256 !== 'string') {
+        return {
+          ok: false,
+          code: 'META_MISSING_OR_INVALID',
+          currentSha256: liveSha,
+          userChangesPreserved: true,
+          applied: false,
+        };
+      }
+      if (meta.sha256 !== liveSha) {
+        return {
+          ok: false,
+          code: 'BASELINE_DRIFT_RECOMPARE_REQUIRED',
+          currentSha256: liveSha,
+          recordedSha256: meta.sha256,
+          userChangesPreserved: true,
+          applied: false,
+        };
+      }
+      if (unmanagedPresent) {
+        return {
+          ok: false,
+          code: 'UNMANAGED_CONTENT_PRESENT',
+          currentSha256: liveSha,
+          userChangesPreserved: true,
+          applied: false,
+        };
+      }
     }
 
     const sections = exists ? parseManagedSummary(liveRaw) : Object.fromEntries(MANAGED_SECTIONS.map((h) => [h, []]));
@@ -764,6 +829,18 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
         };
       }
       fs.mkdirSync(effectiveNotesDir, { recursive: true });
+      // 写入前二次核对目标未被并发或手工修改
+      const recheckExists = fs.existsSync(targetPath);
+      const recheckSha = recheckExists ? sha256Hex(fs.readFileSync(targetPath, 'utf8')) : null;
+      if (recheckSha !== liveSha) {
+        return {
+          ok: false,
+          code: 'BASELINE_DRIFT_RECOMPARE_REQUIRED',
+          currentSha256: recheckSha,
+          userChangesPreserved: true,
+          applied: false,
+        };
+      }
       const tmp = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(tmp, rendered, 'utf8');
       fs.renameSync(tmp, targetPath);

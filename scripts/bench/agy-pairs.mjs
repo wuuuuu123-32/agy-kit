@@ -8,6 +8,7 @@ const number = (n) => Number.isSafeInteger(n) && n >= 0;
 const finiteNum = (n) => typeof n === 'number' && Number.isFinite(n);
 const tag = (s) => typeof s === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(s);
 const metrics = ['input', 'cache', 'output', 'n'];
+const criteriaMetrics = [...metrics, 'durationMs', 'unitDurationMs'];
 const pct = (n) => Math.round(n * 1000) / 10;
 
 function inspect(x) {
@@ -18,6 +19,20 @@ function inspect(x) {
   if (!r.units) return 'zeroDelivery';
   if (!number(x.rework) || !number(x.violations)) return 'unknownQuality';
   return null;
+}
+
+function calcMedian(vals) {
+  const sorted = [...vals].sort((a, b) => a - b);
+  const n = sorted.length;
+  if (!n) return { n: 0, down: 0, rawMedian: null, medianPct: null, worstPct: null };
+  const rawMedian = (sorted[Math.floor(n / 2)] + sorted[Math.floor((n - 1) / 2)]) / 2;
+  return {
+    n,
+    down: sorted.filter((x) => x > 0).length,
+    rawMedian,
+    medianPct: pct(rawMedian),
+    worstPct: pct(sorted[0]),
+  };
 }
 
 function normalizeCriteria(criteria) {
@@ -39,7 +54,7 @@ function normalizeCriteria(criteria) {
   }
   const parsedThresholds = {};
   for (const [k, spec] of Object.entries(thresholds)) {
-    if (!metrics.includes(k) && k !== 'durationMs') throw Error('invalid_criteria');
+    if (!criteriaMetrics.includes(k)) throw Error('invalid_criteria');
     if (typeof spec === 'number' && Number.isFinite(spec)) {
       parsedThresholds[k] = { minMedianPct: spec };
     } else if (spec && typeof spec === 'object' && finiteNum(spec.minMedianPct)) {
@@ -56,25 +71,40 @@ function normalizeCriteria(criteria) {
   };
 }
 
-function evaluateCriteria(base, criteria) {
+function evaluateCriteria(base, rawStats, criteria) {
   const c = normalizeCriteria(criteria);
   const hasSkip = Object.keys(base.skipped).length > 0;
-  const hasQcMismatch = Boolean(base.qcMismatch);
+  const hasQcMismatch = base.qcMismatch > 0;
   const qualityFailed = base.violations > 0 || base.zeroDelivery > 0 || base.reworkUp > 0 || base.fewerUnits > 0;
   const criteriaResults = [];
   let anyThresholdMiss = false;
-  let anyMetricMissing = false;
+  let anyMetricInsufficient = false;
+  let needsQcCheck = false;
 
   for (const [metric, rule] of Object.entries(c.thresholds)) {
-    const stat = metric === 'durationMs' ? base.durationPct : base.perAcceptedUnit[metric];
-    const medianPct = stat?.medianPct ?? null;
-    if (medianPct === null) {
-      anyMetricMissing = true;
-      criteriaResults.push({ metric, minMedianPct: rule.minMedianPct, medianPct: null, met: null });
+    if (metric === 'durationMs' || metric === 'unitDurationMs') needsQcCheck = true;
+    const rawStat = rawStats[metric];
+    if (!rawStat || rawStat.rawMedian === null || rawStat.n < c.minPairs || rawStat.n !== base.pairs) {
+      anyMetricInsufficient = true;
+      criteriaResults.push({
+        metric,
+        minMedianPct: rule.minMedianPct,
+        n: rawStat?.n ?? 0,
+        medianPct: rawStat?.medianPct ?? null,
+        met: null,
+      });
     } else {
-      const met = medianPct >= rule.minMedianPct;
+      // 使用未舍入原始精度裁决（避免 9.96% 被四舍五入为 10% 误判 VERIFIED）
+      const rawPct = rawStat.rawMedian * 100;
+      const met = rawPct + 1e-12 >= rule.minMedianPct;
       if (!met) anyThresholdMiss = true;
-      criteriaResults.push({ metric, minMedianPct: rule.minMedianPct, medianPct, met });
+      criteriaResults.push({
+        metric,
+        minMedianPct: rule.minMedianPct,
+        n: rawStat.n,
+        medianPct: rawStat.medianPct,
+        met,
+      });
     }
   }
 
@@ -86,9 +116,12 @@ function evaluateCriteria(base, criteria) {
   } else if (c.requireQcZero && hasQcMismatch) {
     verdict = 'INCONCLUSIVE';
     verdictReason = 'qc_mismatch';
-  } else if (hasSkip || base.matched < c.minPairs || base.matched !== base.pairs || anyMetricMissing) {
+  } else if (hasSkip || base.matched < c.minPairs || base.matched !== base.pairs || anyMetricInsufficient) {
     verdict = 'INCONCLUSIVE';
-    verdictReason = hasSkip ? 'incomplete_or_mismatched_pairs' : anyMetricMissing ? 'metric_missing' : 'insufficient_pairs';
+    verdictReason = hasSkip ? 'incomplete_or_mismatched_pairs' : anyMetricInsufficient ? 'metric_missing_or_insufficient' : 'insufficient_pairs';
+  } else if (c.requireQcZero && needsQcCheck && !base.qcComplete) {
+    verdict = 'INCONCLUSIVE';
+    verdictReason = 'qc_missing';
   } else if (anyThresholdMiss) {
     verdict = 'NOT VERIFIED';
     verdictReason = 'threshold_not_met';
@@ -98,9 +131,7 @@ function evaluateCriteria(base, criteria) {
   }
 
   const primaryKey = Object.keys(c.thresholds)[0];
-  const primaryMedian = primaryKey === 'durationMs'
-    ? (base.durationPct?.medianPct ?? null)
-    : (base.perAcceptedUnit[primaryKey]?.medianPct ?? null);
+  const primaryMedian = rawStats[primaryKey]?.medianPct ?? null;
 
   return {
     claim: c.claim,
@@ -113,8 +144,8 @@ function evaluateCriteria(base, criteria) {
 
 export function compare(data, criteria = null) {
   if (!Array.isArray(data) || !data.length || data.length > 500) throw Error('invalid_pairs');
-  const skipped = {}, seen = new Set(), rows = [], durRows = [], cost = { input: 0, cache: 0, output: 0, n: 0 };
-  let reworkUp = 0, violations = 0, fewerUnits = 0, zeroDelivery = 0, qcMismatch = 0;
+  const skipped = {}, seen = new Set(), rows = [], totalDurRows = [], unitDurRows = [], cost = { input: 0, cache: 0, output: 0, n: 0 };
+  let reworkUp = 0, violations = 0, fewerUnits = 0, zeroDelivery = 0, qcMismatch = 0, qcMissingPairs = 0;
 
   for (const { id, a, b } of data) {
     if (!tag(id) || seen.has(id)) throw Error('invalid_pairs');
@@ -130,6 +161,9 @@ export function compare(data, criteria = null) {
         }
       }
     }
+    const hasPairQc = number(a?.qcMismatch) && number(b?.qcMismatch);
+    if (!hasPairQc) qcMissingPairs += 1;
+
     const reason = inspect(a) || inspect(b) || (['snapshot', 'model', 'level', 'rubric', 'project'].some((k) => !tag(a[k]) || a[k] !== b[k]) ? 'mismatch' : null);
     if (reason) {
       skipped[reason] = (skipped[reason] || 0) + 1;
@@ -140,23 +174,26 @@ export function compare(data, criteria = null) {
     if (y.units < x.units) fewerUnits++;
     rows.push(Object.fromEntries(metrics.map((k) => [k, x.total[k] === 0 ? null : 1 - (y.total[k] / y.units) / (x.total[k] / x.units)])));
     if (number(a.durationMs) && a.durationMs > 0 && number(b.durationMs)) {
-      durRows.push(1 - (b.durationMs / y.units) / (a.durationMs / x.units));
+      totalDurRows.push(1 - b.durationMs / a.durationMs);
+      unitDurRows.push(1 - (b.durationMs / y.units) / (a.durationMs / x.units));
     }
   }
 
   const summary = {};
+  const rawStats = {};
   for (const key of metrics) {
-    const vals = rows.map((r) => r[key]).filter((x) => x !== null).sort((a, b) => a - b);
-    const n = vals.length;
-    const median = n ? (vals[Math.floor(n / 2)] + vals[Math.floor((n - 1) / 2)]) / 2 : null;
-    const down = vals.filter((x) => x > 0).length;
-    summary[key] = { n, down, medianPct: n ? pct(median) : null, worstPct: n ? pct(vals[0]) : null };
+    const stat = calcMedian(rows.map((r) => r[key]).filter((x) => x !== null));
+    rawStats[key] = stat;
+    summary[key] = { n: stat.n, down: stat.down, medianPct: stat.medianPct, worstPct: stat.worstPct };
   }
-  const dVals = durRows.sort((a, b) => a - b);
-  const dn = dVals.length;
-  const durationPct = dn
-    ? { n: dn, down: dVals.filter((x) => x > 0).length, medianPct: pct((dVals[Math.floor(dn / 2)] + dVals[Math.floor((dn - 1) / 2)]) / 2), worstPct: pct(dVals[0]) }
-    : { n: 0, down: 0, medianPct: null, worstPct: null };
+  const totalDurStat = calcMedian(totalDurRows);
+  const unitDurStat = calcMedian(unitDurRows);
+  rawStats.durationMs = totalDurStat;
+  rawStats.unitDurationMs = unitDurStat;
+
+  const durationPct = { n: totalDurStat.n, down: totalDurStat.down, medianPct: totalDurStat.medianPct, worstPct: totalDurStat.worstPct };
+  const unitDurationPct = { n: unitDurStat.n, down: unitDurStat.down, medianPct: unitDurStat.medianPct, worstPct: unitDurStat.worstPct };
+  const qcComplete = qcMissingPairs === 0;
 
   const status = violations || zeroDelivery || reworkUp || fewerUnits ? 'review' :
     rows.length < 3 || rows.length !== data.length ? 'insufficient' : 'compare';
@@ -172,13 +209,16 @@ export function compare(data, criteria = null) {
     fewerUnits,
     violations,
     qcMismatch,
+    qcMissingPairs,
+    qcComplete,
     perAcceptedUnit: summary,
     durationPct,
+    unitDurationPct,
     quotaSaved: null,
   };
 
   if (criteria !== null && criteria !== undefined) {
-    return { ...base, ...evaluateCriteria(base, criteria) };
+    return { ...base, ...evaluateCriteria(base, rawStats, criteria) };
   }
   return base;
 }
@@ -193,7 +233,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
         'node scripts/bench/agy-pairs.mjs pairs.json',
         'node scripts/bench/agy-pairs.mjs pairs.json --criteria criteria.json',
       ],
-      note: '不扫描会话，不推算订阅额度（quotaSaved 始终为 null）。传 --criteria 时输出三态裁决 VERIFIED / NOT VERIFIED / INCONCLUSIVE。',
+      note: '不扫描会话，不推算订阅额度（quotaSaved 始终为 null）。传 --criteria 时输出三态裁决 VERIFIED / NOT VERIFIED / INCONCLUSIVE；durationMs 为总耗时（H6），unitDurationMs 为单位交付耗时。',
     }));
   } else {
     try {

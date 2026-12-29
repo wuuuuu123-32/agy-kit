@@ -95,8 +95,15 @@ function Sync-GlobalRulesFile([string]$RuleDst, [string]$TemplatePath) {
     $origBytes = $utf8NoBom.GetByteCount($orig)
     $mergedBytes = $utf8NoBom.GetByteCount($merged)
     if ($orig -ceq $merged) {
+        if ($mergedBytes -ge 15000) {
+            throw "Refusing $RuleDst : merged rules reach/exceed 15000 B hard limit ($mergedBytes bytes). No changes made."
+        }
         Write-Host "[rule] Managed block already up to date ($mergedBytes bytes)" -ForegroundColor Green
         return
+    }
+    if ($mergedBytes -ge 15000) {
+        $over = $mergedBytes - 14999
+        throw "Refusing to overwrite $RuleDst : merged rules would be $mergedBytes bytes (over <15000 B hard limit by $over bytes). Trim custom content first; no changes made."
     }
 
     $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss-fff")
@@ -104,8 +111,8 @@ function Sync-GlobalRulesFile([string]$RuleDst, [string]$TemplatePath) {
     Write-Utf8NoBom $bakPath $orig
     Write-Utf8NoBom $RuleDst $merged
     Write-Host "[rule] Synced managed block ($action): $origBytes -> $mergedBytes bytes | backup: $bakPath" -ForegroundColor Green
-    if ($mergedBytes -gt 15360) {
-        Write-Host "[rule] WARNING: $RuleDst exceeds 15 KB ($mergedBytes bytes); consider trimming to avoid 24 KB truncation." -ForegroundColor Yellow
+    if ($mergedBytes -ge 13500) {
+        Write-Host "[rule] NOTICE: $RuleDst is getting tight ($mergedBytes / 15000 bytes, remaining $(15000 - $mergedBytes) bytes)." -ForegroundColor Yellow
     }
 }
 
@@ -685,6 +692,59 @@ if (-not $SkipPlugins) {
 }
 
 if ($DryRun) {
+    $rulesPlan = $null
+    if ($SyncGlobalRules) {
+        $ruleDstDry = Join-Path $TargetRoot "GEMINI.md"
+        $tplPathDry = Join-Path $repoRoot "rules\GEMINI.example.md"
+        if (Test-Path -LiteralPath $tplPathDry -PathType Leaf) {
+            $tplRawDry = Read-Utf8NoBom $tplPathDry
+            $bMark = "<!-- AGY-KIT:BEGIN -->"
+            $eMark = "<!-- AGY-KIT:END -->"
+            $tb = [regex]::Matches($tplRawDry, [regex]::Escape($bMark))
+            $te = [regex]::Matches($tplRawDry, [regex]::Escape($eMark))
+            if ($tb.Count -eq 1 -and $te.Count -eq 1 -and $te[0].Index -gt $tb[0].Index) {
+                $blk = $tplRawDry.Substring($tb[0].Index, ($te[0].Index + $eMark.Length) - $tb[0].Index)
+                if (Test-Path -LiteralPath $ruleDstDry -PathType Leaf) {
+                    $origDry = Read-Utf8NoBom $ruleDstDry
+                    $ob = [regex]::Matches($origDry, [regex]::Escape($bMark))
+                    $oe = [regex]::Matches($origDry, [regex]::Escape($eMark))
+                    if ($ob.Count -eq 1 -and $oe.Count -eq 1 -and $oe[0].Index -gt $ob[0].Index) {
+                        $eolDry = if ($origDry.Contains("`r`n")) { "`r`n" } else { "`n" }
+                        $blkNorm = if ($eolDry -eq "`r`n") { ($blk -replace "`r?`n", "`r`n") } else { ($blk -replace "`r`n", "`n") }
+                        $beforeDry = $origDry.Substring(0, $ob[0].Index)
+                        $afterDry = $origDry.Substring($oe[0].Index + $eMark.Length)
+                        $mergedDry = $beforeDry + $blkNorm + $afterDry
+                        $beforeBytes = $utf8NoBom.GetByteCount($origDry)
+                        $afterBytes = $utf8NoBom.GetByteCount($mergedDry)
+                        $rulesPlan = [ordered]@{
+                            action           = if ($origDry -ceq $mergedDry) { "unchanged" } else { "update_managed_block" }
+                            beforeBytes      = $beforeBytes
+                            afterBytes       = $afterBytes
+                            savedBytes       = $beforeBytes - $afterBytes
+                            budgetLimit      = 15000
+                            budgetRemaining  = 15000 - $afterBytes
+                            outsideUnchanged = $true
+                            withinHardLimit  = ($afterBytes -lt 15000)
+                        }
+                    } else {
+                        $rulesPlan = [ordered]@{ action = "needs_manual_check"; markerError = "invalid_or_missing_markers" }
+                    }
+                } else {
+                    $afterBytes = $utf8NoBom.GetByteCount($tplRawDry)
+                    $rulesPlan = [ordered]@{
+                        action           = "create_from_template"
+                        beforeBytes      = 0
+                        afterBytes       = $afterBytes
+                        savedBytes       = 0
+                        budgetLimit      = 15000
+                        budgetRemaining  = 15000 - $afterBytes
+                        outsideUnchanged = $true
+                        withinHardLimit  = ($afterBytes -lt 15000)
+                    }
+                }
+            }
+        }
+    }
     $dryResult = [ordered]@{
         ok             = $true
         dry_run        = $true
@@ -696,6 +756,9 @@ if ($DryRun) {
         update_files   = @($dryPlanUpdate)
         drifted_skip   = @($dryPlanDrifted)
         same_count     = $dryPlanSame.Count
+    }
+    if ($null -ne $rulesPlan) {
+        $dryResult['rules'] = $rulesPlan
     }
     Write-Output ($dryResult | ConvertTo-Json -Depth 5 -Compress)
     exit 0

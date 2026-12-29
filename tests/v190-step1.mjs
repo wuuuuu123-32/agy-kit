@@ -186,3 +186,32 @@ test('agy-health --effective 严格区分 L0~L5、缺规则、就绪无任务与
   assert.match(pretty, /agy-read 智能大文件读取/);
   assert.match(pretty, /未安装/);
 });
+
+test('R4 严格 <15000 B 硬上限阻断与 -DryRun -SyncGlobalRules 脱敏字节预演', (t) => {
+  const d = makeTmp(t);
+  const target = path.join(d, 'config');
+  fs.mkdirSync(target, { recursive: true });
+  const ruleFile = path.join(target, 'GEMINI.md');
+  const markerBlock = '<!-- AGY-KIT:BEGIN -->\nold\n<!-- AGY-KIT:END -->\n';
+
+  // 1) 正常超标预算：DryRun 只报字节统计且零写入
+  const customOk = '# 私人规则\n' + '说明文字'.repeat(200) + '\n';
+  fs.writeFileSync(ruleFile, customOk + markerBlock, 'utf8');
+  const dry = runInstall(['-TargetRoot', target, '-Profile', 'core', '-SkipGemlatch', '-DryRun', '-SyncGlobalRules']);
+  assert.equal(dry.status, 0, dry.stderr);
+  const dryJson = JSON.parse(dry.stdout.trim().split('\n').pop());
+  assert.equal(dryJson.dry_run, true);
+  assert.equal(dryJson.rules.outsideUnchanged, true);
+  assert.equal(dryJson.rules.withinHardLimit, true);
+  assert.equal(dryJson.rules.budgetLimit, 15000);
+  assert.doesNotMatch(dry.stdout, /私人规则/);
+  assert.equal(fs.readFileSync(ruleFile, 'utf8'), customOk + markerBlock);
+
+  // 2) 预计合并后 >= 15000 B：实装必须阻断并完整保留原文件
+  const customHuge = '# 超长私人规则\n' + 'A'.repeat(12000) + '\n';
+  fs.writeFileSync(ruleFile, customHuge + markerBlock, 'utf8');
+  const blocked = runInstall(['-TargetRoot', target, '-Profile', 'core', '-SkipGemlatch', '-SyncGlobalRules']);
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stdout + blocked.stderr, /15000/);
+  assert.equal(fs.readFileSync(ruleFile, 'utf8'), customHuge + markerBlock);
+});
