@@ -38,6 +38,8 @@ const {
   matchTurnByClientMessageId,
   pollBoundReviewOnce,
   submitBoundReview,
+  waitForBoundReview,
+  waitForBoundReviewUntilDone,
 } = await import('../plugins/tandem-codex/scripts/bridge/review-queue.mjs');
 const { decideRoute } = await import('../plugins/tandem-codex/scripts/bridge/routing.mjs');
 const { canonicalizeWorkspace } = await import('../plugins/tandem-codex/scripts/bridge/evidence.mjs');
@@ -459,8 +461,11 @@ test('6. 解绑/暂停/开关/材料不足提示 & 公共源码无硬编码目�
   });
   transClient.queues.set('th-trans', []);
   const p1 = await pollBoundReviewOnce({ jobId: tSub.data.jobId, accountHash: 'acct-1', client: transClient });
-  assert.equal(p1.state, 'interrupted');
-  assert.equal(p1.phase, 'origin_turn_interrupted');
+  assert.equal(p1.state, 'running');
+  assert.equal(p1.phase, 'verifying_origin_status');
+  assert.equal(p1.deliveryState, 'verifying');
+  assert.equal(p1.shouldContinueWaiting, true);
+  assert.equal(p1.userCancelConfirmed, false);
   transClient.threads.get('th-trans').turns = [{
     id: 't-trans-1', status: 'completed',
     items: [
@@ -1053,4 +1058,445 @@ test('12. codex_collab 端到端模拟：A 绑定续发复现旧问题、B 未�
     if (prevBin === undefined) delete process.env.AGY_CODEX_BIN; else process.env.AGY_CODEX_BIN = prevBin;
     if (prevScenario === undefined) delete process.env.FAKE_CODEX_SCENARIO; else process.env.FAKE_CODEX_SCENARIO = prevScenario;
   }
+});
+
+// =========================================================================
+// 审核误报中断与结果回收回归（T1–T6）
+// =========================================================================
+
+test('T1 真实时间线回放：5.6s 瞬态 interrupted 跨越多个 20s 片段至 184s 完成，零误报取消、仅投递一次', async () => {
+  const db = openStore();
+  const ws = canonicalizeWorkspace(tmpWsDir);
+  const binding = upsertReviewBinding(db, {
+    accountHash: 'acct-t1', hostId: 'host-test-01', agySessionKey: 'agy-t1-timeline',
+    sourceWorkspaceKey: ws.workspaceKey, topicKey: 'default',
+    targetThreadId: 'th-t1', displayTitle: '本地画图审核测试',
+  });
+
+  // 虚拟时钟：0ms 投递，5600ms 起持续/间歇 interrupted，184000ms 同轮 completed
+  let nowMs = 1_700_000_000_000;
+  const startMs = nowMs;
+  const nowFn = () => nowMs;
+  const sleepFn = async (ms) => { nowMs += ms; };
+
+  let queueAddCalls = 0;
+  let turnReadCalls = 0;
+  const observedLabels = [];
+  const client = {
+    async call(method, params = {}) {
+      if (method === 'thread/queue/add') {
+        queueAddCalls += 1;
+        return { queuedSubmission: { id: 'qsub-t1', clientUserMessageId: params.clientUserMessageId } };
+      }
+      if (method === 'thread/queue/list') return { data: [] };
+      if (method === 'thread/turns/list') {
+        turnReadCalls += 1;
+        const elapsed = nowMs - startMs;
+        if (elapsed < 5600) {
+          return { data: [{ id: 'turn-t1', status: 'inProgress', items: [{ type: 'userMessage', id: 'u1', clientId: 'req-t1' }] }] };
+        }
+        if (elapsed < 184000) {
+          // 中途间歇出现 interrupted 与 inProgress，模拟真实不稳定观察
+          const st = (turnReadCalls % 4 === 0) ? 'inProgress' : 'interrupted';
+          return { data: [{ id: 'turn-t1', status: st, items: [{ type: 'userMessage', id: 'u1', clientId: 'req-t1' }] }] };
+        }
+        return {
+          data: [{
+            id: 'turn-t1', status: 'completed',
+            items: [
+              { type: 'userMessage', id: 'u1', clientId: 'req-t1' },
+              { type: 'agentMessage', id: 'a-comm', phase: 'commentary', text: '中间分析' },
+              { type: 'agentMessage', id: 'a-final', phase: 'final_answer', text: '最终审核意见：共 2 项阻断，建议修复后再交付。' },
+            ],
+          }],
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+
+  const sub = await submitBoundReview({
+    requestId: 'req-t1', workspace: ws.realPath, binding, intent: 'followup', taskKind: 'review',
+    handoff: { goal: 'V2.1 模拟审核' }, sessionKey: 'agy-t1-timeline',
+    accountHash: 'acct-t1', hostId: 'host-test-01', client,
+  });
+  assert.equal(queueAddCalls, 1);
+
+  // 推进到第 5.6 秒：首次查到 interrupted 必须进入 verifying_origin_status，不得判取消
+  nowMs = startMs + 5600;
+  const firstSlice = await waitForBoundReview({
+    jobId: sub.data.jobId, waitMs: 20000, accountHash: 'acct-t1', client, nowFn, sleepFn,
+  });
+  observedLabels.push(firstSlice.deliveryLabel);
+  assert.equal(firstSlice.state, 'running');
+  assert.equal(firstSlice.phase, 'verifying_origin_status');
+  assert.equal(firstSlice.userCancelConfirmed, false);
+  assert.equal(firstSlice.shouldContinueWaiting, true);
+  assert.doesNotMatch(firstSlice.deliveryLabel, /已取消/);
+
+  // 确认数据库中 completed_at 为空、cancel_requested 为 0
+  const dbRow = getJob(db, sub.data.jobId);
+  assert.equal(dbRow.completed_at, null);
+  assert.equal(dbRow.cancel_requested, 0);
+
+  // 继续用有界多时间片等待直到 184s 完成（总预算 5 分钟）
+  const done = await waitForBoundReviewUntilDone({
+    jobId: sub.data.jobId, accountHash: 'acct-t1', client,
+    totalBudgetMs: 5 * 60 * 1000, sliceWaitMs: 20000, nowFn, sleepFn,
+  });
+  assert.equal(done.state, 'completed');
+  assert.equal(done.deliveryState, 'returned');
+  assert.equal(done.deliveryLabel, '已收到审核意见');
+  assert.equal(done.budgetExhausted, false);
+  assert.equal(done.result.text, '最终审核意见：共 2 项阻断，建议修复后再交付。');
+  assert.equal(queueAddCalls, 1, '全过程投递次数必须始终为 1');
+  assert.ok(done.slicesUsed >= 2, '应跨越多个 20s 片段继续等待');
+});
+
+test('T2 正常排队->运行->完成，以及持续 interrupted 至预算耗尽后主动续查恢复（零重发）', async () => {
+  const db = openStore();
+  const ws = canonicalizeWorkspace(tmpWsDir);
+  const b = upsertReviewBinding(db, {
+    accountHash: 'acct-t2', hostId: 'host-test-01', agySessionKey: 'agy-t2',
+    sourceWorkspaceKey: ws.workspaceKey, topicKey: 'default',
+    targetThreadId: 'th-t2', displayTitle: 'T2 测试对话',
+  });
+
+  let nowMs = 1_700_001_000_000;
+  const nowFn = () => nowMs;
+  const sleepFn = async (ms) => { nowMs += ms; };
+
+  // 2A: 正常排队 -> 运行 -> 完成
+  let step = 0;
+  const normClient = {
+    async call(method, params = {}) {
+      if (method === 'thread/queue/add') return { queuedSubmission: { id: 'q-t2a', clientUserMessageId: params.clientUserMessageId } };
+      if (method === 'thread/queue/list') {
+        step += 1;
+        return { data: step === 1 ? [{ id: 'q-t2a', clientUserMessageId: 'req-t2a' }] : [] };
+      }
+      if (method === 'thread/turns/list') {
+        if (step === 2) {
+          return { data: [{ id: 'turn-t2a', status: 'inProgress', items: [{ type: 'userMessage', id: 'u1', clientId: 'req-t2a' }] }] };
+        }
+        return {
+          data: [{
+            id: 'turn-t2a', status: 'completed',
+            items: [
+              { type: 'userMessage', id: 'u1', clientId: 'req-t2a' },
+              { type: 'agentMessage', id: 'a1', phase: 'final_answer', text: '正常完成' },
+            ],
+          }],
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const sA = await submitBoundReview({
+    requestId: 'req-t2a', workspace: ws.realPath, binding: b, intent: 'followup',
+    handoff: { goal: '正常流程' }, sessionKey: 'agy-t2', accountHash: 'acct-t2', hostId: 'host-test-01', client: normClient,
+  });
+  const wA = await waitForBoundReviewUntilDone({
+    jobId: sA.data.jobId, accountHash: 'acct-t2', client: normClient,
+    totalBudgetMs: 60000, sliceWaitMs: 20000, nowFn, sleepFn,
+  });
+  assert.equal(wA.state, 'completed');
+  assert.equal(wA.result.text, '正常完成');
+
+  // 2B: 持续 interrupted 直到总预算耗尽 -> 只显示待核实，下次主动查同一 job 恢复，零重发
+  let completedNow = false;
+  let addCountB = 0;
+  const budgetClient = {
+    async call(method, params = {}) {
+      if (method === 'thread/queue/add') {
+        addCountB += 1;
+        return { queuedSubmission: { id: 'q-t2b', clientUserMessageId: params.clientUserMessageId } };
+      }
+      if (method === 'thread/queue/list') return { data: [] };
+      if (method === 'thread/turns/list') {
+        return {
+          data: [{
+            id: 'turn-t2b', status: completedNow ? 'completed' : 'interrupted',
+            items: completedNow
+              ? [
+                  { type: 'userMessage', id: 'u1', clientId: 'req-t2b' },
+                  { type: 'agentMessage', id: 'a1', phase: 'final_answer', text: '预算后补取成功' },
+                ]
+              : [{ type: 'userMessage', id: 'u1', clientId: 'req-t2b' }],
+          }],
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const sB = await submitBoundReview({
+    requestId: 'req-t2b', workspace: ws.realPath, binding: b, intent: 'followup',
+    handoff: { goal: '预算耗尽测试' }, sessionKey: 'agy-t2', accountHash: 'acct-t2', hostId: 'host-test-01', client: budgetClient,
+  });
+  const wB = await waitForBoundReviewUntilDone({
+    jobId: sB.data.jobId, accountHash: 'acct-t2', client: budgetClient,
+    totalBudgetMs: 45000, sliceWaitMs: 20000, nowFn, sleepFn,
+  });
+  assert.equal(wB.budgetExhausted, true);
+  assert.equal(wB.state, 'running');
+  assert.equal(wB.phase, 'verifying_origin_status');
+  assert.equal(wB.userCancelConfirmed, false);
+  assert.match(wB.message, /暂未取得最终回复，未重发/);
+
+  // 之后远端完成，主动补查同一 job -> 直接取回，投递次数仍为 1
+  completedNow = true;
+  const rB = await pollBoundReviewOnce({ jobId: sB.data.jobId, accountHash: 'acct-t2', client: budgetClient, deepScan: true });
+  assert.equal(rB.state, 'completed');
+  assert.equal(rB.result.text, '预算后补取成功');
+  assert.equal(addCountB, 1);
+});
+
+test('T3 旧版 interrupted 记录重启重连补取（含长文本完整分页与二次查缓存）+ codex_collab recover', async () => {
+  const db = openStore();
+  const ws = canonicalizeWorkspace(tmpWsDir);
+  const now = Date.now();
+  const legacyJobId = 'job-legacy-r1-sim';
+  // 写入临时 probe-cache 供 codex_collab(recover) 零启动识别 accountHash
+  const fakeServerPath = path.resolve('tests/codex-bridge-fake-server.mjs');
+  const prevBin = process.env.AGY_CODEX_BIN;
+  const prevScenario = process.env.FAKE_CODEX_SCENARIO;
+  process.env.AGY_CODEX_BIN = fakeServerPath;
+  process.env.FAKE_CODEX_SCENARIO = JSON.stringify({
+    authType: 'chatgpt',
+    models: [{ id: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', supportedReasoningEfforts: ['high'] }],
+    policy: { verified: true },
+  });
+
+  const { saltedHash } = await import('../plugins/tandem-codex/scripts/bridge/crypto.mjs');
+  const acctHash = 'acct-legacy';
+  fs.writeFileSync(path.join(tmpBridgeDir, 'probe-cache.json'), JSON.stringify({
+    cacheKey: 'legacy-test', checkedAt: now, accountHash: acctHash, authType: 'chatgpt',
+    models: [{ id: 'gpt-6.3-astra', supportedReasoningEfforts: ['high'] }], policy: { verified: true },
+  }));
+
+  db.prepare(`
+    INSERT INTO jobs (
+      job_id, account_hash, workspace_key, request_id, payload_hash,
+      topic_id, topic_title, session_key, intent, route, client_user_message_id,
+      state, phase, delivery_state, target_thread_id, target_turn_id,
+      cancel_requested, result_stored, created_at, updated_at, completed_at
+    ) VALUES (?, ?, ?, 'req-legacy-sim', 'h-leg', 'default', '旧版模拟审核', 'conv-legacy-sess', 'followup', 'boundReview', 'req-legacy-sim',
+              'interrupted', 'origin_turn_interrupted', 'cancelled', 'th-legacy', 'turn-legacy',
+              0, 0, ?, ?, ?)
+  `).run(legacyJobId, acctHash, ws.workspaceKey, now - 200000, now - 190000, now - 190000);
+
+  // 模拟重启关闭并重开数据库
+  closeStore();
+  const longBody = '长审核正文'.repeat(2800) + '【末尾最小修复条件：补齐回归测试】';
+  let turnsCalls = 0;
+  const legacyClient = {
+    async call(method) {
+      if (method === 'thread/queue/list') return { data: [] };
+      if (method === 'thread/turns/list') {
+        turnsCalls += 1;
+        return {
+          data: [{
+            id: 'turn-legacy', status: 'completed',
+            items: [
+              { type: 'userMessage', id: 'u-leg', clientId: 'req-legacy-sim' },
+              { type: 'agentMessage', id: 'a-leg', phase: 'final_answer', text: longBody },
+            ],
+          }],
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+
+  try {
+    // 1) codex_job(status) 对旧记录必须标注待核实，不得背书“已取消”
+    const db2 = openStore();
+    const stRow = getJob(db2, legacyJobId);
+    const { formatBoundJobSummary } = await import('../plugins/tandem-codex/scripts/bridge/review-queue.mjs');
+    const cachedSummary = formatBoundJobSummary(stRow, { observationSource: 'cache' });
+    assert.equal(cachedSummary.observationSource, 'cache');
+    assert.equal(cachedSummary.needsRecheck, true);
+    assert.equal(cachedSummary.userCancelConfirmed, false);
+    assert.match(cachedSummary.deliveryLabel, /待核实/);
+
+    // 2) 通过自然语言入口 codex_collab(action='recover') 自动找回唯一未决任务并实时补查
+    const rec = await executeCodexBridgeTool('codex_collab', {
+      action: 'recover',
+      workspace: ws.realPath,
+      agySessionKey: 'conv-legacy-sess',
+    }, { clientOverride: legacyClient });
+    assert.equal(rec.ok, true);
+    assert.equal(rec.data.found, true);
+    assert.equal(rec.data.sent, false);
+    assert.equal(rec.data.state, 'completed');
+    assert.ok(rec.data.result.nextCursor > 0, '超长结果须支持分页');
+    assert.equal(turnsCalls, 1);
+
+    // 3) 读完剩余页并确认二次读取走加密缓存（零额外 RPC）
+    const p2 = await pollBoundReviewOnce({ jobId: legacyJobId, accountHash: acctHash, cursor: rec.data.result.nextCursor, client: legacyClient });
+    assert.equal(p2.source, 'encrypted_cache');
+    assert.match(rec.data.result.text + p2.result.text, /末尾最小修复条件：补齐回归测试/);
+    assert.equal(turnsCalls, 1, '二次分页必须走本地缓存');
+    void saltedHash;
+  } finally {
+    if (prevBin === undefined) delete process.env.AGY_CODEX_BIN; else process.env.AGY_CODEX_BIN = prevBin;
+    if (prevScenario === undefined) delete process.env.FAKE_CODEX_SCENARIO; else process.env.FAKE_CODEX_SCENARIO = prevScenario;
+  }
+});
+
+test('T4 用户停止（排队撤回、核实中停止等待、迟到 completed 响应不得复活自动回传）', async () => {
+  const db = openStore();
+  const ws = canonicalizeWorkspace(tmpWsDir);
+  const b = upsertReviewBinding(db, {
+    accountHash: 'acct-t4', hostId: 'host-test-01', agySessionKey: 'agy-t4',
+    sourceWorkspaceKey: ws.workspaceKey, topicKey: 'default',
+    targetThreadId: 'th-t4', displayTitle: 'T4 停止测试',
+  });
+  const client = makeFakeQueueClient([
+    { id: 'th-t4', name: 'T4 停止测试', cwd: tmpWsDir, source: 'vscode', archived: false, turns: [] },
+  ]);
+
+  // 4A: 排队中撤回
+  const sQ = await submitBoundReview({
+    requestId: 'req-t4q', workspace: ws.realPath, binding: b, intent: 'followup',
+    handoff: { goal: '排队撤回' }, sessionKey: 'agy-t4', accountHash: 'acct-t4', hostId: 'host-test-01', client,
+  });
+  const cQ = await cancelBoundReviewJob({ jobId: sQ.data.jobId, accountHash: 'acct-t4', client });
+  assert.equal(cQ.phase, 'retracted_from_queue');
+  assert.equal(cQ.userCancelConfirmed, true);
+  assert.equal(cQ.shouldContinueWaiting, false);
+
+  // 4B: verifying_origin_status 中用户停止等待 -> 不发 turn/interrupt，且迟到 completed 不得复活
+  const sV = await submitBoundReview({
+    requestId: 'req-t4v', workspace: ws.realPath, binding: b, intent: 'followup',
+    handoff: { goal: '核实中停止' }, sessionKey: 'agy-t4', accountHash: 'acct-t4', hostId: 'host-test-01', client,
+  });
+  client.queues.set('th-t4', []);
+  client.threads.get('th-t4').turns = [{
+    id: 'turn-t4v', status: 'interrupted',
+    items: [{ type: 'userMessage', id: 'u1', clientId: 'req-t4v' }],
+  }];
+  const v1 = await pollBoundReviewOnce({ jobId: sV.data.jobId, accountHash: 'acct-t4', client });
+  assert.equal(v1.phase, 'verifying_origin_status');
+
+  const cV = await cancelBoundReviewJob({ jobId: sV.data.jobId, accountHash: 'acct-t4', client });
+  assert.equal(cV.phase, 'stopped_waiting_no_interrupt');
+  assert.equal(cV.userCancelConfirmed, true);
+  assert.equal(client.calls.some((c) => c.method === 'turn/interrupt'), false);
+
+  // 模拟迟到 completed 响应到达
+  client.threads.get('th-t4').turns = [{
+    id: 'turn-t4v', status: 'completed',
+    items: [
+      { type: 'userMessage', id: 'u1', clientId: 'req-t4v' },
+      { type: 'agentMessage', id: 'a1', phase: 'final_answer', text: '迟到回复不应回传' },
+    ],
+  }];
+  const afterStop = await pollBoundReviewOnce({ jobId: sV.data.jobId, accountHash: 'acct-t4', client });
+  assert.equal(afterStop.result, null);
+  assert.equal(afterStop.phase, 'stopped_waiting_no_interrupt');
+  assert.equal(afterStop.userCancelConfirmed, true);
+  assert.equal(getJob(db, sV.data.jobId).result_stored, 0);
+});
+
+test('T5 不串轮次：较新无关答复忽略、turn_id_conflict 拦截、跨会话拒绝', async () => {
+  const db = openStore();
+  const ws = canonicalizeWorkspace(tmpWsDir);
+  const b = upsertReviewBinding(db, {
+    accountHash: 'acct-t5', hostId: 'host-test-01', agySessionKey: 'agy-t5',
+    sourceWorkspaceKey: ws.workspaceKey, topicKey: 'default',
+    targetThreadId: 'th-t5', displayTitle: 'T5 隔离测试',
+  });
+  const turns = [
+    {
+      id: 'turn-newer-unrelated', status: 'completed',
+      items: [
+        { type: 'userMessage', id: 'u-rel', clientId: 'other-user-msg' },
+        { type: 'agentMessage', id: 'a-rel', phase: 'final_answer', text: '其他私人对话答复' },
+      ],
+    },
+    {
+      id: 'turn-target-a', status: 'completed',
+      items: [
+        { type: 'userMessage', id: 'u-a', clientId: 'req-t5-1' },
+        { type: 'agentMessage', id: 'a-a', phase: 'final_answer', text: '唯一正确答复' },
+      ],
+    },
+  ];
+  // 较新无关答复在前也不串轮
+  const m = matchTurnByClientMessageId(turns, 'req-t5-1', 'th-t5', { expectedTurnId: 'turn-target-a' });
+  assert.equal(m.status, 'completed');
+  assert.equal(m.text, '唯一正确答复');
+
+  // expectedTurnId 冲突 -> 立即拒绝
+  const conflict = matchTurnByClientMessageId(turns, 'req-t5-1', 'th-t5', { expectedTurnId: 'turn-different' });
+  assert.equal(conflict.status, 'turn_id_conflict');
+
+  // 跨账号查询拒绝
+  const client = makeFakeQueueClient([{ id: 'th-t5', name: 'T5', cwd: tmpWsDir, source: 'vscode', archived: false, turns: [] }]);
+  const s = await submitBoundReview({
+    requestId: 'req-t5-cross', workspace: ws.realPath, binding: b, intent: 'followup',
+    handoff: { goal: '跨账号' }, sessionKey: 'agy-t5', accountHash: 'acct-t5', hostId: 'host-test-01', client,
+  });
+  await assert.rejects(
+    () => pollBoundReviewOnce({ jobId: s.data.jobId, accountHash: 'acct-evil', client }),
+    (e) => e.code === CODES.JOB_NOT_FOUND
+  );
+});
+
+test('T6 乱序与正文延迟：completed 不被迟到 interrupted 倒退；完成缺正文不拿进度消息顶替', async () => {
+  const db = openStore();
+  const ws = canonicalizeWorkspace(tmpWsDir);
+  const b = upsertReviewBinding(db, {
+    accountHash: 'acct-t6', hostId: 'host-test-01', agySessionKey: 'agy-t6',
+    sourceWorkspaceKey: ws.workspaceKey, topicKey: 'default',
+    targetThreadId: 'th-t6', displayTitle: 'T6 乱序与延迟',
+  });
+  const client = makeFakeQueueClient([
+    { id: 'th-t6', name: 'T6', cwd: tmpWsDir, source: 'vscode', archived: false, turns: [] },
+  ]);
+
+  // 6A: 先看到 completed 但只有 commentary -> verifying_final_answer，不拿进度顶替
+  const s = await submitBoundReview({
+    requestId: 'req-t6-1', workspace: ws.realPath, binding: b, intent: 'followup',
+    handoff: { goal: '正文延迟' }, sessionKey: 'agy-t6', accountHash: 'acct-t6', hostId: 'host-test-01', client,
+  });
+  client.queues.set('th-t6', []);
+  client.threads.get('th-t6').turns = [{
+    id: 'turn-t6', status: 'completed',
+    items: [
+      { type: 'userMessage', id: 'u1', clientId: 'req-t6-1' },
+      { type: 'agentMessage', id: 'a-comm', phase: 'commentary', text: '正在检查文件，请稍等...' },
+    ],
+  }];
+  const pDelay = await pollBoundReviewOnce({ jobId: s.data.jobId, accountHash: 'acct-t6', client });
+  assert.equal(pDelay.state, 'running');
+  assert.equal(pDelay.phase, 'verifying_final_answer');
+  assert.equal(pDelay.deliveryLabel, '已完成，正文暂未核实');
+  assert.equal(pDelay.result, null);
+  assert.equal(pDelay.shouldContinueWaiting, true);
+
+  // 最终正文落地 -> 完整取回
+  client.threads.get('th-t6').turns = [{
+    id: 'turn-t6', status: 'completed',
+    items: [
+      { type: 'userMessage', id: 'u1', clientId: 'req-t6-1' },
+      { type: 'agentMessage', id: 'a-comm', phase: 'commentary', text: '正在检查文件，请稍等...' },
+      { type: 'agentMessage', id: 'a-final', phase: 'final_answer', text: '正式结论：通过' },
+    ],
+  }];
+  const pDone = await pollBoundReviewOnce({ jobId: s.data.jobId, accountHash: 'acct-t6', client });
+  assert.equal(pDone.state, 'completed');
+  assert.equal(pDone.result.text, '正式结论：通过');
+
+  // 6B: 乱序——completed 之后再来旧 interrupted，绝不倒退状态或清空正文
+  client.threads.get('th-t6').turns = [{
+    id: 'turn-t6', status: 'interrupted',
+    items: [{ type: 'userMessage', id: 'u1', clientId: 'req-t6-1' }],
+  }];
+  const pStale = await pollBoundReviewOnce({ jobId: s.data.jobId, accountHash: 'acct-t6', client });
+  assert.equal(pStale.state, 'completed');
+  assert.equal(pStale.deliveryState, 'returned');
+  assert.equal(pStale.result.text, '正式结论：通过');
+  assert.equal(getJob(db, s.data.jobId).state, 'completed');
 });

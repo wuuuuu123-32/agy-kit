@@ -20,6 +20,7 @@ description: AGY-Codex 官方桥接与个人对话协作。凡用户说「绑定
 | `找一下 Codex` / `绑定 Codex`（无具体任务） | `codex_collab(action="auto", workspace, agySessionKey)` — 未绑定显示菜单；已绑定告知当前目标，不编造咨询 |
 | `它改完了，再让 Codex 看一下` / `让它按上次意见排一下优先级` | `codex_collab(action="send", ..., taskKind="verify"|"followup", parentJobId?, handoff=...)` — 继续用同一绑定，不自动另开盲审 |
 | `当前绑定的是哪个` / `换绑到「新标题」` / `解绑` / `暂停` / `恢复` | `codex_collab(action="status" | "bind" | "unbind" | "pause" | "resume", ...)` — 换绑必须目标确认后才替换；解绑只影响本 AGY 对话 |
+| `取回上次审核意见` / `继续等 Codex` / `查一下刚才的结果` | `codex_collab(action="recover", workspace, agySessionKey, jobId?)` — 只按当前账号和本 AGY 对话找原任务（不改投新绑定、不重发）；多个未决候选先列短标题和时间让用户选 |
 | 用户回复菜单编号 `1`–`3`、`4`、`4，叫图库改版`、`下一页`、`上一页`、`按名称找 XXX`、`刷新`、`取消`、`这次先只绑定` | 仅当本会话当前存在有效菜单（`pickerId` + `menuVersion`）时调 `codex_collab(action="pick"|"page"|"search"|"cancel", ...)`；`4` **固定代表新建**（即使不足 3 个候选）；`这次先只绑定` 传 `onlyBind=true` |
 | `独立盲审` / `不要看之前讨论` / `另开一个 Codex 盲审` | **仅用户明确要求隔离时**调 `codex_consult(intent="blindReview", route="new", explicitIsolation=true, ...)`，不影响当前个人对话绑定 |
 
@@ -43,12 +44,23 @@ description: AGY-Codex 官方桥接与个人对话协作。凡用户说「绑定
 5. **严禁**对个人桌面对话发送 `turn/interrupt`、修改 `owner`、读取/篡改 `~/.codex/*.sqlite` 或全局 `config.toml`。
 
 ## 四、等待、回执与通道说明
-1. `codex_collab` 投递或新建带首条任务后若状态为 `queued` / `running`，本轮主动调 `codex_job(action="wait", jobId=..., agySessionKey=..., waitMs=15000)` 等待直至终态，再用 `codex_job(action="result", ...)` 读取关联提交结果。
-2. **回复状态必须区分清楚**（展示实际对话标题，无需展示长 ID）：
+1. **有界持续等待与回收（严禁早退、严禁重发）**：
+   - `codex_collab` 投递成功返回 `job` 后，简短提示“已送达《对话名》，正在等待审核/处理”，**随后只追踪该 `jobId`**，绝不再调 `bind_and_send`/`send`/`fork`/`turn/start`。
+   - 以单次 `codex_job(action="wait", jobId=..., agySessionKey=..., waitMs=20000)` 循环等待（总预算约 5 分钟，**不要**把 20 秒单次上限当成审核超时，也**不要**每轮重置总等待起点）。
+   - **只要返回 `shouldContinueWaiting=true`**（含 `queued`、`running`、`verifying_origin_status`、`verifying_final_answer` 或暂态异常），就继续调用 `wait` 等同一 `jobId`；确需告知用户时只说“已送达，正在核实审核状态，未重发”，**严禁**拿 `status` 缓存或单次 `interrupted` 信号当成“已取消”，也不要凭推测让用户查登录/额度/是否误点停止。
+   - 仅当出现以下之一才停止等待：
+     - 拿到 `completed` 最终正文（若 `result.nextCursor` 非空，继续 `codex_job(action="result", cursor=...)` 取完剩余页后再汇报一次，避免漏掉末尾修复条件）；
+     - `userCancelConfirmed=true`（用户确认撤回或停止本地等待）；
+     - `MIXED_USER_TURN`、`turn_id_conflict`、权限/账号不匹配或确认失败；
+     - 达到 5 分钟总预算：如实说“已送达，暂未取得最终回复，未重发”，提示可说“取回上次结果 / 继续等 Codex”（无后台常驻机制时不得承诺“后台会自动通知”）。
+   - 若用户中途要求停止等待，调 `codex_job(action="cancel", jobId=..., agySessionKey=...)` 并说明已停止本地等待（不会发 `turn/interrupt`，原 Codex 仍可能继续）。
+2. **回复状态必须区分清楚**（展示实际对话标题，无需把 job ID 和 RPC 状态码刷满聊天）：
    - `已绑定，未发送`
-   - `已排队，等待当前轮结束`
+   - `已送达《对话名》，Codex 正在审核` / `已排队，等待当前轮结束`
+   - `已送达，正在核实审核状态，未重发` / `已完成，正文暂未核实`
    - `已收到审核意见` / `已收到实施安排` / `已收到回复`
    - `未投递`（附原因） / `送达状态未知，已禁止自动重发`
+   - 已收到的结果不重复展示，不自动发起下一轮。
 3. 队列消息沿用原桌面对话的模型与权限设置；审核与规划仅请求分析建议，不擅自替用户执行修改。若同轮混入用户其他发言（`MIXED_USER_TURN`），停止自动摘录并提示用户在 Codex 桌面查看。
 4. **旧 `tandem_*`（DSH/第三方通道）**：仅在用户明确点名「旧 tandem / DSH 通道」时使用。
 5. **查询额度**：仅用户显式询问时调 `codex_status(scope="quota")`。

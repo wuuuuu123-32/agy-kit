@@ -68,6 +68,7 @@ import {
   cancelPickerSnapshot,
   cleanPersonalThreadTitle,
   createAndVerifyPersonalThread,
+  formatRelativeTime,
   listRecentPersonalThreads,
   matchPersonalThreadByTitle,
   selectFromPickerSnapshot,
@@ -75,10 +76,13 @@ import {
 } from './review-picker.mjs';
 import {
   buildBoundReviewPrompt,
+  canReconcileOriginInterrupted,
   cancelBoundReviewJob,
   formatBoundJobSummary,
   formatDeliveryStateLabel,
   isBoundReviewFeatureEnabled,
+  isUserStoppedBoundJob,
+  isVerifyingBoundJob,
   pollBoundReviewOnce,
   probeQueueCapability,
   submitBoundReview,
@@ -171,7 +175,7 @@ export const CODEX_TOOL_DEFINITIONS = [
   },
   {
     name: 'codex_collab',
-    description: '日常 AGY→Codex 个人对话统一协作入口（优先使用）。服务端统一处理稳定会话身份、按完整标题唯一匹配绑定、未绑定自动返回最近 3 条+固定 4 新建菜单、显式新建个人对话、续发审核/出方案/复验、查询状态、换绑、暂停与解绑。绝不擅自 fork 分支或覆盖现有绑定。',
+    description: '日常 AGY→Codex 个人对话统一协作入口（优先使用）。服务端统一处理稳定会话身份、按完整标题唯一匹配绑定、未绑定自动返回最近 3 条+固定 4 新建菜单、显式新建个人对话、续发审核/出方案/复验、取回上次结果（recover）、查询状态、换绑、暂停与解绑。绝不擅自 fork 分支或覆盖现有绑定。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -180,7 +184,7 @@ export const CODEX_TOOL_DEFINITIONS = [
         action: {
           type: 'string',
           enum: [
-            'auto', 'status', 'bind', 'bind_and_send',
+            'auto', 'status', 'recover', 'bind', 'bind_and_send',
             'create_and_bind', 'create_bind_and_send',
             'send', 'pick', 'page', 'search', 'cancel',
             'unbind', 'pause', 'resume',
@@ -188,6 +192,7 @@ export const CODEX_TOOL_DEFINITIONS = [
         },
         workspace: { type: 'string', description: '当前工作区绝对路径' },
         agySessionKey: { type: 'string', description: '当前 AGY 对话的稳定 Conversation ID（禁止传 sess_* 或项目名）' },
+        jobId: { type: 'string', description: '可选：仅 recover 在多条未决候选需要用户指定时使用' },
         targetTitle: { type: 'string', description: '用户明确指定的完整原始 Codex 对话标题（保留内部空格、标点与数字）' },
         newTitle: { type: 'string', description: '用户明确要求新建个人 Codex 对话时的标题（可选）' },
         pickerId: { type: 'string', description: '回答菜单时对应的快照 ID' },
@@ -341,7 +346,7 @@ export const CODEX_TOOL_DEFINITIONS = [
   },
   {
     name: 'codex_job',
-    description: '查询、等待、读取原文结果（支持分页与断线只读对账）或取消已有 Codex 咨询任务。不会再次发起模型生成。',
+    description: '查询缓存状态、按时间片等待（单次上限 20s；若 shouldContinueWaiting=true 须继续等同一 jobId，总预算约 5 分钟，严禁因暂态中断提前报取消或重发）、实时补查/分页读取原文结果或安全停止本地等待。不会再次发起模型生成。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -399,6 +404,11 @@ function resolveCachedAccountHash() {
 
 function verifiedOrPickedTitle(picked) {
   return picked?.titleSanitized || picked?.title || null;
+}
+
+function buildWaitNextStepHint(title, jobId) {
+  const label = title ? `《${title}》` : '目标 Codex 对话';
+  return `已送达${label}，请仅追踪 jobId=${jobId}（严禁重发/新建/fork）。在总预算（约 5 分钟）内循环调用 codex_job(action="wait", jobId="${jobId}", waitMs=20000)；只要返回 shouldContinueWaiting=true（含 verifying_origin_status / verifying_final_answer / queued / running）就继续等待同一 jobId，切勿把单次超时或缓存中断说成“已取消”。拿到 completed 结果后按 nextCursor 读完剩余页并汇报一次。`;
 }
 
 function taskKindToIntent(taskKind) {
@@ -809,6 +819,7 @@ async function handleCreatePersonalThreadAndOptionallySend({
       job: finalJob ? formatBoundJobSummary(finalJob) : null,
       result: resultPage,
       discoverableInList: created.discoverable,
+      ...(finalJob && !resultPage ? { nextStep: buildWaitNextStepHint(saved.display_title, finalJob.job_id) } : {}),
       note: '已新建独立个人 Codex 对话并发送真实首条任务一次（未继承旧历史、未重复排队、已释放写入锁）。',
     });
   } finally {
@@ -905,7 +916,7 @@ export async function executeCodexBridgeTool(name, args = {}, { hostMeta = null,
 
     if (name === 'codex_collab') {
       rejectUnknownKeys(args, new Set([
-        'action', 'workspace', 'agySessionKey', 'targetTitle', 'newTitle',
+        'action', 'workspace', 'agySessionKey', 'jobId', 'targetTitle', 'newTitle',
         'pickerId', 'menuVersion', 'choice', 'page', 'query',
         'requestId', 'taskKind', 'onlyBind', 'parentJobId', 'roundLabel',
         'artifactHash', 'designRef', 'materialRefs', 'allowedArtifactRoots',
@@ -969,6 +980,94 @@ export async function executeCodexBridgeTool(name, args = {}, { hostMeta = null,
           },
           queuedCount,
           lastReview: recentJobs[0] ? formatBoundJobSummary(recentJobs[0]) : null,
+        });
+      }
+
+      if (args.action === 'recover') {
+        // 按当前账号 + AGY 会话定位最近未决或已完成任务，绝不读全局最近 job、不改投新绑定、不重发
+        const acctHash = resolveCachedAccountHash();
+        if (args.jobId) {
+          const picked = getJob(db, args.jobId);
+          if (!picked || picked.route !== 'boundReview' || picked.account_hash !== acctHash || (picked.session_key && picked.session_key !== sessionKey)) {
+            throw new BridgeError(CODES.JOB_NOT_FOUND, '未找到当前对话对应的任务');
+          }
+          const polled = await pollBoundReviewOnce({
+            jobId: picked.job_id,
+            accountHash: acctHash,
+            client: clientOverride,
+            deepScan: true,
+          });
+          return ok(polled.code || CODES.OK, {
+            found: true,
+            recovered: true,
+            sent: false,
+            ...polled,
+          });
+        }
+        const rows = db.prepare(`
+          SELECT * FROM jobs
+          WHERE route = 'boundReview' AND account_hash = ? AND session_key = ?
+          ORDER BY created_at DESC LIMIT 12
+        `).all(acctHash, sessionKey);
+        const unresolved = rows.filter((j) =>
+          !isUserStoppedBoundJob(j) && (
+            j.state === 'queued' || j.state === 'submitting' || j.state === 'running' ||
+            j.state === 'delivery_unknown' || isVerifyingBoundJob(j) || canReconcileOriginInterrupted(j)
+          )
+        );
+        if (unresolved.length === 1) {
+          const target = unresolved[0];
+          const polled = await pollBoundReviewOnce({
+            jobId: target.job_id,
+            accountHash: acctHash,
+            client: clientOverride,
+            deepScan: true,
+          });
+          return ok(polled.code || CODES.OK, {
+            found: true,
+            sent: false,
+            ...polled,
+          });
+        }
+        if (unresolved.length > 1) {
+          return ok(CODES.NEEDS_SELECTION, {
+            found: true,
+            sent: false,
+            ambiguousCount: unresolved.length,
+            candidates: unresolved.map((j, i) => ({
+              index: i + 1,
+              jobId: j.job_id,
+              title: j.topic_title || '未命名任务',
+              taskKind: j.task_kind || 'review',
+              deliveryLabel: formatDeliveryStateLabel(j.delivery_state || j.state, j.task_kind, j.phase),
+              timeLabel: formatRelativeTime(j.created_at),
+              targetThreadShort: shortId(j.target_thread_id, 8),
+            })),
+            promptText: [
+              '当前对话有多个尚未完成的 Codex 任务，你要取回哪一个？',
+              ...unresolved.map((j, i) => `${i + 1}  《${j.topic_title || '未命名任务'}》 · ${formatDeliveryStateLabel(j.delivery_state || j.state, j.task_kind, j.phase)} · ${formatRelativeTime(j.created_at)}`),
+            ].join('\n'),
+          });
+        }
+        const recentDone = rows.find((j) => j.state === 'completed' && j.result_stored);
+        if (recentDone) {
+          const polled = await pollBoundReviewOnce({
+            jobId: recentDone.job_id,
+            accountHash: acctHash,
+            client: clientOverride,
+            deepScan: false,
+          });
+          return ok(CODES.OK, {
+            found: true,
+            sent: false,
+            fromCache: true,
+            ...polled,
+          });
+        }
+        return ok(CODES.OK, {
+          found: false,
+          sent: false,
+          message: '当前 AGY 对话没有待取回或已完成的 Codex 协作任务（不会跨对话读取或重发）。',
         });
       }
 
@@ -1153,6 +1252,7 @@ export async function executeCodexBridgeTool(name, args = {}, { hostMeta = null,
             targetThreadShort: shortId(saved.target_thread_id, 8),
             deliveryState: sub.data.deliveryState,
             deliveryLabel: sub.data.deliveryLabel,
+            nextStep: buildWaitNextStepHint(saved.display_title, sub.data.jobId),
             job: sub.data,
           });
         }
@@ -1260,6 +1360,7 @@ export async function executeCodexBridgeTool(name, args = {}, { hostMeta = null,
             targetThreadShort: shortId(saved.target_thread_id, 8),
             deliveryState: sub.data.deliveryState,
             deliveryLabel: sub.data.deliveryLabel,
+            nextStep: buildWaitNextStepHint(saved.display_title, sub.data.jobId),
             job: sub.data,
           });
         }
@@ -1332,6 +1433,7 @@ export async function executeCodexBridgeTool(name, args = {}, { hostMeta = null,
           targetThreadShort: shortId(binding.target_thread_id, 8),
           deliveryState: sub.data.deliveryState,
           deliveryLabel: sub.data.deliveryLabel,
+          nextStep: buildWaitNextStepHint(binding.display_title, sub.data.jobId),
           job: sub.data,
         });
       } finally {
@@ -2053,18 +2155,33 @@ export async function executeCodexBridgeTool(name, args = {}, { hostMeta = null,
 
       if (job.route === 'boundReview') {
         if (args.action === 'status') {
-          return ok(CODES.OK, formatBoundJobSummary(job));
+          return ok(CODES.OK, formatBoundJobSummary(job, { observationSource: 'cache' }));
         }
         if (args.action === 'wait') {
-          const data = await waitForBoundReview({ jobId: args.jobId, waitMs: args.waitMs, accountHash });
+          const data = await waitForBoundReview({
+            jobId: args.jobId,
+            waitMs: args.waitMs,
+            accountHash,
+            client: clientOverride,
+          });
           return ok(CODES.OK, data);
         }
         if (args.action === 'result') {
-          const data = await pollBoundReviewOnce({ jobId: args.jobId, cursor: args.cursor || 0, accountHash });
+          const data = await pollBoundReviewOnce({
+            jobId: args.jobId,
+            cursor: args.cursor || 0,
+            accountHash,
+            client: clientOverride,
+            deepScan: (args.cursor || 0) === 0,
+          });
           return ok(data.code || CODES.OK, data);
         }
         if (args.action === 'cancel') {
-          const data = await cancelBoundReviewJob({ jobId: args.jobId, accountHash });
+          const data = await cancelBoundReviewJob({
+            jobId: args.jobId,
+            accountHash,
+            client: clientOverride,
+          });
           return ok(CODES.OK, data);
         }
         throw new BridgeError(CODES.INVALID_INPUT, `不支持的 action: ${args.action}`);
