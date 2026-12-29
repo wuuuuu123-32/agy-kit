@@ -46,6 +46,19 @@ const groups = [
     args: ['--test', 'tests/evolution-and-control-center.mjs', 'tests/daily-cli.mjs'],
   },
   {
+    name: 'memory-and-proposals',
+    files: [
+      'scripts/work/memory-candidates.mjs', 'scripts/work/proposals.mjs',
+      'plugins/personal-memory/scripts/memory-core.mjs', 'tests/memory-and-quota.mjs',
+    ],
+    tests: ['tests/memory-and-quota.mjs', 'tests/evolution-and-control-center.mjs', 'tests/daily-cli.mjs'],
+  },
+  {
+    name: 'pair-metrics',
+    files: ['scripts/bench/agy-pairs.mjs', 'tests/p1-contracts.mjs'],
+    tests: ['tests/p1-contracts.mjs'],
+  },
+  {
     name: 'work-and-index',
     files: [
       'scripts/work/scope.mjs',
@@ -61,6 +74,7 @@ const groups = [
       'scripts/work/redact.mjs',
       'scripts/work/build-id.mjs',
       'scripts/cli/args.mjs',
+      'scripts/cli/help.mjs',
       'scripts/agy-work.mjs',
       'tests/daily-cli.mjs',
       'tests/work-foundation.mjs',
@@ -137,6 +151,11 @@ const groups = [
     prefixes: ['docs/'],
     files: ['README.md', 'CHANGELOG.md'],
     tests: ['tests/v2-links.mjs'],
+  },
+  {
+    name: 'managed-rule-sync',
+    files: ['rules/GEMINI.example.md'],
+    tests: ['tests/v190-step1.mjs', 'tests/v190-step2.mjs'],
   },
   {
     name: 'runtime-skills-rules',
