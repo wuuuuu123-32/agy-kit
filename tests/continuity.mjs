@@ -57,6 +57,53 @@ test('多任务选择、按需展开、在途只查和空证据',t=>{
   run('checkpoint',{taskId,expectedRevision:1,operationId:'s3',jobs:[{backend:'local',jobId:'one',state:'running'}]});
   assert.equal(run('pickup',{taskId}).data.state,'CHECK_JOB');
 });
+test('长卡只提示实际省略的分类，保持下一步、版本复核和已变化证据',t=>{
+  const {run,seed,file}=fixture(t);
+  const constraints=Array(10).fill('证据'.repeat(35));
+  const {taskId}=run('checkpoint',{...seed,next:'复核脚注',constraints}).data;
+  for(const short of [true,false]){
+    const result=run('pickup',{taskId,short});
+    assert.ok(Buffer.byteLength(JSON.stringify(result))<=1536);
+    assert.equal(result.data.next,'复核脚注');
+    assert.equal(result.data.step,seed.step);
+    assert.equal(result.data.goal,seed.goal);
+    assert.equal(result.data.more,true);
+    assert.deepEqual(result.data.expand,['constraints']);
+    assert.equal(result.data.constraints,undefined);
+  }
+  const p={taskId,expectedRevision:1};
+  const items=[];
+  let more=true;
+  while(more){
+    const page=run('expand',{...p,section:'constraints',offset:items.length}).data;
+    assert.ok(page.items.length);
+    items.push(...page.items);
+    more=page.more;
+  }
+  assert.deepEqual(items,constraints);
+  assert.equal(run('claim',{...p,owner:'a',operationId:'try'}).code,'REVIEW_REQUIRED');
+  fs.writeFileSync(file,'changed');
+  const changed=run('pickup',{taskId,short:true}).data;
+  assert.equal(changed.state,'RECHECK');
+  assert.equal(changed.files.changed,1);
+  assert.ok(changed.issues?.length||changed.expand.includes('changes'));
+  assert.equal(run('claim',{...p,owner:'a',operationId:'recheck',reviewedRevision:1}).code,'REVIEW_REQUIRED');
+});
+
+test('多字节长卡优先保留下一步，任务与风险未完整展示时必须可展开',t=>{
+  const {run,seed}=fixture(t);
+  const word='中'.repeat(160), list=Array(12).fill('文'.repeat(100));
+  const jobs=Array.from({length:5},(_,i)=>({backend:'local',jobId:'j'+i,state:'running'}));
+  const {taskId}=run('checkpoint',{...seed,goal:word,step:word,next:word,constraints:list,unresolved:list,decisions:list,jobs}).data;
+  const card=run('pickup',{taskId,short:true});
+  assert.ok(Buffer.byteLength(JSON.stringify(card))<=1536);
+  assert.equal(card.data.state,'CHECK_JOB');
+  assert.equal(card.data.next,word);
+  assert.equal(card.data.more,true);
+  assert.deepEqual(card.data.expand,['goal','constraints','decisions','unresolved','jobs']);
+  assert.equal(run('expand',{taskId,expectedRevision:0,section:'goal'}).code,'REVISION_CONFLICT');
+});
+
 test('Stop 不存正文、不续轮、仅记录主会话交付位置',t=>{
   const {run,root,workspace,dbPath}=fixture(t);
   const transcriptPath=path.join(root,'t.jsonl'),conversationId=randomUUID();

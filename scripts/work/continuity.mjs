@@ -75,6 +75,31 @@ function review(t,ws){
   }
   return {counts,problems};
 }
+// 按完整 UTF-8 信封计费。整项取舍，避免截掉约束中的否定或条件。
+function fitPickupCard(key,card,details){
+  if(bytes(ok(card))<=1536)return ok(card);
+  const sections={
+    goal:['goal','step','next'],constraints:['constraints'],decisions:['decisions'],
+    unresolved:['unresolved'],changes:['issues'],jobs:['jobRefs'],
+  };
+  function pack(fields){
+    const expand=Object.keys(sections).filter(section=>{
+      if(section==='goal')return sections.goal.some(k=>card[k]&&!fields[k]);
+      const field=sections[section][0];
+      return details[section].length>(fields[field]?.length??0);
+    });
+    // 长卡仍需按原版本复核；展示摘要不授予写入权。
+    return ok({...key,...fields,more:true,expand});
+  }
+  const fields={};
+  for(const k of ['next','step','goal','issues','jobRefs','constraints','unresolved','decisions']){
+    if(!card[k]?.length)continue;
+    fields[k]=card[k];
+    if(bytes(pack(fields))>1536)delete fields[k];
+  }
+  const result=pack(fields);
+  return bytes(result)<=1536?result:fail('ITEM_TOO_LARGE');
+}
 function preview(db,x,ws,action,source){
   if(!db)return fail('NO_HISTORY');
   let row;
@@ -163,7 +188,7 @@ function preview(db,x,ws,action,source){
     }
     card.files=Object.fromEntries(Object.entries(counts).filter(([,v])=>v));
   }
-  return bytes(ok(card))<=1536?ok(card):ok({...key,more:true,expand:['goal','constraints','decisions','unresolved','changes','jobs']});
+  return fitPickupCard(key,card,details);
 }
 function mutate(db,x,ws,action,source){
   const now=Date.now(),rootStamp=stamp(ws.realPath);

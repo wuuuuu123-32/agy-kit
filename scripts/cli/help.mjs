@@ -57,7 +57,7 @@ export const WORK_GROUPS = Object.freeze({
     summary: '任务建档、跨天接续、插曲暂停恢复、租约与维护清理。',
     actions: {
       pickup: {
-        summary: '只读核对续作条件与文件变化，不激活任务。',
+        summary: '只读核对续作条件与文件变化，不激活任务。长卡按 expand 分页核对省略项。',
         usage: 'node scripts/agy-work.mjs task pickup [任务编号] --workspace <绝对路径> [--short] [--observeJobs]',
         required: ['workspace'],
         optional: ['workspaceKey', 'taskId', 'expectedRevision', 'offset', 'limit', 'date', 'title', 'plan', 'observeJobs', 'short', 'db'],
