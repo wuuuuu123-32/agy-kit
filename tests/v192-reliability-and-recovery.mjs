@@ -232,7 +232,8 @@ test('4) 防重派规则与原子台账：logical_task_id 确定性、点击后/
   try {
     const work = path.join(tmp, 'work');
     const jobs = path.join(tmp, 'jobs');
-    fs.mkdirSync(work, { recursive: true });
+    // 即使 TEMP 落在真实工作树内，交接也只能改动自己的模拟仓库。
+    fs.mkdirSync(path.join(work, '.git'), { recursive: true });
     const id1 = computeLogicalTaskId({ batchId: 'b1', taskKey: 'd1', inputVersion: 'v1', outputSpecHash: 'h1' });
     const id2 = computeLogicalTaskId({ batchId: 'b1', taskKey: 'd1', inputVersion: 'v1', outputSpecHash: 'h1' });
     const id3 = computeLogicalTaskId({ batchId: 'b1', taskKey: 'd1', inputVersion: 'v2', outputSpecHash: 'h1' });

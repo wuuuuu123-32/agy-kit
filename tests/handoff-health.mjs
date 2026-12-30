@@ -66,12 +66,28 @@ test('ensureGitLocalExclude 支持普通仓库、worktree(commondir)、幂等与
   assert.equal(fs.existsSync(path.join(commonGit, 'info', 'exclude')), true);
   assert.match(fs.readFileSync(path.join(commonGit, 'info', 'exclude'), 'utf8'), /\.gemini-handoff\//);
 
-  // 3) 非 git 目录安全跳过
-  const nonGit = path.join(d, 'plain-dir');
+  // 3) 临时目录可能位于真实工作树内。用合成外层仓库验证交接不会越界写入。
+  const outer = path.join(d, 'outer');
+  const ceiling = path.join(outer, 'limit');
+  const nonGit = path.join(ceiling, 'plain-dir');
+  const sentinel = path.join(outer, '.git', 'info', 'exclude');
+  fs.mkdirSync(path.dirname(sentinel), { recursive: true });
+  fs.writeFileSync(sentinel, 'keep\n');
   fs.mkdirSync(nonGit, { recursive: true });
-  const rPlain = ensureGitLocalExclude(nonGit);
-  assert.equal(rPlain.applied, false);
-  assert.equal(rPlain.reason, 'not_git_repo');
+  const previous = process.env.GIT_CEILING_DIRECTORIES;
+  try {
+    process.env.GIT_CEILING_DIRECTORIES = [d,ceiling].join(path.delimiter);
+    const rPlain = ensureGitLocalExclude(nonGit);
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep\n');
+    assert.equal(rPlain.applied, false);
+    assert.equal(rPlain.reason, 'not_git_repo');
+    fs.mkdirSync(path.join(nonGit, '.git'));
+    assert.equal(ensureGitLocalExclude(nonGit).applied, true);
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep\n');
+  } finally {
+    if (previous === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = previous;
+  }
 });
 
 test('createHandoffJob 单路/Swarm 交接生成、台账脱敏与结果截断读取', (t) => {

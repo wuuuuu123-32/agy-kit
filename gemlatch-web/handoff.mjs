@@ -15,7 +15,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { inspectDesktop } from './desktop.mjs';
 import { peekDesktopRelayJob, readDesktopRelayUnit } from './desktop-relay.mjs';
 import net from 'node:net';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { plan as planSwarm } from './plan-swarm.mjs';
 
@@ -68,6 +68,8 @@ export function validateSafeRelativeFiles(files, maxCount = 16) {
 
 function findGitExcludePath(startDir) {
   let cur = resolve(startDir);
+  // 手动查找也要遵守 Git 搜索上界，防止嵌套项目或测试夹具改写外层仓库。
+  const ceilings = (process.env.GIT_CEILING_DIRECTORIES || '').split(delimiter).filter(isAbsolute);
   while (true) {
     const dotGit = join(cur, '.git');
     if (existsSync(dotGit)) {
@@ -91,7 +93,7 @@ function findGitExcludePath(startDir) {
       }
     }
     const parent = dirname(cur);
-    if (parent === cur) return null;
+    if (parent === cur || ceilings.some(dir => relative(dir, parent) === '')) return null;
     cur = parent;
   }
 }
