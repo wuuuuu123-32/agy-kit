@@ -48,6 +48,8 @@ function isolatedEnv(root, dbPath) {
     AGY_WORK_HOME: home,
     AGY_WORK_CONFIG: path.join(home, 'absent.json'),
     GIT_CONFIG_GLOBAL: path.join(home, 'absent.gitconfig'),
+    // TEMP 可位于工作树内。子进程只识别夹具自己创建的 Git 仓库。
+    GIT_CEILING_DIRECTORIES: root,
     GIT_CONFIG_NOSYSTEM: '1',
   };
 }
