@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { readSmartFile } from '../scripts/agy-read.mjs';
+import { runBatch } from '../scripts/core/read-batch.mjs';
+import { readSmartFile, readSmartBatch } from '../scripts/agy-read.mjs';
 
 function makeTmp(t, prefix = 'agy-v190-s4-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -221,4 +222,100 @@ test('agy-read 基准回放：对 scripts/agy-health.mjs 节省 ≥50% 字符', 
   assert.equal(symRes.ok, true);
   assert.equal(symRes.found, true);
   assert.ok(symRes.text.length < fullLen * 0.5);
+});
+
+test('批量精读与单项同视图一致，按完全相同视图复用且不持久化', async t => {
+  const workspace=makeTmp(t), stateDir=path.join(workspace,'single-state');
+  const file='sample.mjs';
+  fs.writeFileSync(path.join(workspace,file),'function alpha() {\n  return 1;\n}\nfunction beta() { return 2; }\n');
+  const items=[
+    {id:'a',file,mode:'range',range:'1:2'}, {id:'b',file,mode:'outline'},
+    {id:'c',file,mode:'symbol',symbol:'alpha'}, {id:'d',file,mode:'symbol',symbol:'beta'},
+    {id:'e',file,mode:'search',pattern:'return',context:0}, {id:'f',file,mode:'range',range:'1:2'},
+  ];
+  const r=await readSmartBatch({items},workspace);
+  assert.equal(r.ok,true);
+  assert.deepEqual(r.items.map(i=>i.id),items.map(i=>i.id));
+  assert.equal(r.summary.read,5);
+  assert.equal(r.summary.reused,1);
+  assert.deepEqual(r.items[5],{id:'f',ok:true,reusedFrom:'a'});
+  assert.deepEqual(fs.readdirSync(workspace),[file]);
+  for(const [i,item] of items.slice(0,5).entries()) {
+    const single=await readSmartFile({...item,workspace,stateDir,budget:1000});
+    assert.equal(r.items[i].text,single.text);
+  }
+  const literal=await readSmartBatch({items:[{...items[4],pattern:'.*'}]},workspace);
+  assert.equal(literal.items[0].total_matches,0);
+  const changed=await readSmartBatch({items:[items[0],{...items[5],budget:500}]},workspace);
+  assert.equal(changed.summary.read,2);
+  let reads=0;
+  const dup=await runBatch({items:[items[0],items[5]]},async()=>{reads++;return {ok:true,text:'一'.repeat(1000)};});
+  assert.equal(reads,1);
+  assert.equal(dup.summary.textChars,1000);
+});
+
+test('批量精读拒绝越界、链接、私有文件、二进制；部分失败保留其他结果且不泄露路径', async t => {
+  const root=makeTmp(t),workspace=path.join(root,'ws');
+  fs.mkdirSync(workspace);
+  const outside=path.join(root,'external');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside,'a.txt'),'PRIVATE_MARKER');
+  fs.symlinkSync(outside,path.join(workspace,'jump'),'junction');
+  fs.mkdirSync(path.join(workspace,'notes'));
+  fs.writeFileSync(path.join(workspace,'notes','a.txt'),'PRIVATE_MARKER');
+  fs.symlinkSync(path.join(workspace,'notes'),path.join(workspace,'hidden'),'junction');
+  fs.writeFileSync(path.join(workspace,'ok.md'),'allowed');
+  fs.writeFileSync(path.join(workspace,'bin'),Buffer.from([0,1]));
+  const item=(file,i)=>({id:'f'+i,file,mode:'range',range:'1:2'});
+  const files=['ok.md','jump/a.txt','hidden/a.txt','../external/a.txt','missing','bin'];
+  const r=await readSmartBatch({items:files.map(item)},workspace);
+  assert.equal(r.ok,false);
+  assert.equal(r.summary.failed,5);
+  assert.equal(r.items[0].text,'1: allowed');
+  assert.deepEqual(r.items.slice(1).map(x=>x.error),['path_outside_workspace','sensitive_file_blocked',
+    'path_outside_workspace','file_not_found','binary_file_blocked']);
+  assert.doesNotMatch(JSON.stringify(r),/PRIVATE_MARKER|external|agy-v190/);
+  for(const file of ['.env','.git/HEAD','GEMINI.md','notes/a.txt','config.json','keys.pem','dir/.env.local','id_ed25519','ok.md:ads',path.join(root,'a.txt')]){
+    const bad=await readSmartBatch({items:[item(file,1)]},workspace);
+    assert.match(bad.items[0].error,/^(sensitive_file_blocked|path_outside_workspace)$/);
+  }
+});
+
+test('批量请求先验证完整结构，预算、视图、字段和输入数量无隐式降级', async () => {
+  const item={file:'entry.md',mode:'range',range:'1:3',id:'one'};
+  const bad=[
+    {items:[]},{items:[item,item]},{items:Array.from({length:7},(_,i)=>({...item,id:'id'+i}))},
+    {budget:999,items:[item,{...item,id:'b'}]},{budget:24001,items:[item]},
+    {items:[item],stateDir:'bad'}, {items:[item],workspace:'bad'},
+    ...[{file:''},{range:'7:3'},{budget:499},{mode:'diff'},{id:'bad id'},{stateDir:'bad'},
+        {workspace:'bad'},{ifUnchanged:true},{context:9},{command:'bad'}]
+        .map(x=>({items:[item,{...item,id:'b',...x}]})),
+  ];
+  let reads=0;
+  for(const req of bad) await assert.rejects(runBatch(req,async()=>{reads++;}),/invalid_batch/);
+  assert.equal(reads,0);
+});
+
+test('批量正文总预算和四类续读入口，单行截断不跳行', async t=>{
+  const workspace=makeTmp(t),file='many.mjs';
+  const lines=['function start() {',...Array.from({length:100},(_,i)=>'function more'+i+'() {}'),'}'];
+  fs.writeFileSync(path.join(workspace,file),lines.join('\n'));
+  const items=[{mode:'outline'},{mode:'range',range:'1:102'},{mode:'symbol',symbol:'start'},
+    {mode:'search',pattern:'function',context:0}].map((x,i)=>({...x,file,id:'v'+i}));
+  const r=await readSmartBatch({budget:2000,items},workspace);
+  assert.equal(r.summary.truncated,4);
+  assert.ok(r.summary.textChars<=2000);
+  for (const v of r.items) {
+    assert.ok(v.text.length<=500);
+    const last=Number([...v.text.matchAll(/^(\d+): /gm)].at(-1)[1]);
+    const second=await readSmartBatch({items:[{file,id:'next',...v.next}]},workspace);
+    assert.ok(second.items[0].text.startsWith((last+1)+': '));
+  }
+  fs.writeFileSync(path.join(workspace,file),'function start() {'+'中'.repeat(700)+'}');
+  const long=await readSmartBatch({budget:500,items:[items[1]]},workspace);
+  assert.deepEqual(long.items[0].next,{increaseBudget:true,line:1});
+  fs.writeFileSync(path.join(workspace,file),Array(72).fill('x').join('\n'));
+  const plain=await readSmartBatch({items:[items[0]]},workspace);
+  assert.equal(plain.items[0].truncated,true);
+  assert.deepEqual(plain.items[0].next,{mode:'range',range:'61:72'});
 });

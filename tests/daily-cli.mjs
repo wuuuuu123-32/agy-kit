@@ -26,6 +26,32 @@ function setup(t) {
   return { workspace, opts, run };
 }
 
+test('批量精读真实 CLI 先帮助、限制标准输入、部分失败非零且不生成读取状态', t=>{
+  const {workspace}=setup(t);
+  const call=(input,args=['--batch','--stdin','--json'],expected=0)=>{
+    const r=spawnSync(process.execPath,[path.resolve('scripts/agy-read.mjs'),...args],{
+      cwd:workspace,encoding:'utf8',windowsHide:true,timeout:10000,input,
+      env:{...process.env,TMP:workspace,TEMP:workspace,TMPDIR:workspace},
+    });
+    assert.equal(r.status,expected,r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const sample=call('{',['--batch','--help']).batchExample;
+  fs.mkdirSync(path.join(workspace,'scripts'));
+  fs.writeFileSync(path.join(workspace,sample.items[0].file),'中文');
+  assert.equal(call(JSON.stringify(sample)).items[0].text,'1: 中文');
+  assert.deepEqual(fs.readdirSync(workspace),['scripts']);
+  const mixed={items:[...sample.items,{id:'missing',file:'missing',mode:'outline'}]};
+  const result=call(JSON.stringify(mixed),undefined,1);
+  assert.equal(result.ok,false);
+  assert.equal(result.items[0].text,'1: 中文');
+  assert.equal(result.items[1].error,'file_not_found');
+  assert.equal(call(' '.repeat(65537),undefined,2).error,'batch_input_too_large');
+  assert.equal(call('{',undefined,2).error,'invalid_batch');
+  assert.equal(call('', ['--batch','--json'],2).error,'invalid_argument');
+  assert.equal(call('{}', ['--batch','--stdin','--json','--state-dir','.'],2).error,'invalid_argument');
+});
+
 test('帮助在命令执行前返回，无需 Git、工作库、网页账户或标准输入', t => {
   const { workspace, run } = setup(t);
   for (const [cli, args] of [

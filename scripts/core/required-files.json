@@ -33,6 +33,7 @@
     "scripts/cli/args.mjs",
     "scripts/cli/help.mjs",
     "scripts/core/digest.mjs",
+    "scripts/core/read-batch.mjs",
     "scripts/core/version.json",
     "scripts/core/required-files.json",
     "scripts/health/adoption.mjs",

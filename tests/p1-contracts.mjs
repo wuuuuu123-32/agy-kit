@@ -92,6 +92,7 @@ test('E05 公共依赖、未知路径、发布及空差异均跑双端，保留�
   assert.equal(plan(['scripts/work/git-context.mjs']).mode,'full');
   assert.deepEqual(plan(['scripts/agy-read.mjs','tests/v190-step4.mjs']).commands,
     [['node','--test','tests/v190-step4.mjs']]);
+  assert.deepEqual(plan(['scripts/core/read-batch.mjs']).commands,plan(['scripts/agy-read.mjs']).commands);
   assert.deepEqual(plan(['scripts/work/control-center.mjs']).commands,
     [['node','--test','tests/evolution-and-control-center.mjs','tests/daily-cli.mjs']]);
   const mixed = plan(['scripts/agy-brief.mjs','scripts/agy-map.mjs','scripts/course-check.mjs']);

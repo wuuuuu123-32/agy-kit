@@ -88,6 +88,13 @@ test('D: 完整安装可动态 import digest.mjs；删文件且删清单条目�
   ], { cwd: REPO_ROOT, encoding: 'utf8', windowsHide: true, timeout: 60000 });
   assert.equal(inst.status, 0, inst.stderr || inst.stdout);
 
+  const read = spawnSync(process.execPath, [path.join(cfgDir, 'scripts/agy-read.mjs'),'--batch','--stdin','--json'], {
+    cwd:cfgDir,encoding:'utf8',windowsHide:true,
+    input:JSON.stringify({items:[{file:'scripts/core/read-batch.mjs',mode:'range',range:'1:2',id:'installed'}]}),
+  });
+  assert.equal(read.status,0,read.stderr);
+  assert.equal(JSON.parse(read.stdout).items[0].id,'installed');
+
   const proposals = await import(pathToFileURL(path.join(cfgDir, 'scripts/work/proposals.mjs')).href);
   assert.equal(proposals.classifyCorrectionIntent({text: '这次先别弹窗'}).data.action, 'set_temp_pref');
   // 动态 import 已安装 digest.mjs（不启动 worker 发送）
@@ -104,7 +111,8 @@ test('D: 完整安装可动态 import digest.mjs；删文件且删清单条目�
   const verifyBundle = () => spawnSync(process.execPath, [
     VERIFY_CLI, 'ship', 'verify-install', '--repo', REPO_ROOT, '--installed', cfgDir, '--no-receipt', '--json',
   ], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
-  assert.equal(verifyBundle().status, 0, '显式跳过接力模块的完整安装应通过');
+  const initial = verifyBundle();
+  assert.equal(initial.status, 0, '显式跳过接力模块的完整安装应通过 ' + (initial.stdout ? JSON.parse(initial.stdout).checks.filter(c=>c.status!=='pass').map(c=>c.id).join(',') : 'no_report'));
   fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, gemlatch_managed: true }));
   const noRelay = verifyBundle();
   assert.equal(noRelay.status, 1);

@@ -37,7 +37,7 @@ const groups = [
   },
   {
     name: 'agy-read',
-    files: ['scripts/agy-read.mjs', 'tests/v190-step4.mjs'],
+    files: ['scripts/agy-read.mjs', 'scripts/core/read-batch.mjs', 'tests/v190-step4.mjs'],
     args: ['--test', 'tests/v190-step4.mjs'],
   },
   {

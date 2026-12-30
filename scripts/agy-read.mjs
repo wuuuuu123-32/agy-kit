@@ -8,9 +8,7 @@ import { createInterface } from 'node:readline';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
-const DEFAULT_BUDGET = 6000;
-const MIN_BUDGET = 500;
-const MAX_BUDGET = 24000;
+import { DEFAULT_BUDGET, MIN_BUDGET, MAX_BUDGET, batchPathError, readBatchInput, runBatch } from './core/read-batch.mjs';
 const MAX_SYMBOL_LINES = 200;
 
 const SENSITIVE_NAME_RE = /^(\.env(\..+)?|id_rsa.*|.*\.pem|.*\.key|.*secret.*|.*credential.*)$/i;
@@ -181,7 +179,7 @@ function rangeHint(start, end) {
   return `可用 --mode range --range ${start}:${end} 续读`;
 }
 
-async function readOutline(realPath, lang, budget) {
+async function readOutline(realPath, lang, budget, batch) {
   const items = [];
   let totalLines = 0;
   let usedChars = 0;
@@ -202,24 +200,26 @@ async function readOutline(realPath, lang, budget) {
     }
   }
   if (!items.length) {
-    const preview = await readRange(realPath, 1, 60, budget);
+    const preview = await readRange(realPath, 1, 60, budget, batch);
     return {
       mode: 'outline',
       lang,
       total_lines: totalLines,
       items: 0,
-      truncated: preview.truncated,
-      text: `[outline 未匹配结构声明，返回前 ${preview.end_line} 行 / 共 ${totalLines} 行]\n${preview.text}`,
+      truncated: preview.truncated || (batch && totalLines>60),
+      ...(batch ? {text:preview.text, next:preview.next ?? (totalLines>60 ? {mode:'range',range:`61:${totalLines}`} : undefined), degraded:true}
+        : {text: `[outline 未匹配结构声明，返回前 ${preview.end_line} 行 / 共 ${totalLines} 行]\n${preview.text}`}),
     };
   }
   let text = items.join('\n');
+  if (batch && truncated) return {mode:'outline',text,truncated,next:{mode:'range',range:`${nextLine}:${totalLines}`}};
   if (truncated) {
     text += `\n... [已按预算 ${budget} 截断，${rangeHint(nextLine, totalLines)}]`;
   }
   return { mode: 'outline', lang, total_lines: totalLines, items: items.length, truncated, text };
 }
 
-async function readRange(realPath, startLine, endLine, budget) {
+async function readRange(realPath, startLine, endLine, budget, batch) {
   const start = Math.max(1, Number(startLine) || 1);
   const reqEnd = endLine ? Math.max(start, Number(endLine)) : Infinity;
   const out = [];
@@ -260,6 +260,8 @@ async function readRange(realPath, startLine, endLine, budget) {
   let text = out.join('\n');
   if (truncated) {
     const endHint = Number.isFinite(reqEnd) ? reqEnd : '';
+    if (batch) return {mode:'range',text,truncated,next:partialLine ? {increaseBudget:true,line:lastShown}
+      : {mode:'range',range:`${lastShown + 1}:${endHint}`}};
     const hint = partialLine ? `第 ${lastShown} 行过长，请增大 --budget 或按列查看`
       : rangeHint(lastShown + 1, endHint);
     text += `\n... [已按预算 ${budget} 截断，${hint}]`;
@@ -273,7 +275,7 @@ async function readRange(realPath, startLine, endLine, budget) {
   };
 }
 
-async function readSymbol(realPath, lang, symbolName, budget) {
+async function readSymbol(realPath, lang, symbolName, budget, batch) {
   if (!symbolName) return { ok: false, error: 'missing_symbol' };
   const matches = [];
   let lineNo = 0;
@@ -295,6 +297,7 @@ async function readSymbol(realPath, lang, symbolName, budget) {
       found: true,
       ambiguous: true,
       candidates: matches.length,
+      ...(batch && matches.length>30 ? {truncated:true} : {}),
       matches: matches.slice(0, 30),
       text: `符号 ${symbolName} 存在 ${matches.length} 个候选定义，请用 --mode range --range <起:止> 精确读取:\n${list}`,
     };
@@ -370,6 +373,8 @@ async function readSymbol(realPath, lang, symbolName, budget) {
   const end = start + Math.max(0, lines.length - 1);
   let text = lines.join('\n');
   if (degraded) {
+    if (batch) return {mode:'symbol',text,truncated,degraded,found:true,next:partialLine ? {increaseBudget:true,line:end}
+      : {mode:'range',range:`${end + 1}:${end + 120}`}};
     const hint = partialLine ? `第 ${end} 行过长，请增大 --budget` : rangeHint(end + 1, end + 120);
     text += `\n... [边界未完全闭合或超限(degraded)，${hint}]`;
   }
@@ -386,12 +391,12 @@ async function readSymbol(realPath, lang, symbolName, budget) {
   };
 }
 
-async function readSearch(realPath, pattern, contextLines, budget) {
+async function readSearch(realPath, pattern, contextLines, budget, batch) {
   if (!pattern) return { ok: false, error: 'missing_pattern' };
   const ctx = Number.isFinite(Number(contextLines)) ? Math.max(0, Math.min(8, Math.floor(Number(contextLines)))) : 2;
   let matcher;
   try {
-    const re = new RegExp(pattern, 'i');
+    const re = new RegExp(batch ? escapeRegExp(pattern) : pattern, 'i');
     matcher = (line) => re.test(line);
   } catch {
     const lower = pattern.toLowerCase();
@@ -435,6 +440,8 @@ async function readSearch(realPath, pattern, contextLines, budget) {
   }
   if (!totalMatches) return { mode: 'search', pattern, total_matches: 0, shown_matches: 0, text: `未命中: ${pattern}` };
   const truncated = nextLine !== null;
+  if (batch && truncated) return {mode:'search',text,truncated,total_matches:totalMatches,
+    next:nextLine === lastShown ? {increaseBudget:true,line:nextLine} : {mode:'range',range:`${nextLine}:${lineNo}`}};
   if (truncated) {
     const hint = nextLine === lastShown ? '单行超长，请增大 --budget' : rangeHint(nextLine, lineNo);
     text += `\n... [已按预算 ${budget} 截断，总命中 ${totalMatches} 处，${hint}]`;
@@ -528,6 +535,14 @@ function readDiff(realWs, realPath, relPath, stateDir, budget, digest) {
 }
 
 export async function readSmartFile(options = {}) {
+  return readView(options, false);
+}
+
+export async function readSmartBatch(request, workspace = process.cwd()) {
+  return runBatch(request, item => readView({...item, workspace}, true));
+}
+
+async function readView(options, batch) {
   const workspace = options.workspace ? path.resolve(options.workspace) : process.cwd();
   const targetInput = String(options.file || '');
   if (!targetInput) return { ok: false, error: 'missing_file' };
@@ -557,6 +572,10 @@ export async function readSmartFile(options = {}) {
   const wsCheck = isInsideWorkspace(realWs, realPath);
   if (!wsCheck.inside) return { ok: false, error: 'path_outside_workspace' };
   const relPath = wsCheck.rel;
+  if (batch) {
+    const error = batchPathError(relPath);
+    if (error) return {ok:false,error};
+  }
 
   if (isSensitive(relPath, path.basename(realPath))) {
     return { ok: false, error: 'sensitive_file_blocked', file: relPath };
@@ -572,9 +591,10 @@ export async function readSmartFile(options = {}) {
     : '';
   const view = JSON.stringify([selector, budget, mode === 'search' ? options.context ?? 2 : null]);
   const stFile = stateFileFor(stateDir, realPath, mode, view);
-  const digest = await computeFileDigest(realPath);
+  // 批量视图不查写历史状态，无须为局部读取额外扫描整份文件。
+  const digest = batch ? null : await computeFileDigest(realPath);
 
-  if (options.ifUnchanged && mode !== 'diff') {
+  if (!batch && options.ifUnchanged && mode !== 'diff') {
     const prev = readJsonSafe(stFile);
     if (prev && prev.size === stat.size && prev.sha256 === digest.sha256) {
       return {
@@ -593,11 +613,11 @@ export async function readSmartFile(options = {}) {
   const lang = detectLang(path.extname(realPath));
   let res;
   if (mode === 'outline') {
-    res = await readOutline(realPath, lang, budget);
+    res = await readOutline(realPath, lang, budget, batch);
   } else if (mode === 'symbol') {
-    res = await readSymbol(realPath, lang, options.symbol, budget);
+    res = await readSymbol(realPath, lang, options.symbol, budget, batch);
   } else if (mode === 'search') {
-    res = await readSearch(realPath, options.pattern, options.context, budget);
+    res = await readSearch(realPath, options.pattern, options.context, budget, batch);
   } else if (mode === 'range') {
     const m = String(options.range || '1:120').match(/^(\d+)(?::(\d*))?$/);
     if (!m || !Number.isSafeInteger(Number(m[1])) || Number(m[1]) < 1 ||
@@ -606,7 +626,7 @@ export async function readSmartFile(options = {}) {
     }
     const s = Number(m[1]);
     const e = m && m[2] ? Number(m[2]) : null;
-    res = await readRange(realPath, s, e, budget);
+    res = await readRange(realPath, s, e, budget, batch);
   } else if (mode === 'diff') {
     res = readDiff(realWs, realPath, relPath, stateDir, budget, digest);
   } else {
@@ -614,6 +634,7 @@ export async function readSmartFile(options = {}) {
   }
 
   if (res.ok === false) return res;
+  if (batch) return {ok:true,...res};
 
   try {
     writeJsonAtomic(stFile, { size: stat.size, mtimeMs: stat.mtimeMs, sha256: digest.sha256, lines: digest.lines, updatedAt: new Date().toISOString() });
@@ -658,31 +679,54 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   if (argv.includes('--help') || argv.includes('-h')) {
     console.log(JSON.stringify({usage:'agy-read.mjs <文件> [--mode outline|symbol|search|range|diff] [--budget 500..24000] [--json]\n' +
       '定位用 --symbol <名称> 或 --pattern <表达式> [--context 0..8]。按行读取用 --range 10:50。\n' +
-      '--if-unchanged 按视图跳过重复内容。diff 每次重查，非 Git 文件会保存本地基线预览。'}));
+      '--if-unchanged 按视图跳过重复内容。diff 每次重查，非 Git 文件会保存本地基线预览。\n' +
+      'agy-read.mjs --batch --stdin --json [--workspace 根] 读取 1–6 个相对路径，无缓存。支持 outline/symbol/search（字面词）/range，UTF-8 输入 ≤64 KiB。总正文默认 6000，每项至少 500 字符。',
+      batchExample:{budget:6000,items:[{id:'entry',file:'scripts/agy-read.mjs',mode:'range',range:'1:12'}]}}));
     process.exit(0);
   }
-  let opts;
-  try { opts = parseCliArgs(argv); }
-  catch (err) {
-    if (argv.includes('--json')) console.log(JSON.stringify({ ok: false, error: 'invalid_argument' }));
-    else console.error('[agy-read] ' + err.message);
-    process.exit(2);
+  if (argv.includes('--batch')) {
+    try {
+      const flags = new Set(['--batch','--stdin','--json']);
+      let workspace;
+      for (let i=0; i<argv.length; i++) {
+        if (flags.delete(argv[i])) continue;
+        if (argv[i] === '--workspace' && workspace === undefined && argv[i+1]?.trim() && !argv[i+1].startsWith('--')) {
+          workspace = argv[++i];
+        } else throw Error('invalid_argument');
+      }
+      if (flags.size) throw Error('invalid_argument');
+      const result = await readSmartBatch(await readBatchInput(process.stdin),workspace);
+      console.log(JSON.stringify(result));
+      if (!result.ok) process.exitCode = 1;
+    } catch (err) {
+      const error = ['batch_input_too_large','invalid_argument'].includes(err.message) ? err.message : 'invalid_batch';
+      console.log(JSON.stringify({ok:false,error,example:'node scripts/agy-read.mjs --batch --stdin --json',hint:'--help 查看 batchExample'}));
+      process.exitCode = 2;
+    }
+  } else {
+    let opts;
+    try { opts = parseCliArgs(argv); }
+    catch (err) {
+      if (argv.includes('--json')) console.log(JSON.stringify({ ok: false, error: 'invalid_argument' }));
+      else console.error('[agy-read] ' + err.message);
+      process.exit(2);
+    }
+    readSmartFile(opts)
+      .then((res) => {
+        if (opts.json) {
+          console.log(JSON.stringify(res));
+        } else if (res.ok) {
+          console.log(res.text);
+        } else {
+          console.error(`[agy-read] ${res.error}${res.file ? `: ${res.file}` : ''}`);
+        }
+        if (!res.ok) {
+          process.exitCode = ['path_outside_workspace', 'sensitive_file_blocked', 'binary_file_blocked'].includes(res.error) ? 2 : 1;
+        }
+      })
+      .catch((err) => {
+        console.error(`[agy-read] error: ${err?.message || err}`);
+        process.exitCode = 1;
+      });
   }
-  readSmartFile(opts)
-    .then((res) => {
-      if (opts.json) {
-        console.log(JSON.stringify(res));
-      } else if (res.ok) {
-        console.log(res.text);
-      } else {
-        console.error(`[agy-read] ${res.error}${res.file ? `: ${res.file}` : ''}`);
-      }
-      if (!res.ok) {
-        process.exitCode = ['path_outside_workspace', 'sensitive_file_blocked', 'binary_file_blocked'].includes(res.error) ? 2 : 1;
-      }
-    })
-    .catch((err) => {
-      console.error(`[agy-read] error: ${err?.message || err}`);
-      process.exitCode = 1;
-    });
 }
