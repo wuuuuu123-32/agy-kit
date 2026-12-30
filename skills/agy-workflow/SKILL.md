@@ -67,7 +67,7 @@ description: agy-kit 公共工作流底座：任务暂停与临时插曲恢复�
 
 ## Helium 精简工作流与跨模型审查
 - **分层帮助与错参恢复**：不确定参数时用 `node scripts/agy-work.mjs <组> <操作> --help`（零副作用）；报错优先按返回 `example` 一次修正，勿反复通读全量手册。
-- **合批与精读**：独立只读查询同轮合批，位置未知优先一次 `agy-map.mjs --brief --query 词1 --query 词2`（≤6 词）；大文件按 `outline`/`symbol`/`range`/`diff` 精读并适用 `--if-unchanged`。有依赖或写入风险的步骤保持分步。
+- **合批与精读**。未知位置先用 `agy-map.mjs --brief --query 词1 --query 词2`（≤6 词）。已知位置直接精读。2–6 个独立视图同轮用 `agy-read.mjs --batch --stdin --json`，从项目根传 UTF-8 JSON，如 `{"items":[{"id":"a","file":"src/a.mjs","mode":"range","range":"1:30"},{"id":"b","file":"src/b.mjs","mode":"symbol","symbol":"main"}]}`。默认共 6000 字符，支持 outline 和字面 search。按 reusedFrom 复用正文，截断看 next，失败只核对失败项。依赖前一步结果或写入时分步。diff 单读，仅本会话已有对应正文时用 `--if-unchanged` 跳过重复精读。
 - **小任务直完**：一次性小修改不建复杂任务卡、不重复计划，仅核验受影响路径。禁仅凭上下文大小或模型耗时自动换模。
 - **Advisor 三节点**：仅在 ①重大/不可逆决策前 ②同一根因修 2 次卡死或准备用 `retry`/`sleep`/宽泛 `try-except`/降验收时 ③已授权任务的逻辑/多文件完成前，通过 `codex_collab` 请求只读裁决（普通 ≤2 次，重大 ≤3 次，未知先 `recover`）。
 - **五步精简法**：仅优化、架构设计与流程改造任务按「质疑需求 → 删除 → 优化 → 加速 → 自动化」推进并简述删减了什么；普通日常任务不强制输出五步报告。

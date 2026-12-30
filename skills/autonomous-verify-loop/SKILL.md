@@ -62,10 +62,11 @@ description: Agent 自主执行、机械验证、定向修复与重验闭环协�
 ### A. verify-this 三态对照验证（优化与性能声明专用）
 任何重要优化声明须先改写为可证伪条件：**待验证声明 / 前提条件 / 测量指标 / 通过阈值 / baseline / treatment / 质量保护 / 原始证据 / 最终裁决**。
 配对入口：`node scripts/bench/agy-pairs.mjs <pairs.json> --criteria <criteria.json>`（保持旧版无 `--criteria` 调用兼容；`quotaSaved` 无法确定时始终保留 `null`）。
+H2 的两侧各提供实测 `modelTurns` 和 `qcMismatch`，至少 3 对。用 `"thresholds":{"modelTurns":{"minSavedEach":1}}` 检验每对至少少一次往返。工具调用数、进程数、模型记录 n 均不能代填。缺真实样本保留 INCONCLUSIVE。
 最终裁决只允许三选一，**严禁把 `compare` 直接等价为 `VERIFIED`**：
 - **`VERIFIED`**：证据完整、样本达标、`violations/zeroDelivery/reworkUp/fewerUnits == 0`、`qc.mismatch == 0` 且全部预设阈值达成。
 - **`NOT VERIFIED`**：证据充分但未达阈值，或已证实出现质量、安全或返工回归。
-- **`INCONCLUSIVE`**：证据不足、样本不足、存在跳过项、快照不一致、零交付或无法可靠归因。
+- **`INCONCLUSIVE`**：证据不足、样本不足、快照不一致或无法可靠归因。已确认零交付按质量失败判 NOT VERIFIED。
 旧状态语义映射：`pass`/`fail`/`insufficient` 与 `compare`/`insufficient`/`review` 保持内部兼容，但外部优化结论一律以三态裁决为准。
 
 ### B. Advisor 有界跨模型审查（仅 3 个节点触发）
