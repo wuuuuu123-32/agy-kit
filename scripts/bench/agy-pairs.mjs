@@ -54,6 +54,13 @@ function normalizeCriteria(criteria) {
   }
   const parsedThresholds = {};
   for (const [k, spec] of Object.entries(thresholds)) {
+    if (k === 'modelTurns') {
+      // H2 是每对都要满足的绝对轮数差。拒绝误用百分比和缺少 QC 的宽松判据。
+      if (!number(spec?.minSavedEach) || spec.minSavedEach < 1 || Object.keys(spec).length !== 1 ||
+          minPairs < 3 || criteria.requireQcZero === false) throw Error('invalid_criteria');
+      parsedThresholds[k] = { minSavedEach: spec.minSavedEach };
+      continue;
+    }
     if (!criteriaMetrics.includes(k)) throw Error('invalid_criteria');
     if (typeof spec === 'number' && Number.isFinite(spec)) {
       parsedThresholds[k] = { minMedianPct: spec };
@@ -82,6 +89,19 @@ function evaluateCriteria(base, rawStats, criteria) {
   let needsQcCheck = false;
 
   for (const [metric, rule] of Object.entries(c.thresholds)) {
+    if (metric === 'modelTurns') {
+      needsQcCheck = true;
+      const saved = rawStats.modelTurns;
+      const n = saved.length;
+      const complete = n >= c.minPairs && n === base.pairs;
+      const medianSaved = calcMedian(saved).rawMedian;
+      const worstSaved = n ? Math.min(...saved) : null;
+      const met = complete ? worstSaved >= rule.minSavedEach && medianSaved >= rule.minSavedEach : null;
+      if (!complete) anyMetricInsufficient = true;
+      if (met === false) anyThresholdMiss = true;
+      criteriaResults.push({ metric, n, minSavedEach: rule.minSavedEach, medianSaved, worstSaved, met });
+      continue;
+    }
     if (metric === 'durationMs' || metric === 'unitDurationMs') needsQcCheck = true;
     const rawStat = rawStats[metric];
     if (!rawStat || rawStat.rawMedian === null || rawStat.n < c.minPairs || rawStat.n !== base.pairs) {
@@ -146,6 +166,7 @@ export function compare(data, criteria = null) {
   if (!Array.isArray(data) || !data.length || data.length > 500) throw Error('invalid_pairs');
   const skipped = {}, seen = new Set(), rows = [], totalDurRows = [], unitDurRows = [], cost = { input: 0, cache: 0, output: 0, n: 0 };
   let reworkUp = 0, violations = 0, fewerUnits = 0, zeroDelivery = 0, qcMismatch = 0, qcMissingPairs = 0;
+  const savedTurns = [];
 
   for (const { id, a, b } of data) {
     if (!tag(id) || seen.has(id)) throw Error('invalid_pairs');
@@ -170,6 +191,9 @@ export function compare(data, criteria = null) {
       continue;
     }
     const x = a.report, y = b.report;
+    if (number(a.modelTurns) && a.modelTurns > 0 && number(b.modelTurns) && b.modelTurns > 0) {
+      savedTurns.push(a.modelTurns - b.modelTurns);
+    }
     if (b.rework > a.rework) reworkUp++;
     if (y.units < x.units) fewerUnits++;
     rows.push(Object.fromEntries(metrics.map((k) => [k, x.total[k] === 0 ? null : 1 - (y.total[k] / y.units) / (x.total[k] / x.units)])));
@@ -218,6 +242,7 @@ export function compare(data, criteria = null) {
   };
 
   if (criteria !== null && criteria !== undefined) {
+    rawStats.modelTurns = savedTurns;
     return { ...base, ...evaluateCriteria(base, rawStats, criteria) };
   }
   return base;
@@ -233,7 +258,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
         'node scripts/bench/agy-pairs.mjs pairs.json',
         'node scripts/bench/agy-pairs.mjs pairs.json --criteria criteria.json',
       ],
-      note: '不扫描会话，不推算订阅额度（quotaSaved 始终为 null）。传 --criteria 时输出三态裁决 VERIFIED / NOT VERIFIED / INCONCLUSIVE；durationMs 为总耗时（H6），unitDurationMs 为单位交付耗时。',
+      note: '不扫描会话，不推算订阅额度（quotaSaved 始终为 null）。传 --criteria 输出 VERIFIED / NOT VERIFIED / INCONCLUSIVE。H2 在两侧提供独立 modelTurns 和 qcMismatch，thresholds.modelTurns 用 {"minSavedEach":1}。durationMs 为总耗时（H6），unitDurationMs 为单位交付耗时。',
     }));
   } else {
     try {

@@ -190,6 +190,31 @@ test('M3 三态裁决 --criteria 与规则模板字节预算守卫', () => {
     },
   });
   const crit = { claim: 'H3 输入量下降>=10%', minPairs: 3, thresholds: { input: 10 } };
+  const h2 = { claim:'H2 每对少一轮', thresholds:{modelTurns:{minSavedEach:1}} };
+  const turns = [3,2,1].map((modelTurns,i)=>({
+    id:'t'+i, a:arm(100,1,{modelTurns:4,qcMismatch:0}), b:arm(90,1,{modelTurns,qcMismatch:0}),
+  }));
+  const result = compare(turns,h2);
+  assert.equal(result.verdict,'VERIFIED');
+  assert.equal(result.medianPct,null);
+  assert.equal(result.quotaSaved,null);
+  assert.deepEqual(result.criteriaResults,[{metric:'modelTurns',minSavedEach:1,n:3,medianSaved:2,worstSaved:1,met:true}]);
+  const altered = patch => turns.map((p,i)=>i?p:{...p,b:{...p.b,...patch}});
+  assert.equal(compare(altered({modelTurns:4}),h2).verdict,'NOT VERIFIED');
+  assert.equal(compare(altered({modelTurns:5}),h2).verdict,'NOT VERIFIED');
+  assert.equal(compare(altered({violations:1}),h2).verdict,'NOT VERIFIED');
+  for(const modelTurns of [undefined,null,0,-1,1.5,'2']){
+    assert.equal(compare(altered({modelTurns,toolCalls:1,processStarts:1}),h2).verdict,'INCONCLUSIVE');
+  }
+  assert.equal(compare(altered({qcMismatch:undefined}),h2).verdictReason,'qc_missing');
+  assert.equal(compare(altered({qcMismatch:1}),h2).verdictReason,'qc_mismatch');
+  assert.equal(compare(turns.slice(1),h2).verdict,'INCONCLUSIVE');
+  assert.equal(compare(turns,{...h2,thresholds:{...h2.thresholds,input:15}}).verdict,'NOT VERIFIED');
+  for (const spec of [1,{minMedianPct:1},{minSavedEach:0},{minSavedEach:1.5}]) {
+    assert.throws(()=>compare(turns,{...h2,thresholds:{modelTurns:spec}}),/invalid_criteria/);
+  }
+  assert.throws(()=>compare(turns,{...h2,requireQcZero:false}),/invalid_criteria/);
+  assert.throws(()=>compare(turns,{...h2,minPairs:1}),/invalid_criteria/);
 
   // 1) 恰好达成 -> VERIFIED
   const exact = [1, 2, 3].map((i) => ({ id: 'e' + i, a: arm(100, 1), b: arm(90, 1) }));
@@ -270,6 +295,13 @@ test('M3 三态裁决 --criteria 与规则模板字节预算守卫', () => {
     const missRun = spawnSync(process.execPath, ['scripts/bench/agy-pairs.mjs', pFile, '--criteria', cFile], { encoding: 'utf8', windowsHide: true });
     assert.equal(missRun.status, 2);
     assert.equal(JSON.parse(missRun.stdout).verdict, 'NOT VERIFIED');
+    fs.writeFileSync(cFile, JSON.stringify(h2));
+    for(const [sample,expected] of [[turns,'VERIFIED'],[altered({modelTurns:4}),'NOT VERIFIED'],[exact,'INCONCLUSIVE']]){
+      fs.writeFileSync(pFile, JSON.stringify(sample));
+      const cli = spawnSync(process.execPath, ['scripts/bench/agy-pairs.mjs', pFile, '--criteria', cFile], { encoding:'utf8',windowsHide:true });
+      assert.equal(cli.status,expected==='VERIFIED'?0:2);
+      assert.equal(JSON.parse(cli.stdout).verdict,expected);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
