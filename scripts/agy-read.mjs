@@ -177,6 +177,10 @@ function updateBraceDelta(line) {
   return delta;
 }
 
+function rangeHint(start, end) {
+  return `可用 --mode range --range ${start}:${end} 续读`;
+}
+
 async function readOutline(realPath, lang, budget) {
   const items = [];
   let totalLines = 0;
@@ -189,7 +193,7 @@ async function readOutline(realPath, lang, budget) {
     const hit = matchOutlineLine(line, lang);
     if (!hit) continue;
     const entry = `${totalLines}: ${hit}`;
-    if (usedChars + entry.length + 1 <= budget) {
+    if (!truncated && usedChars + entry.length + 1 <= budget) {
       items.push(entry);
       usedChars += entry.length + 1;
     } else if (!truncated) {
@@ -210,7 +214,7 @@ async function readOutline(realPath, lang, budget) {
   }
   let text = items.join('\n');
   if (truncated) {
-    text += `\n... [已按预算 ${budget} 截断，可用 --mode range --range ${nextLine}:${totalLines} 续读]`;
+    text += `\n... [已按预算 ${budget} 截断，${rangeHint(nextLine, totalLines)}]`;
   }
   return { mode: 'outline', lang, total_lines: totalLines, items: items.length, truncated, text };
 }
@@ -257,7 +261,7 @@ async function readRange(realPath, startLine, endLine, budget) {
   if (truncated) {
     const endHint = Number.isFinite(reqEnd) ? reqEnd : '';
     const hint = partialLine ? `第 ${lastShown} 行过长，请增大 --budget 或按列查看`
-      : `可用 --mode range --range ${lastShown + 1}:${endHint} 续读`;
+      : rangeHint(lastShown + 1, endHint);
     text += `\n... [已按预算 ${budget} 截断，${hint}]`;
   }
   return {
@@ -303,6 +307,7 @@ async function readSymbol(realPath, lang, symbolName, budget) {
   let sawBrace = false;
   let closed = false;
   let degraded = false;
+  let partialLine = false;
   let baseIndent = 0;
   let mdLevel = 0;
   let used = 0;
@@ -338,6 +343,7 @@ async function readSymbol(realPath, lang, symbolName, budget) {
     lines.push(piece);
     used += piece.length + 1;
     if (piece.length < formatted.length) {
+      partialLine = true;
       degraded = true;
       truncated = true;
       rl2.close();
@@ -364,7 +370,8 @@ async function readSymbol(realPath, lang, symbolName, budget) {
   const end = start + Math.max(0, lines.length - 1);
   let text = lines.join('\n');
   if (degraded) {
-    text += `\n... [边界未完全闭合或超限(degraded)，可用 --mode range --range ${end + 1}:${end + 120} 续读]`;
+    const hint = partialLine ? `第 ${end} 行过长，请增大 --budget` : rangeHint(end + 1, end + 120);
+    text += `\n... [边界未完全闭合或超限(degraded)，${hint}]`;
   }
   return {
     mode: 'symbol',
@@ -429,7 +436,7 @@ async function readSearch(realPath, pattern, contextLines, budget) {
   if (!totalMatches) return { mode: 'search', pattern, total_matches: 0, shown_matches: 0, text: `未命中: ${pattern}` };
   const truncated = nextLine !== null;
   if (truncated) {
-    const hint = nextLine === lastShown ? '单行超长，请增大 --budget' : `可用 --mode range --range --range ${nextLine}:${lineNo} 续读`;
+    const hint = nextLine === lastShown ? '单行超长，请增大 --budget' : rangeHint(nextLine, lineNo);
     text += `\n... [已按预算 ${budget} 截断，总命中 ${totalMatches} 处，${hint}]`;
   }
   return { mode: 'search', pattern, total_matches: totalMatches, shown_ranges: shownRanges, total_ranges: totalRanges, truncated, text };

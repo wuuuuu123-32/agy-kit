@@ -153,12 +153,36 @@ test('搜索尊重零上下文、视图缓存和实际截断位置，续读指�
   assert.equal((await readSmartFile({ ...opts, budget: 1000 })).unchanged, false);
   assert.equal((await readSmartFile({ ...opts, mode: 'range', range: '7:2' })).error, 'invalid_range');
   const cli = path.resolve('scripts/agy-read.mjs');
+  const generated = first.text.match(/--mode range [^\n]+?(?= 续读)/)[0].split(' ');
+  const page = execFileSync(process.execPath, [cli, file, ...generated, '--state-dir', stateDir], {
+    cwd: workspace, windowsHide: true, encoding: 'utf8',
+  });
+  assert.ok(page.startsWith((end + 1) + ': hit repeated'));
   for (const args of [['--range', '2:2'], ['2:2']]) {
     const out = execFileSync(process.execPath, [cli, file, '--mode', 'range', ...args, '--state-dir', stateDir], {
       cwd: workspace, windowsHide: true, encoding: 'utf8',
     });
     assert.equal(out.trim(), '2: hit');
   }
+});
+
+test('大纲、范围与符号的实际续读参数不跳行，超长单行不误导', async t => {
+  const workspace = makeTmp(t), file = 'next.mjs', stateDir = path.join(workspace, 'state');
+  const opts = { workspace, file, stateDir, budget: 500 };
+  const lines = ['function start() {', ...Array.from({length: 100}, (_,i) => 'function more' + i + '() {}'), '}'];
+  fs.writeFileSync(path.join(workspace, file), lines.join('\n'));
+  for (const view of [{mode:'outline'}, {mode:'range',range:'1:102'}, {mode:'symbol',symbol:'start'}]) {
+    const r = await readSmartFile({...opts,...view});
+    const args = r.text.match(/--mode range [^\n]+?(?= 续读)/)[0].split(' ');
+    const pos = Number([...r.text.matchAll(/^(\d+): /gm)].at(-1)[1]);
+    const actual = execFileSync(process.execPath, [path.resolve('scripts/agy-read.mjs'), file, ...args, '--state-dir', stateDir],
+      {cwd:workspace,windowsHide:true,encoding:'utf8'});
+    assert.ok(actual.startsWith((pos+1) + ': ' + lines[pos]), view.mode);
+  }
+  fs.writeFileSync(path.join(workspace, file), 'function start() {' + ' '.repeat(750) + '}\n');
+  const long = await readSmartFile({...opts,mode:'symbol',symbol:'start'});
+  assert.match(long.text, /增大 --budget/);
+  assert.doesNotMatch(long.text, /--range 2:/);
 });
 
 test('非 Git 基线检测超出预览范围的等长尾部修改', async t => {
