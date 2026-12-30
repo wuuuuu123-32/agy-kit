@@ -118,7 +118,7 @@ test('最近请求成本包含准备和收尾，排除上一次会话内容',asy
 test('模拟 Win32 检查实际 PowerShell 分支，仅原窗口且无人接管才收回',{skip:process.platform!=='win32'},t=>{
   const home=mkdtempSync(join(tmpdir(),'relay-win-'));
   t.after(()=>rmSync(home,{recursive:true,force:true}));
-  const text=readFileSync(new URL('../gemlatch-web/relay-win-uia.ps1',import.meta.url),'utf8');
+  const text=readFileSync(new URL('../gemlatch-web/relay-win-uia.ps1',import.meta.url),'utf8').replace(/\r\n/g,'\n');
   const section=(start,end)=>{
     const a=text.indexOf(start),b=text.indexOf(end,a+1);
     assert.ok(a>=0&&b>a);
