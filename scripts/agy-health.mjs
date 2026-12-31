@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { buildInstallEvidenceSnapshot, getExpectedRelease, scanInstallDrift, readInstallManifestSafe } from './health/manifest.mjs';
 import { extractBatchAdoptionEventsDetailed } from './health/adoption.mjs';
 import { resolveWorkDbPath } from './work/db.mjs';
+import { isDefaultHome, scanJobStats, scopedHealthEnv } from './health/jobs.mjs';
 import { summarizeHealthAudit, formatPrettyReport } from './health/format.mjs';
 export { summarizeHealthAudit, formatPrettyReport };
 
@@ -151,7 +152,8 @@ function checkRuleFiles(geminiHome, workspace) {
     if (status === 'critical') maxStatus = 'critical';
     else if (status === 'warn' && maxStatus !== 'critical') maxStatus = 'warn';
     files.push({
-      path: full,
+      path: (rawPaths.slice(0,3).includes(raw) ? '<home>/' : '<workspace>/') +
+        (raw === rawPaths[2] ? 'config/' : '') + basename(full),
       bytes,
       kb: Number((bytes / 1024).toFixed(2)),
       status,
@@ -232,10 +234,10 @@ function checkSkillsMcpHooks(geminiHome) {
       if (existsSync(pHooks)) {
         const h = readJsonSafe(pHooks);
         if (h && typeof h === 'object') {
-          findWildcardHooksInObject(h, pHooks, wildcardHooks);
+          findWildcardHooksInObject(h, '<plugin>/hooks.json', wildcardHooks);
           for (const val of Object.values(h)) {
             if (val && typeof val === 'object' && !Array.isArray(val)) {
-              findWildcardHooksInObject(val, pHooks, wildcardHooks);
+              findWildcardHooksInObject(val, '<plugin>/hooks.json', wildcardHooks);
             }
           }
         }
@@ -247,10 +249,10 @@ function checkSkillsMcpHooks(geminiHome) {
   if (existsSync(globalHooks)) {
     const gh = readJsonSafe(globalHooks);
     if (gh && typeof gh === 'object') {
-      findWildcardHooksInObject(gh, globalHooks, wildcardHooks);
+      findWildcardHooksInObject(gh, '<home>/config/hooks.json', wildcardHooks);
       for (const val of Object.values(gh)) {
         if (val && typeof val === 'object' && !Array.isArray(val)) {
-          findWildcardHooksInObject(val, globalHooks, wildcardHooks);
+          findWildcardHooksInObject(val, '<home>/config/hooks.json', wildcardHooks);
         }
       }
     }
@@ -304,8 +306,8 @@ function checkLargeTaskLogs(geminiHome, thresholdMb = 5) {
         totalBytes += st.size;
         if (st.size > thresholdBytes) {
           largeLogs.push({
-            path: full,
-            file: basename(full),
+            path: '<tasks>/task-*.log',
+            file: 'task-*.log',
             conv_id: conv.name,
             bytes: st.size,
             mb: Number((st.size / (1024 * 1024)).toFixed(2)),
@@ -693,44 +695,6 @@ function scanRecentTranscriptUsage(geminiHome, cutoffMs, maxSessions = 40) {
   return { usage, active_sessions: activeSessions, scanned_files: targetFiles.length };
 }
 
-function scanGemlatchJobs(geminiHome, cutoffMs) {
-  const dirs = [
-    join(geminiHome, 'antigravity', 'plugin_data', 'gemlatch-jobs'),
-    join(geminiHome, 'config', 'skills', 'gemlatch-web', '.jobs'),
-  ];
-  let calls = 0;
-  let success = 0;
-  let fail = 0;
-  let syntheticExcluded = 0;
-  let lastTs = 0;
-  for (const dir of dirs) {
-    if (!existsSync(dir)) continue;
-    try {
-      for (const f of readdirSync(dir)) {
-        if (!/\.json$/i.test(f)) continue;
-        const p = join(dir, f);
-        let mtimeMs = 0;
-        try { mtimeMs = statSync(p).mtimeMs; } catch { continue; }
-        const obj = readJsonSafe(p);
-        if (!obj || typeof obj !== 'object') continue;
-        // 严禁把模拟/测试/dry_run 记录计入真实使用成功。
-        if (obj.status === 'dry_run' || obj.is_synthetic === true || obj.synthetic === true || obj.fixture === true || /^fixture/i.test(String(obj.job_id || ''))) {
-          syntheticExcluded += 1;
-          continue;
-        }
-        const ts = Date.parse(obj.updated_at || obj.created_at || '') || mtimeMs;
-        if (ts > lastTs) lastTs = ts;
-        if (ts >= cutoffMs) {
-          calls += 1;
-          if (obj.stage === 'verified' || obj.stage === 'content_approved' || obj.status === 'completed' || obj.ok === true) success += 1;
-          else if (obj.status === 'failed' || obj.ok === false) fail += 1;
-        }
-      }
-    } catch {}
-  }
-  return { calls, success: calls > 0 ? success : null, fail: calls > 0 ? fail : null, syntheticExcluded, lastTs };
-}
-
 function checkDesktopComplianceReadOnly(env = process.env) {
   const root = String(env.AGY_DESKTOP_ROOT || '').trim();
   const envConfigured = Boolean(root);
@@ -792,6 +756,7 @@ export function checkEffective({
 } = {}) {
   const absGeminiHome = resolve(geminiHome);
   const absWorkspace = resolve(workspace);
+  env = scopedHealthEnv(absGeminiHome,env);
   const resolvedRepo = repoRoot
     ? resolve(repoRoot)
     : (existsSync(join(absWorkspace, 'install.ps1')) && existsSync(join(absWorkspace, 'scripts', 'agy-health.mjs'))
@@ -816,7 +781,7 @@ export function checkEffective({
 
   const tgStates = scanTokenGuardStates(absGeminiHome, cutoffMs);
   const trScan = scanRecentTranscriptUsage(absGeminiHome, cutoffMs);
-  const jobScan = scanGemlatchJobs(absGeminiHome, cutoffMs);
+  const jobScan = scanJobStats(absGeminiHome, absWorkspace, cutoffMs, env);
   const installDrift = scanInstallDrift(configDir, resolvedRepo, manifestInfo);
   const desktopCompliance = checkDesktopComplianceReadOnly(env);
 
@@ -1137,8 +1102,8 @@ export function checkEffective({
     const l3 = l2 && registered && scriptOk;
     const l4 = l3 && manualVerifyOk('gemlatch_mcp_channel');
     const u = trScan.usage.gemlatch_mcp_channel;
-    const totalCalls = u.calls + jobScan.calls;
-    const lastTs = Math.max(u.lastTs, jobScan.lastTs);
+    const web = jobScan.stats.web;
+    const lastTs = Math.max(u.lastTs, jobScan.lastWeb);
     const gaps = [];
     if (cmp.mismatched.length) gaps.push(`副本与仓库哈希不一致: ${cmp.mismatched.join(', ')}`);
     if (missingRule) gaps.push('GEMINI.md 缺少 GemLatch 通道分流规则');
@@ -1152,14 +1117,14 @@ export function checkEffective({
       l2,
       l3,
       l4,
-      l5: totalCalls > 0,
+      l5: u.calls > 0 || web?.total > 0,
       hashMatch: cmp.hashMatch,
       missingRule,
-      recentCalls: totalCalls,
-      successCount: jobScan.success,
-      failCount: jobScan.fail,
+      recentCalls: u.calls,
+      successCount: web?.total ? web.completed : null,
+      failCount: web?.total ? web.failed : null,
       lastUsedAt: lastTs > 0 ? new Date(lastTs).toISOString() : null,
-      detail: `registered=${registered}, strict_ngrok=${strictNgrok}, jobs=${jobScan.calls}`,
+      detail: `registered=${registered}, strict_ngrok=${strictNgrok}, jobs=${web?.total ?? 'unknown'}`,
       gap: gaps.length ? gaps.join('；') : null,
       gapKind: (cmp.mismatched.length || (registered && !scriptOk)) ? 'needs_attention' : undefined,
     }));
@@ -1229,9 +1194,10 @@ export function checkEffective({
 
   return {
     window_days: windowDays,
-    repo_root: resolvedRepo || null,
+    repo_root: resolvedRepo ? '<repo>' : null,
     active_sessions_scanned: trScan.scanned_files,
     active_sessions_total: trScan.active_sessions,
+    job_stats: jobScan.stats,
     verify_record_exists: Boolean(verifyJson),
     install_drift: installDrift,
     desktop_compliance: desktopCompliance,
@@ -1252,6 +1218,7 @@ export function runHealthAudit({
 } = {}) {
   const absWorkspace = resolve(workspace);
   const absGeminiHome = resolve(geminiHome);
+  const scopedEnv = scopedHealthEnv(absGeminiHome, env);
 
   const versions = checkVersions({ skipVersion });
   const rules = checkRuleFiles(absGeminiHome, absWorkspace);
@@ -1270,8 +1237,8 @@ export function runHealthAudit({
     ok: true,
     read_only: true,
     overall_status: overallStatus,
-    workspace: absWorkspace,
-    gemini_home: absGeminiHome,
+    workspace: '<workspace>',
+    gemini_home: '<home>',
     versions,
     rules,
     ecosystem,
@@ -1287,10 +1254,11 @@ export function runHealthAudit({
       workspace: absWorkspace,
       repoRoot,
       days,
-      env,
+      env: scopedEnv,
     });
     const updatedMs = manifestInfo.manifest?.updatedAt ? Date.parse(manifestInfo.manifest.updatedAt) : 0;
-    const workDbCandidate = resolveWorkDbPath(env.AGY_WORK_DB || '', env);
+    const workDbCandidate = isDefaultHome(absGeminiHome) || scopedEnv.AGY_WORK_DB || scopedEnv.AGY_WORK_HOME || scopedEnv.LOCALAPPDATA
+      ? resolveWorkDbPath(scopedEnv.AGY_WORK_DB || '', scopedEnv) : null;
     const batchExtract = manifestInfo.manifest?.installId
       ? extractBatchAdoptionEventsDetailed(workDbCandidate, manifestInfo.manifest.installId, {
           updatedAt: Number.isFinite(updatedMs) ? Math.trunc(updatedMs) : 0,
@@ -1320,7 +1288,16 @@ export function runHealthAudit({
     if (result.effective.install_drift.manifest_exists && !result.effective.summary.bundle_ready &&
         result.overall_status === 'ok') result.overall_status = 'warn';
   }
+  // 现有本地基础检查仍可按会话定位；生效报告和 CLI 不输出目录名与会话编号。
+  if (effective) redactLocations(result);
   return result;
+}
+
+function redactLocations(report) {
+  const app = report.versions.app;
+  if (app.path) app.path = '<app>';
+  app.stale_processes = app.stale_processes.map(() => '<process>');
+  for (const log of report.task_logs.large_logs) log.conv_id = '<session>';
 }
 
 function parseArgs(argv) {
@@ -1397,6 +1374,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       if (opts.targetRoot || opts.workDb) throw new Error('--target-root 和 --work-db 仅用于 --explain-task。体检隔离安装请用 --gemini-home 指定 config 的父目录。');
       if (opts.short && opts.pretty) throw new Error('--short 和 --pretty 请只选一种。');
       const report = runHealthAudit(opts);
+      if (!opts.effective) redactLocations(report);
       if (opts.pretty) {
         process.stdout.write(formatPrettyReport(report) + '\n');
       } else {

@@ -8,6 +8,10 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { runHealthAudit } from '../scripts/agy-health.mjs';
+import { scanJobStats } from '../scripts/health/jobs.mjs';
+import { resolveDefaultJobsDir } from '../gemlatch-web/handoff.mjs';
+import { prepareDesktopRelayJob, collectDesktopRelayJob } from '../gemlatch-web/desktop-relay.mjs';
+import { summarizeHealthAudit, formatPrettyReport } from '../scripts/health/format.mjs';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +36,216 @@ function makeTmp(t, prefix = 'agy-v202-health-') {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 4 }));
   return dir;
 }
+
+test('桌面、网页和桥接任务独立统计，排除模拟、重复和未决，隔离目录不读取日用库', t => {
+  const home=makeTmp(t), now=Date.now(), local=path.join(home,'managed');
+  const gl=path.join(home,'config','skills','gemlatch-web');
+  const jobs=path.join(local,'jobs'), legacy=path.join(gl,'.jobs'), bridge=path.join(home,'bridge');
+  for(const dir of [jobs,legacy,bridge,path.join(gl,'scripts')])fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(gl,'scripts','config.json'), JSON.stringify({keyFile:path.join(local,'not-read')}));
+  const write=(dir,id,data,at=now-10)=>fs.writeFileSync(path.join(dir,id+'.json'),
+    JSON.stringify({job_id:id,updated_at:new Date(at).toISOString(),title:'PRIVATE_FIXTURE',...data}));
+  const d='dr_20261220_010000_000001', w='gl_20261220_010000_000001';
+  const meta={schema:'agy.desktop.job.v2',backend:'desktop',units:[{status:'verified'},{status:'verified'}]};
+  write(jobs,d,{...meta,status:'verified',duration_ms:1500});
+  write(legacy,d,{...meta,status:'awaiting_user'},now-50);
+  write(jobs,d.slice(0,-1)+'2',{...meta,status:'partial'});
+  write(jobs,w,{status:'completed',stage:'verified',duration_ms:700});
+  write(jobs,w.slice(0,-1)+'2',{status:'background_send_unknown'});
+  write(jobs,w.slice(0,-1)+'3',{status:'extract_failed'});
+  write(jobs,w.slice(0,-1)+'4',{status:'completed',is_synthetic:true});
+  write(jobs,w.slice(0,-1)+'5',{status:'completed'},now-10*86400000);
+  const f=path.join(bridge,'bridge.sqlite'), db=new DatabaseSync(f);
+  db.exec('CREATE TABLE jobs(state TEXT,started_at INTEGER,completed_at INTEGER,updated_at INTEGER,purpose TEXT,test_run_id TEXT)');
+  const ins=db.prepare('INSERT INTO jobs VALUES (?,?,?,?,?,?)');
+  ins.run('completed',now-1000,now-100,now-20,'review',null);
+  ins.run('completed',now-2000,now-300,now-10,'production','fixture');
+  ins.run('running',now-1000,null,now-20,'independent',null);
+  db.close();
+  const original=sha256(f);
+  const audit=runHealthAudit({geminiHome:home,workspace:home,effective:true,skipVersion:true,
+    env:{AGY_CODEX_BRIDGE_DIR:bridge,AGY_WORK_DB:path.join(home,'absent.sqlite')}});
+  const {desktop,web,codex,duplicates}=audit.effective.job_stats;
+  assert.equal(duplicates,1);
+  assert.equal(audit.effective.summary.synthetic_jobs_excluded,1);
+  assert.deepEqual([desktop.total,desktop.completed,desktop.units,desktop.uncertain,desktop.p50Ms],[2,1,4,1,1500]);
+  assert.deepEqual([web.total,web.completed,web.failed,web.uncertain],[3,1,1,1]);
+  assert.deepEqual([codex.total,codex.pending,codex.completed,codex.p50Ms],[2,1,1,900]);
+  assert.equal(sha256(f),original);
+  assert.deepEqual(fs.readdirSync(bridge),['bridge.sqlite']);
+  assert.equal(scanJobStats(home,home,now-10000).stats.codex,null);
+  assert.equal(audit.effective.modules.find(m=>m.id==='gemlatch_mcp_channel').recent_calls,0);
+  assert.deepEqual(summarizeHealthAudit(audit).jobs,audit.effective.job_stats);
+  assert.match(formatPrettyReport(audit),/桌面接力作业/);
+  assert.doesNotMatch(JSON.stringify(audit.effective.job_stats),/PRIVATE_FIXTURE|dr_2026|gl_2026|not-read/);
+});
+
+test('P1-5 桌面单首次验收保留建单至验收耗时，重复收取不改写，旧记录不补零', t => {
+  const home=makeTmp(t);
+  const [jobsDir,workdir,desktopRoot]=['jobs','work','agy-desktop-health01'].map(d=>path.join(home,d));
+  for(const dir of [jobsDir,workdir,desktopRoot]) fs.mkdirSync(dir);
+  const prepared=prepareDesktopRelayJob({jobsDir,workdir,desktopRoot,keepRelay:true,
+    units:[{id:'doc',format:'md',out_file:'result.md',prompt:'offline fixture'}]});
+  const file=path.join(jobsDir,prepared.job_id+'.json');
+  const meta=()=>JSON.parse(fs.readFileSync(file,'utf8'));
+  const unit=path.join(prepared.relay_dir,'units','doc');
+  const token=fs.readFileSync(path.join(unit,'request.txt'),'utf8').match(/"token"\s*:\s*"([^"]+)"/)[1];
+  fs.writeFileSync(path.join(unit,'output','result.md'),'# Verified\n\nOffline document.');
+  fs.writeFileSync(path.join(unit,'output','DONE.json'),JSON.stringify({
+    schema:'agy.desktop.done.v2',job_id:prepared.job_id,unit_id:'doc',attempt:1,token,status:'ok',artifact:'result.md',
+  }));
+  const started=Date.parse(meta().created_at);
+  let now=started+8100;
+  t.mock.method(Date,'now',()=>now);
+  const collect=()=>collectDesktopRelayJob(prepared.job_id,jobsDir,{stableWindowMs:15});
+  const stats=()=>scanJobStats(home,home,started-1,{AGY_JOBS_DIR:jobsDir},now).stats.desktop;
+  assert.equal(collect().verified_units,1);
+  assert.equal(meta().duration_ms,8100);
+  now+=12345;
+  assert.equal(collect().verified_units,1);
+  assert.equal(stats().p50Ms,8100);
+  const old=meta();
+  delete old.duration_ms;
+  fs.writeFileSync(file,JSON.stringify(old));
+  assert.equal(collect().verified_units,1);
+  assert.equal(stats().completed,1);
+  assert.equal(stats().p50Ms,null);
+  assert.equal(meta().duration_ms,undefined);
+});
+
+test('P1-5 自定义根拒绝外部工作区、环境副本、越界配置和目录链接', t => {
+  const home=makeTmp(t), outside=makeTmp(t), now=Date.now();
+  const id='gl_20261220_010000_000010';
+  const cfg=path.join(home,'config','skills','gemlatch-web','scripts','config.json');
+  const outsideCfg=path.join(outside,'alternate.json');
+  const write=(file,data)=>{
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    fs.writeFileSync(file,JSON.stringify(data));
+  };
+  const jobs=path.join(outside,'jobs');
+  for(const dir of [jobs,path.join(outside,'.gemini-handoff','_jobs')]) {
+    write(path.join(dir,id+'.json'),{job_id:id,status:'completed',updated_at:new Date(now).toISOString()});
+  }
+  const redirect={keyFile:path.join(outside,'never-open-this')};
+  write(cfg,redirect);
+  write(outsideCfg,redirect);
+  const db=new DatabaseSync(path.join(outside,'bridge.sqlite'));
+  db.exec('CREATE TABLE jobs(state TEXT,started_at INTEGER,completed_at INTEGER,updated_at INTEGER,purpose TEXT,test_run_id TEXT)');
+  db.close();
+  const env={...process.env,AGY_GEMLATCH_CONFIG:outsideCfg,AGY_JOBS_DIR:jobs,
+    AGY_CODEX_BRIDGE_DIR:outside,AGY_WORK_DB:path.join(outside,'bridge.sqlite')};
+  const read=fs.readFileSync;
+  const observed=[];
+  t.mock.method(fs,'readFileSync',(file,...args)=>{
+    if(typeof file==='string' && file.startsWith(outside)) observed.push(path.extname(file));
+    return read(file,...args);
+  });
+  for(const overrides of [env,{}, {AGY_JOBS_DIR:jobs}, {AGY_GEMLATCH_CONFIG:cfg}]) {
+    const {stats}=scanJobStats(home,outside,now-1000,overrides,now);
+    assert.equal(stats.web?.total ?? 0,0);
+    assert.equal(stats.codex,null);
+  }
+  const linked=path.join(home,'linked');
+  fs.symlinkSync(outside,linked,'junction');
+  const stats=scanJobStats(home,home,now-1000,{AGY_JOBS_DIR:path.join(linked,'jobs'),AGY_CODEX_BRIDGE_DIR:linked},now).stats;
+  assert.equal(stats.web?.total ?? 0,0);
+  assert.equal(stats.codex,null);
+  assert.deepEqual(observed,[]);
+});
+
+test('P1-5 默认目录与接力一致，显式目录独立，重复冲突和不可信时间不算成功', t => {
+  const home=makeTmp(t), now=Date.now(), at=new Date(now).toISOString();
+  const cfg=path.join(home,'custom.json'), legacy=path.join(home,'config','skills','gemlatch-web','.jobs');
+  const custom=path.join(home,'explicit');
+  const fallback=resolveDefaultJobsDir(cfg,home);
+  const write=(dir,n,patch={})=>{
+    fs.mkdirSync(dir,{recursive:true});
+    const id='gl_20261220_010000_'+String(n).padStart(6,'0');
+    fs.writeFileSync(path.join(dir,id+'.json'),JSON.stringify({job_id:id,status:'completed',updated_at:at,...patch}));
+  };
+  const summary=env=>scanJobStats(home,home,now-10000,env,now);
+  write(fallback,1);
+  assert.equal(summary({}).stats.web.total,1);
+  fs.writeFileSync(cfg,JSON.stringify({keyFile:path.join(home,'active','never-read')}));
+  const jobs=resolveDefaultJobsDir(cfg,home);
+  write(jobs,2,{duration_ms:300});
+  write(jobs,3,{duration_ms:700});
+  write(jobs,4,{duration_ms:-3});
+  write(jobs,5,{updated_at:new Date(now+10000).toISOString()});
+  write(jobs,6,{updated_at:'invalid'});
+  write(jobs,7,{status:'send_unknown',stage:'verified'});
+  write(jobs,8,{dry_run:true});
+  write(jobs,9,{created_at:new Date(now+60000).toISOString()});
+  write(jobs,10,{updated_at:null});
+  write(legacy,2,{status:'failed',updated_at:new Date(now-500).toISOString()});
+  write(legacy,11,{status:'failed'});
+  write(jobs,11);
+  write(custom,12,{status:'prepared'});
+  const explicit=summary({AGY_JOBS_DIR:custom,AGY_GEMLATCH_CONFIG:cfg}).stats.web;
+  assert.deepEqual([explicit.total,explicit.pending,explicit.p50Ms],[1,1,null]);
+  const {stats,syntheticExcluded}=summary({AGY_GEMLATCH_CONFIG:cfg});
+  const w=stats.web;
+  assert.deepEqual([w.total,w.completed,w.uncertain,w.failed,w.completedPct],[5,3,2,0,60]);
+  assert.deepEqual([w.p50Ms,w.durationSamples],[500,2]);
+  assert.deepEqual([stats.duplicates,stats.skipped,syntheticExcluded],[2,4,1]);
+});
+
+test('P1-5 只读桥接排除异常耗时，旧表和切换中的库不可用，不创建旁文件', t => {
+  const home=makeTmp(t), now=Date.now(), file=path.join(home,'bridge.sqlite');
+  const scan=()=>scanJobStats(home,home,now-10000,{AGY_CODEX_BRIDGE_DIR:home},now).stats.codex;
+  assert.equal(scan(),null);
+  assert.deepEqual(fs.readdirSync(home),[]);
+  const db=new DatabaseSync(file);
+  db.exec('CREATE TABLE jobs(state TEXT,started_at INTEGER,completed_at INTEGER,updated_at INTEGER,purpose TEXT,test_run_id TEXT)');
+  const add=db.prepare('INSERT INTO jobs VALUES (?,?,?,?,?,?)');
+  for(const [start,end] of [[now-1000,now-100],[null,now-50],[now-20,now-100],[now-200,now+500]]) {
+    add.run('completed',start,end,now,'production',null);
+  }
+  for(const state of ['failed','interrupted','uncertain','running'])add.run(state,now-10,null,now,'review',null);
+  add.run('completed',now-500,now-10,now,'e2e',null);
+  db.close();
+  const before=sha256(file);
+  const b=scan();
+  assert.deepEqual([b.total,b.completed,b.pending,b.failed,b.uncertain,b.durationSamples,b.p50Ms],[8,4,1,1,2,1,900]);
+  assert.equal(sha256(file),before);
+  assert.deepEqual(fs.readdirSync(home),['bridge.sqlite']);
+  fs.writeFileSync(file+'-wal','');
+  assert.equal(scan(),null);
+  assert.equal(fs.existsSync(file+'-shm'),false);
+  fs.unlinkSync(file+'-wal');
+  const legacy=new DatabaseSync(file);
+  legacy.exec('DROP TABLE jobs; CREATE TABLE jobs(state TEXT)');
+  legacy.close();
+  assert.equal(scan(),null);
+});
+
+test('P1-5 体检 CLI 三种输出不含目录、作业编号或正文，必装清单只登记一次',t=>{
+  const required=JSON.parse(fs.readFileSync(path.join(REPO_ROOT,'scripts/core/required-files.json'),'utf8'));
+  assert.equal(required.core.filter(x=>x==='scripts/health/jobs.mjs').length,1);
+  const home=makeTmp(t,'private-health-probe-'), id='gl_20261220_010000_000001';
+  const dir=path.join(home,'.gemini-handoff','_jobs');
+  fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(dir,id+'.json'),JSON.stringify({job_id:id,status:'completed',
+    updated_at:new Date().toISOString(),prompt:'PRIVATE_BODY',title:'PRIVATE_TITLE'}));
+  fs.writeFileSync(path.join(home,'GEMINI.md'),'PRIVATE_RULE_BODY');
+  const logs=path.join(home,'antigravity','brain','PRIVATE_SESSION','.system_generated','tasks');
+  fs.mkdirSync(logs,{recursive:true});
+  fs.writeFileSync(path.join(logs,'task-PRIVATE_1.log'),Buffer.alloc(120000,0x61));
+  const before=fs.readdirSync(home,{recursive:true}).sort();
+  for(const args of [[],['--short'],['--pretty']]){
+    const result=spawnSync(process.execPath,['--no-warnings',HEALTH_CLI,'--skip-version','--effective',
+      '--gemini-home',home,'--workspace',home,'--log-mb','0.1',...args],{encoding:'utf8',windowsHide:true,timeout:10000});
+    assert.equal(result.status,0);
+    const output=result.stdout+result.stderr;
+    assert.ok(!/private-health-probe-|PRIVATE_|gl_20261220|[a-z]:[\\/]/i.test(output),'报告泄露了路径或正文');
+    if(args.includes('--pretty'))assert.match(output,/网页作业.*100%/);
+    else {
+      const rep=JSON.parse(result.stdout);
+      assert.equal((rep.jobs||rep.effective.job_stats).web.completed,1);
+    }
+  }
+  assert.deepEqual(fs.readdirSync(home,{recursive:true}).sort(),before);
+});
 
 function sha256(file) {
   return createHash('sha256').update(fs.readFileSync(file)).digest('hex');

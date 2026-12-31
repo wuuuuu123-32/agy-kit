@@ -11,6 +11,7 @@ const CHECKED_DOCS = [
   'AGENTS.md',
   'skills/agy-workflow/SKILL.md',
   'skills/autonomous-verify-loop/SKILL.md',
+  'plugins/tandem-codex/skills/tandem/SKILL.md',
   ...fs.readdirSync(path.join(REPO_ROOT, 'docs'), { recursive: true })
     .filter(name => name.endsWith('.md')).map(name => path.join('docs', name)),
 ];

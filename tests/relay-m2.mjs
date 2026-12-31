@@ -104,7 +104,7 @@ test('M2-02) 增量哈希 / 批次字节上限 / 异步 Office 校验超时不�
     assert.equal(rOver.failed, 1);
     assert.equal(rOver.marks[0].reason, 'batch_size_exceeded');
 
-    // 先推进 u01 通过（避免每轮 checked===0 被 u01 占走名额）
+    // 先推进 u01 通过，再单独模拟 Office 超时。
     const r1Done = scan(loc, { round, marks: r2.marks }, 14000);
     assert.equal(r1Done.marks[0].kind, 'ok');
 
@@ -127,6 +127,74 @@ test('M2-02) 增量哈希 / 批次字节上限 / 异步 Office 校验超时不�
   } finally {
     rmSync(env.base, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
   }
+});
+
+test('12 份同时就绪的 Markdown 每轮最多四份，稳定期不提前，监控不回写', async t => {
+  const env=makeEnv();
+  t.after(()=>rmSync(env.base,{recursive:true,force:true,maxRetries:5}));
+  const units=Array.from({length:12},(_,i)=>({id:'u'+i,format:'md',prompt:'offline '+i,out_file:i+'.md'}));
+  const p=prepareDesktopRelayJob({workdir:env.work,jobsDir:env.jobs,desktopRoot:env.root,units});
+  const loc=locations(p.job_id,env.jobs,env.root);
+  const state={round:load(loc).round};
+  for(const u of units){
+    const out=join(p.relay_dir,'units',u.id,'output');
+    writeFileSync(join(out,'result.md'),'# Test\n\nA stable result.');
+    writeFileSync(join(out,'DONE.json'),JSON.stringify({job_id:p.job_id,unit_id:u.id,
+      token:tokenOf(p.relay_dir,u.id),status:'ok',artifact:'result.md',attempt:1}));
+  }
+  for(const [ms,count] of [[0,0],[2999,0],[3000,4],[4000,8],[5000,12]]){
+    const r=await scanAsync(loc,state,10000+ms);
+    assert.equal(r.ok,count);
+    state.marks=r.marks;
+  }
+  assert.ok(units.every(u=>!existsSync(join(env.work,u.out_file))));
+  writeFileSync(join(p.relay_dir,'units','u0','output','result.md'),'# Test\n\nA newer result.');
+  const changed=await scanAsync(loc,state,16100,{forceHash:true});
+  assert.equal(changed.ok,11);
+  assert.equal(changed.changed,true);
+  assert.equal(changed.writing,true);
+});
+
+test('混合扫描每轮只启动一次 Office，正文在异步校验中等长改写后必须重新稳定', async t => {
+  const env=makeEnv();
+  t.after(()=>rmSync(env.base,{recursive:true,force:true,maxRetries:5}));
+  const units=['docx','xlsx','md','md','md','md'].map((format,i)=>({
+    id:'u'+i,format,prompt:'test '+i,out_file:i+'.'+format,
+  }));
+  const p=prepareDesktopRelayJob({workdir:env.work,jobsDir:env.jobs,desktopRoot:env.root,units,keepRelay:true});
+  const loc=locations(p.job_id,env.jobs,env.root);
+  const state={round:load(loc).round};
+  for(const u of units){
+    const out=join(p.relay_dir,'units',u.id,'output'), artifact='result.'+u.format;
+    writeFileSync(join(out,artifact),'# Stable data A');
+    writeFileSync(join(out,'DONE.json'),JSON.stringify({job_id:p.job_id,unit_id:u.id,
+      token:tokenOf(p.relay_dir,u.id),status:'ok',artifact,attempt:1}));
+  }
+  let calls=0;
+  const officeRunner=async file=>{
+    calls++;
+    if(calls===1)writeFileSync(file,'# Stable data B');
+    return {ok:true,chars:100,rows:10};
+  };
+  const poll=async at=>{
+    const r=await scanAsync(loc,state,at,{officeRunner});
+    state.marks=r.marks;
+    return r;
+  };
+  await poll(10000);
+  const first=await poll(15000);
+  assert.equal(calls,1);
+  assert.equal(first.ok,4);
+  assert.equal(first.changed,true);
+  assert.equal(first.marks[0].since,15000);
+  assert.equal(first.marks[0].kind,'writing');
+  assert.equal((await poll(16000)).ok,5);
+  assert.equal(state.marks[0].since,16000,'新版本从重新首采时刻计时');
+  assert.equal((await poll(20999)).ok,5);
+  assert.equal(calls,2);
+  assert.equal((await poll(21000)).ok,6);
+  assert.equal(calls,3);
+  assert.ok(units.every(u=>!existsSync(join(env.work,u.out_file))));
 });
 
 test('M2-03) outbox 持久化去重事件队列（仅关键状态入队，无正文，正常等待零入队）', () => {

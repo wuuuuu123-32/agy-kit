@@ -5,6 +5,7 @@ import os from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
+import { syncBuiltinESMExports } from 'node:module';
 
 import {
   scope as hostScope,
@@ -24,6 +25,50 @@ const ACCT = 'c'.repeat(64);
 const BINDING = 'b'.repeat(64);
 const CONV_HASH = '1'.repeat(64);
 const ACCT_UI_HASH = '2'.repeat(64);
+
+// 仅用于本文件串行模拟场景，宿主进程和文件操作另有真实时间覆盖。
+async function runWithVirtualClock(t, scenario) {
+  const clock = t.mock.timers;
+  clock.enable({apis:['Date','setTimeout'], now:Date.now()});
+  try {
+    syncBuiltinESMExports(); // 同步 node:timers/promises 具名导入
+    let done = false;
+    const run = Promise.resolve().then(() => scenario(t));
+    run.then(() => {done = true;}, () => {done = true;});
+    for (let ticks = 0; !done; ticks++) {
+      await new Promise(resolve => setImmediate(resolve));
+      if (done) break;
+      assert.ok(ticks < 3600, '模拟时间超过 360 秒，检查异步等待和退出条件');
+      clock.tick(100);
+    }
+    return await run;
+  } finally {
+    clock.reset();
+    syncBuiltinESMExports();
+  }
+}
+
+function virtualTest(name, scenario) {
+  test(name, t => runWithVirtualClock(t, scenario));
+}
+
+for (const mode of ['完成','抛错','超时']) {
+  test('模拟时钟还原 Date、全局定时器和具名导入：' + mode, async t => {
+    const original = {Date, setTimeout, delay};
+    const run = runWithVirtualClock(t, async () => {
+      const start = Date.now();
+      await delay(200);
+      assert.equal(Date.now() - start, 200);
+      if (mode === '抛错') throw Error('scenario_failure');
+      if (mode === '超时') await delay(360000);
+    });
+    if (mode === '完成') await run;
+    else await assert.rejects(run, mode === '抛错' ? /scenario_failure/ : /模拟时间超过 360 秒/);
+    assert.equal(Date, original.Date);
+    assert.equal(setTimeout, original.setTimeout);
+    assert.equal(delay, original.delay);
+  });
+}
 
 function makeEnv(t) {
   const dir = fs.mkdtempSync(join(os.tmpdir(), 'relay-cont-'));
@@ -124,7 +169,7 @@ function makeUnits(count) {
   }));
 }
 
-test('断联续跑-01) 任意进度（1/4 缺 3 份）+ 用户正在操作（userIdle=false）-> 照常续发 1 次并收齐回写', async (t) => {
+virtualTest('断联续跑-01) 任意进度（1/4 缺 3 份）+ 用户正在操作（userIdle=false）-> 照常续发 1 次并收齐回写', async (t) => {
   const { jobs, root, work, sc, writeUnitOutput, sessionMeta } = makeEnv(t);
   let sentCount = 0;
   let probeCall = 0;
@@ -194,7 +239,7 @@ test('断联续跑-01) 任意进度（1/4 缺 3 份）+ 用户正在操作（use
   }
 });
 
-test('断联续跑-02) 多轮续跑与无进展止损：有进展允许连续续跑，零进展立刻停手防死循环', async (t) => {
+virtualTest('断联续跑-02) 多轮续跑与无进展止损：有进展允许连续续跑，零进展立刻停手防死循环', async (t) => {
   const { jobs, root, sc, writeUnitOutput, sessionMeta } = makeEnv(t);
   let sentCount = 0;
   let probeCall = 0;
@@ -283,7 +328,7 @@ test('断联续跑-02) 多轮续跑与无进展止损：有进展允许连续续
   }
 });
 
-test('断联续跑-03) 早期 0/4 断联也能自动续跑', async (t) => {
+virtualTest('断联续跑-03) 早期 0/4 断联也能自动续跑', async (t) => {
   const { jobs, root, sc, sessionMeta } = makeEnv(t);
   let sentCount = 0;
   let probeCall = 0;
@@ -330,7 +375,7 @@ test('断联续跑-03) 早期 0/4 断联也能自动续跑', async (t) => {
   }
 });
 
-test('断联续跑-04) 静默停滞（无报错条 explicitDisconnect=false，仅 silentStall=true + domTextDigest 稳定）也能续跑', async (t) => {
+virtualTest('断联续跑-04) 静默停滞（无报错条 explicitDisconnect=false，仅 silentStall=true + domTextDigest 稳定）也能续跑', async (t) => {
   const { jobs, root, sc, sessionMeta } = makeEnv(t);
   let sentCount = 0;
   let probeCall = 0;
@@ -380,7 +425,7 @@ test('断联续跑-04) 静默停滞（无报错条 explicitDisconnect=false，�
   }
 });
 
-test('断联续跑-05) 核心安全底线负向矩阵：草稿非空 / 会话漂移 / 账号漂移 / 新消息 / 免打扰 均 0 发送', async (t) => {
+virtualTest('断联续跑-05) 核心安全底线负向矩阵：草稿非空 / 会话漂移 / 账号漂移 / 新消息 / 免打扰 均 0 发送', async (t) => {
   const cases = [
     ['draft_non_empty', { draftEmpty: false }, { quietOn: false, noFocus: false, noPopup: false, autoAllowed: true }],
     ['conv_drift', { sameConversation: false }, { quietOn: false, noFocus: false, noPopup: false, autoAllowed: true }],
@@ -432,7 +477,7 @@ test('断联续跑-05) 核心安全底线负向矩阵：草稿非空 / 会话漂
   }
 });
 
-test('断联续跑-06) 发送结果不明永久冻结 send_unknown，绝不重发', async (t) => {
+virtualTest('断联续跑-06) 发送结果不明永久冻结 send_unknown，绝不重发', async (t) => {
   const { jobs, root, sc, writeUnitOutput, sessionMeta } = makeEnv(t);
   let sentCount = 0;
   let probeCall = 0;
@@ -479,7 +524,7 @@ test('断联续跑-06) 发送结果不明永久冻结 send_unknown，绝不重�
   }
 });
 
-test('后台等待不会因生成中、最小化或单份缺标题中断，迟到的结果照常接收', async (t) => {
+virtualTest('后台等待不会因生成中、最小化或单份缺标题中断，迟到的结果照常接收', async (t) => {
   const { jobs, root, sc, sessionMeta, writeUnitOutput }=makeEnv(t);
   const ac=new AbortController();
   let sends=0;
@@ -510,7 +555,7 @@ test('后台等待不会因生成中、最小化或单份缺标题中断，迟�
   } finally {ac.abort();await serving;}
 });
 
-test('续发复查期间结果到达，不发送、不误报未知，继续验收',async t=>{
+virtualTest('续发复查期间结果到达，不发送、不误报未知，继续验收',async t=>{
   const {jobs,root,sc,sessionMeta,writeUnitOutput}=makeEnv(t);
   const ac=new AbortController();
   let sent=0,probes=0,checked=false;

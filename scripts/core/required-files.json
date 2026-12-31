@@ -38,6 +38,7 @@
     "scripts/core/required-files.json",
     "scripts/health/adoption.mjs",
     "scripts/health/format.mjs",
+    "scripts/health/jobs.mjs",
     "scripts/health/manifest.mjs",
     "scripts/work/scope.mjs",
     "scripts/work/index-query.mjs",

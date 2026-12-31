@@ -91,6 +91,54 @@ test('E: CLI --help 无副作用、未知参数退出 2、--fast-dual 默认只�
   assert.equal(JSON.parse(rel.stdout).mode, 'full');
 });
 
+test('桥接入口、模拟服务、夹具和技能单独修改时都有对应检查', () => {
+  const checks = ['tests/codex-bridge.mjs','tests/codex-origin-review.mjs','tests/v2-links.mjs'];
+  for (const source of [
+    'plugins/tandem-codex/scripts/mcp-server.mjs',
+    'plugins/tandem-codex/scripts/bridge/review-queue.mjs',
+    'plugins/tandem-codex/scripts/bridge/tools.mjs',
+    'plugins/tandem-codex/skills/tandem/SKILL.md',
+    'tests/codex-bridge-fake-server.mjs',
+    'tests/codex-bridge-acceptance.fixture.json',
+  ]) {
+    assert.deepEqual(plan([source]).commands, [['node','--test',...checks]], source);
+  }
+  for (const source of ['skills/agy-workflow/SKILL.md','skills/autonomous-verify-loop/SKILL.md']) {
+    assert.ok(plan([source]).commands.flat().includes('tests/v2-links.mjs'),source);
+  }
+  assert.ok(plan(['skills/autonomous-verify-loop/SKILL.md']).commands.flat().includes('tests/quality-gate.mjs'));
+});
+
+test('精读基准仅使用固定命令，未知路径、共享模块与发布计划保留双端全量', () => {
+  const bench='tests/agy-read-bench.mjs';
+  const paths=[bench,bench.replaceAll('/','\\')];
+  assert.deepEqual(plan(paths).commands,[['node',bench]]);
+  const expected=plan([],true).commands;
+  for (const file of ['tests/other-bench.mjs','scripts/core/digest.mjs','plugins/mcp-frames.mjs',
+    'gemlatch-web/extract-core.mjs','plugins/tandem-codex/scripts/bridge/unknown.mjs']) {
+    assert.deepEqual(plan([...paths,file]).commands,expected,file);
+  }
+  assert.deepEqual(plan(paths,true).commands,expected);
+  assert.deepEqual(plan(paths,true,{fastDual:true}).commands,expected);
+});
+
+test('桥接、接力、统计与基准各命中实际入口，开发去重且发布完整', () => {
+  const paths = [
+    'plugins/tandem-codex/scripts/bridge/review-queue.mjs','tests/codex-origin-review.mjs',
+    'plugins/tandem-codex/skills/tandem/SKILL.md','tests/agy-read-bench.mjs',
+    'scripts/health/jobs.mjs','gemlatch-web/relay-host.mjs','tests/relay-m2.mjs',
+  ];
+  const result = plan(paths);
+  assert.equal(result.mode,'focused');
+  for (const name of ['codex-bridge','codex-origin-review','relay-continue','relay-host','relay-m2',
+    'v194-desktop-relay','v202-health','v192-reliability-and-recovery','agy-read-bench']) {
+    assert.equal(result.commands.flat().filter(x=>x==='tests/'+name+'.mjs').length,1,name);
+  }
+  assert.equal(plan([...paths,'plugins/tandem-codex/scripts/bridge/future.mjs']).mode,'full');
+  assert.equal(plan([...paths,'gemlatch-web/extract-core.mjs']).mode,'full');
+  assert.deepEqual(plan(paths,true,{fastDual:true}),plan([],true));
+});
+
 test('Helium 入口按依赖选测，模板含同步与生效检查，发布仍跑双端', () => {
   for (const [source, required] of [
     ['scripts/work/memory-candidates.mjs', 'tests/memory-and-quota.mjs'],

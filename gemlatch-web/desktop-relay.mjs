@@ -765,18 +765,25 @@ function defaultVerifyOffice(filePath, { requiredSections = [], requiredSheets =
   }
 }
 
-function sampleFileStability(filePath, { samples = 2, windowMs = 3000 } = {}) {
+function sampleArtifact(filePath, keepBuffer) {
+  const st = assertPlainPath(filePath);
+  if (!st.isFile() || st.nlink !== 1 || !st.size) return null;
+  const buf = readFileSync(filePath);
+  return {size:buf.length, mtimeMs:st.mtimeMs, sha256:sha256(buf),
+    sampledAt:performance.now(), ...(keepBuffer ? {buf} : {})};
+}
+
+function sampleFileStability(filePath, { samples = 2, windowMs = 3000 } = {}, first = null) {
   const count = Math.max(2, Number(samples) || 2);
   const gapMs = Math.max(10, Math.floor((Number(windowMs) || 3000) / (count - 1)));
-  let prev = null;
-  for (let i = 0; i < count; i++) {
-    if (i > 0) sleepSyncMs(gapMs);
-    const st = assertPlainPath(filePath);
-    if (!st.isFile() || st.nlink !== 1 || st.size === 0) {
+  let prev = first;
+  for (let i = first ? 1 : 0; i < count; i++) {
+    // 按每份首采结束时间补足窗口。只保存摘要，整批不驻留正文。
+    if (prev) sleepSyncMs(Math.ceil(prev.sampledAt + gapMs - performance.now()));
+    const cur = sampleArtifact(filePath, i + 1 >= count);
+    if (!cur) {
       return { stable: false, reason: 'artifact_empty_or_invalid' };
     }
-    const buf = readFileSync(filePath);
-    const cur = { size: buf.length, mtimeMs: Math.round(st.mtimeMs), sha256: sha256(buf), buf };
     if (prev && (prev.size !== cur.size || prev.mtimeMs !== cur.mtimeMs || prev.sha256 !== cur.sha256)) {
       return { stable: false, reason: 'artifact_still_changing' };
     }
@@ -785,12 +792,7 @@ function sampleFileStability(filePath, { samples = 2, windowMs = 3000 } = {}) {
   return { stable: true, ...prev };
 }
 
-export function verifyAndPromoteUnit(jobMeta, unit, {
-  jobsDir = '',
-  stableWindowMs = null,
-  stabilitySamples = 2,
-  verifyOfficeRunner = null,
-} = {}) {
+function checkUnitReceipt(jobMeta, unit) {
   const unitDir = join(jobMeta.relay_dir, 'units', unit.unit_id);
   const outDir = join(unitDir, 'output');
   const donePath = join(outDir, 'DONE.json');
@@ -830,6 +832,41 @@ export function verifyAndPromoteUnit(jobMeta, unit, {
   if (!existsSync(artifactPath)) {
     return { ready: false, status: 'observing', reason: 'artifact_missing' };
   }
+  return {artifactPath, donePath, receiptDigest:sha256(JSON.stringify(receipt))};
+}
+
+// 首采结果仅在本次收取锁内有效，不能由外部调用者传入或跨轮次复用。
+function startBatchSamples(meta) {
+  const first = new Map();
+  const pending = meta.units.filter(u => u.status !== 'verified');
+  if (pending.length < 2 || !existsSync(meta.relay_dir)) return first;
+  for (const unit of pending) {
+    const receipt = checkUnitReceipt(meta, unit);
+    if (!receipt.artifactPath) continue;
+    try {
+      const sample = sampleArtifact(receipt.artifactPath, false);
+      if (sample) first.set(unit, {...sample, receiptDigest:receipt.receiptDigest});
+    } catch { /* 后续使用原有完整单件校验，保留逐件错误语义。 */ }
+  }
+  return first;
+}
+
+export function verifyAndPromoteUnit(jobMeta, unit, options = {}) {
+  return verifyUnit(jobMeta, unit, options, null);
+}
+
+function verifyUnit(jobMeta, unit, {
+  jobsDir = '',
+  stableWindowMs = null,
+  stabilitySamples = 2,
+  verifyOfficeRunner = null,
+}, first) {
+  const receipt = checkUnitReceipt(jobMeta, unit);
+  if (!receipt.artifactPath) return receipt;
+  const {artifactPath, donePath, receiptDigest} = receipt;
+  if (first && first.receiptDigest !== receiptDigest) {
+    return {ready:false, status:'observing', reason:'receipt_changed'};
+  }
 
   const effWindowMs = stableWindowMs !== null
     ? Math.max(10, Number(stableWindowMs))
@@ -837,7 +874,7 @@ export function verifyAndPromoteUnit(jobMeta, unit, {
 
   let stab;
   try {
-    stab = sampleFileStability(artifactPath, { samples: stabilitySamples, windowMs: effWindowMs });
+    stab = sampleFileStability(artifactPath, { samples: stabilitySamples, windowMs: effWindowMs }, first);
   } catch {
     return { ready: false, status: 'needs_review', reason: 'artifact_stat_failed' };
   }
@@ -894,6 +931,14 @@ export function verifyAndPromoteUnit(jobMeta, unit, {
     }
   }
 
+  // 采样或 Office 验收期间，回执也可能被替换。
+  try {
+    if (sha256(JSON.stringify(readJsonFile(donePath, 16 * 1024))) !== receiptDigest) {
+      return {ready:false, status:'observing', reason:'receipt_changed'};
+    }
+  } catch {
+    return {ready:false, status:'observing', reason:'receipt_changed'};
+  }
   // 若指定了工作区 out_file，先检查崩溃恢复意图，再跨卷安全原子回写（保留 .bak、拒绝覆盖用户改稿）
   let promotedPath = '';
   let backupPath = '';
@@ -926,6 +971,7 @@ export function verifyAndPromoteUnit(jobMeta, unit, {
       try {
         const prom = atomicPromoteFile(artifactPath, unit.out_file, {
           expectedDestSha256: unit.dest_sha256,
+          expectedSourceSha256: stab.sha256,
           keepCandidate: true,
         });
         promotedPath = prom.final_path;
@@ -1073,6 +1119,7 @@ export function collectDesktopRelayJob(jobId, jobsDir, {
     let failedCount = 0;
     let observingCount = 0;
 
+    const first = startBatchSamples(meta);
     for (const u of meta.units) {
       if (u.status === 'verified') {
         if (confirmReadUnits === true || (Array.isArray(confirmReadUnits) && confirmReadUnits.includes(u.unit_id))) {
@@ -1088,12 +1135,12 @@ export function collectDesktopRelayJob(jobId, jobsDir, {
         u.last_reason = 'relay_dir_missing';
         continue;
       }
-      const vr = verifyAndPromoteUnit(meta, u, {
+      const vr = verifyUnit(meta, u, {
         jobsDir: dir,
         stableWindowMs,
         stabilitySamples,
         verifyOfficeRunner,
-      });
+      }, first.get(u));
       if (vr.status === 'verified') {
         if (confirmReadUnits === true || (Array.isArray(confirmReadUnits) && confirmReadUnits.includes(u.unit_id))) {
           u.read_confirmed = true;
@@ -1114,6 +1161,11 @@ export function collectDesktopRelayJob(jobId, jobsDir, {
 
     const total = meta.units.length;
     if (verifiedCount === total) {
+      // 从建单到首次整批验收的墙钟时间，包含等待用户的时间；重复收取不重新计时。
+      const created = Date.parse(meta.created_at);
+      if (meta.status !== 'verified' && !Number.isFinite(meta.duration_ms) && created <= Date.now()) {
+        meta.duration_ms = Date.now() - created;
+      }
       meta.status = 'verified';
       tryCleanupRelayDir(meta, dir);
     } else if (verifiedCount > 0 && (failedCount > 0 || observingCount > 0)) {

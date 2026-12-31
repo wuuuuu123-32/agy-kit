@@ -110,7 +110,11 @@ async function tick(sc,db,h,row,autoOpts={}){
     if(wake){s=j.markWakeRescan(h,now);if(!s)return;}
     let sample=await scanAsync(loc,s,now,{forceHash:fresh||wake});
     // Cached metadata alone must not certify completion.
-    if(sample.ok===m.units.length)sample=await scanAsync(loc,s,Date.now(),{forceHash:true});
+    if(sample.ok===m.units.length){
+      const checked=await scanAsync(loc,{...s,marks:sample.marks},Date.now(),{forceHash:true});
+      checked.changed ||= sample.changed;
+      sample=checked;
+    }
     const cur=query(db);
     if(!live(cur)||cur.owner!==h||!rowActive(entry(db,id)))return;
     const next=j.sample(h,s.rev,sample);

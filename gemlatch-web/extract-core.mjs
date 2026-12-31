@@ -535,12 +535,16 @@ function sleepSyncMs(ms) {
 // 跨卷安全的原子替换：先检查目标文件冲突，再写入目标同目录临时文件并校验 SHA-256，最后同卷 rename 并保留 .bak 备份。
 export function atomicPromoteFile(candidatePath, finalPath, {
   expectedDestSha256 = null,
+  expectedSourceSha256 = null,
   keepCandidate = false,
 } = {}) {
   const src = path.resolve(candidatePath);
   const dst = path.resolve(finalPath);
   const srcBuf = fs.readFileSync(src);
   const srcSha256 = sha256Buffer(srcBuf);
+  if (expectedSourceSha256 !== null && srcSha256 !== expectedSourceSha256) {
+    throw Object.assign(new Error('source_modified_conflict'), {code:'source_modified_conflict'});
+  }
 
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   const dstExists = fs.existsSync(dst);

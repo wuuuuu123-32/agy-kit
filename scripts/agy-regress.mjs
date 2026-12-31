@@ -27,6 +27,7 @@ const groups = [
   {
     name: 'verify-and-gate',
     files: [
+      'skills/autonomous-verify-loop/SKILL.md',
       'skills/autonomous-verify-loop/scripts/auto-verify.mjs',
       'skills/autonomous-verify-loop/scripts/receipts.mjs',
       'plugins/quality-gate/scripts/hook.mjs',
@@ -39,6 +40,29 @@ const groups = [
     name: 'agy-read',
     files: ['scripts/agy-read.mjs', 'scripts/core/read-batch.mjs', 'tests/v190-step4.mjs'],
     args: ['--test', 'tests/v190-step4.mjs'],
+  },
+  {
+    name: 'read-benchmark',
+    files: ['tests/agy-read-bench.mjs'],
+    args: ['tests/agy-read-bench.mjs'],
+  },
+  {
+    name: 'codex-bridge',
+    files: [
+      'plugins/tandem-codex/scripts/mcp-server.mjs',
+      'plugins/tandem-codex/skills/tandem/SKILL.md',
+      ...['review-queue','review-picker','tools','jobs','routing','runtime','rpc','worker',
+        'quota','evidence','policy','constants','store','errors','crypto','build-info']
+        .map(name => 'plugins/tandem-codex/scripts/bridge/' + name + '.mjs'),
+      'tests/codex-bridge.mjs','tests/codex-origin-review.mjs','tests/codex-bridge-fake-server.mjs',
+      'tests/codex-bridge-acceptance.fixture.json',
+    ],
+    tests: ['tests/codex-bridge.mjs','tests/codex-origin-review.mjs','tests/v2-links.mjs'],
+  },
+  {
+    name: 'selection-contracts',
+    files: ['tests/v202-matrix.mjs'],
+    tests: ['tests/v202-matrix.mjs','tests/p1-contracts.mjs'],
   },
   {
     name: 'control-center',
@@ -99,9 +123,11 @@ const groups = [
       'scripts/agy-health.mjs',
       'scripts/health/adoption.mjs',
       'scripts/health/format.mjs',
+      'scripts/health/jobs.mjs',
       'scripts/health/manifest.mjs',
       'scripts/page-qa.mjs',
       'tests/handoff-health.mjs',
+      'tests/v202-health.mjs',
       'tests/v190-step1.mjs',
     ],
     tests: [
@@ -111,6 +137,20 @@ const groups = [
       'tests/v2-contracts.mjs',
       'tests/v201-regressions.mjs',
       'tests/v202-health.mjs',
+      'tests/v192-reliability-and-recovery.mjs',
+    ],
+  },
+  {
+    name: 'relay-monitor',
+    files: [
+      'gemlatch-web/relay-scan.mjs','gemlatch-web/relay-host.mjs','gemlatch-web/desktop-relay.mjs',
+      'gemlatch-web/relay-watch.mjs','gemlatch-web/relay-journal.mjs','gemlatch-web/relay-policy.mjs',
+      'tests/relay-host.mjs','tests/relay-continue.mjs','tests/relay-watch.mjs',
+      'tests/relay-m1.mjs','tests/relay-m2.mjs','tests/relay-r2.mjs',
+    ],
+    tests: [
+      'tests/relay-host.mjs','tests/relay-continue.mjs','tests/relay-watch.mjs','tests/relay-m1.mjs',
+      'tests/relay-m2.mjs','tests/relay-r2.mjs','tests/v194-desktop-relay.mjs',
     ],
   },
   {
@@ -149,12 +189,12 @@ const groups = [
   {
     name: 'docs-only',
     prefixes: ['docs/'],
-    files: ['README.md', 'CHANGELOG.md'],
+    files: ['README.md', 'CHANGELOG.md', 'tests/v2-links.mjs', 'skills/autonomous-verify-loop/SKILL.md'],
     tests: ['tests/v2-links.mjs'],
   },
   {
     name: 'managed-rule-sync',
-    files: ['rules/GEMINI.example.md'],
+    files: ['rules/GEMINI.example.md','tests/v190-step2.mjs'],
     tests: ['tests/v190-step1.mjs', 'tests/v190-step2.mjs'],
   },
   {

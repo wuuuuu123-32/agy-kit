@@ -10,6 +10,7 @@ import { route, sendDesktop } from '../gemlatch-web/desktop.mjs';
 import {
   buildDesktopTriggerText,
   checkDesktopRootSafety,
+  collectDesktopRelayJob,
   inspectDesktopRelayJob,
   observeDesktopRelayJob,
   prepareDesktopRelayJob,
@@ -195,6 +196,75 @@ test('T04) 单任务 v2 准备 -> 去重 -> 错 token 拒收 -> 稳定验收 -> 
   } finally {
     rmSync(d, { recursive: true, force: true });
   }
+});
+
+test('12 份共享首采窗口，混合格式各自满足 3 秒和 5 秒，重复收取不再等待', t => {
+  const dir = makeTmpDir();
+  t.after(() => rmSync(dir,{recursive:true,force:true,maxRetries:5}));
+  // 只拦截同步休眠，正文、回执、目标和元数据都使用临时目录中的真实文件。
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(Atomics, 'wait', (_view, _index, _value, ms) => {
+    now += ms;
+    return 'timed-out';
+  });
+  for (const mixed of [false,true]) {
+    const [workdir,jobsDir,desktopRoot] = ['work','jobs','agy-desktop-window'].map(x=>join(dir,x+mixed));
+    for (const d of [workdir,jobsDir,desktopRoot]) mkdirSync(d);
+    const units = Array.from({length:12},(_,i)=>{
+      const format = mixed && i===11 ? 'docx' : 'md';
+      return {id:'u'+i,format,prompt:'test '+i,out_file:i+'.'+format};
+    });
+    const p = prepareDesktopRelayJob({workdir,jobsDir,desktopRoot,units,keepRelay:true});
+    for (const u of units) {
+      const file='result.'+u.format;
+      writeFileSync(join(p.relay_dir,'units',u.id,'output',file),'# Local result '+u.id);
+      writeReceipt(p.relay_dir,p.job_id,u.id,1,extractToken(p.relay_dir,u.id),file);
+    }
+    const start=now;
+    const r=collectDesktopRelayJob(p.job_id,jobsDir,{verifyOfficeRunner:()=>{
+      assert.equal(now-start,5000);
+      return {ok:true,chars:100};
+    }});
+    assert.equal(r.verified_units,12);
+    assert.equal(now-start,mixed?5000:3000);
+    for (const u of units) assert.equal(readFileSync(join(workdir,u.out_file),'utf8'),'# Local result '+u.id);
+    assert.equal(collectDesktopRelayJob(p.job_id,jobsDir).verified_units,12);
+    assert.equal(now-start,mixed?5000:3000);
+  }
+});
+
+test('同批先采样再逐份回写，拦下迟到正文、变更回执、Office 验收中改动及目标手改', t => {
+  const dir = makeTmpDir();
+  t.after(() => rmSync(dir,{recursive:true,force:true,maxRetries:5}));
+  const [workdir,jobsDir,desktopRoot] = ['work','jobs','agy-desktop-batch02'].map(x=>join(dir,x));
+  for(const d of [workdir,jobsDir,desktopRoot]) mkdirSync(d);
+  const formats = ['docx','md','md','md','md'];
+  const units = formats.map((format,i)=>({id:'u'+i,format,prompt:'test '+i,out_file:i+'.'+format}));
+  const p = prepareDesktopRelayJob({workdir,jobsDir,desktopRoot,units,keepRelay:true});
+  const output = i => join(p.relay_dir,'units','u'+i,'output','result.'+formats[i]);
+  const target = i => join(workdir,units[i].out_file);
+  function receipt(i,extra={}) {
+    writeReceipt(p.relay_dir,p.job_id,'u'+i,1,extractToken(p.relay_dir,'u'+i),'result.'+formats[i],'ok',extra);
+  }
+  for(const [i] of units.entries()){
+    writeFileSync(output(i),'first body');
+    receipt(i);
+  }
+  const result=collectDesktopRelayJob(p.job_id,jobsDir,{stableWindowMs:25,verifyOfficeRunner:()=>{
+    writeFileSync(output(0),'other body');
+    writeFileSync(output(1),'later body');
+    receipt(2,{revision:2});
+    writeFileSync(target(3),'用户修改');
+    return {ok:true,chars:100};
+  }});
+  assert.equal(result.status,'partial');
+  assert.equal(result.verified_units,1);
+  assert.deepEqual(result.units.map(u=>u.last_reason),
+    ['source_modified_conflict','artifact_still_changing','receipt_changed','destination_modified_conflict','']);
+  for(const i of [0,1,2]) assert.equal(existsSync(target(i)),false);
+  assert.equal(readFileSync(target(3),'utf8'),'用户修改');
+  assert.equal(readFileSync(target(4),'utf8'),'first body');
 });
 
 test('T05) 多单元混合 Batch（partial 部分验收 + 精准续跑 + 全部完成后清理）', () => {

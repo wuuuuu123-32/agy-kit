@@ -14,6 +14,7 @@ export function summarizeHealthAudit(report) {
   };
   if (report.effective) {
     const { install_drift: bundle, summary: s, modules } = report.effective;
+    if (report.effective.job_stats) summary.jobs = report.effective.job_stats;
     summary.bundle = {
       status: bundle.status_bucket,
       ready: bundle.bundle_ready,
@@ -55,14 +56,13 @@ function badge(status) {
 export function formatPrettyReport(rep) {
   const lines = [];
   lines.push(`=== Antigravity 只读自检报告 (${badge(rep.overall_status)}) ===`);
-  lines.push(`工作区: ${rep.workspace}`);
   lines.push('');
   lines.push(`1. 双线版本检查 (${badge(rep.versions.status)})`);
   lines.push(
     `   - 桌面端 App: ${rep.versions.app.version || '未找到'} (基线 >= ${rep.versions.app.baseline}) -> ${badge(rep.versions.app.status)}`,
   );
   if (rep.versions.app.stale_processes?.length) {
-    lines.push(`   - 疑似旧进程: ${rep.versions.app.stale_processes.join(', ')}`);
+    lines.push(`   - 疑似旧进程 ${rep.versions.app.stale_processes.length} 个`);
   }
   lines.push(
     `   - agy CLI: ${rep.versions.cli.version || '未安装'} (基线 >= ${rep.versions.cli.baseline}) -> ${badge(rep.versions.cli.status)}`,
@@ -93,7 +93,7 @@ export function formatPrettyReport(rep) {
   lines.push(`   - task-*.log 总数: ${rep.task_logs.total_task_logs}, 合计 ${rep.task_logs.total_mb} MB`);
   if (rep.task_logs.large_logs.length) {
     for (const l of rep.task_logs.large_logs) {
-      lines.push(`   - ${l.mb} MB (${l.conv_id}): ${l.path}`);
+      lines.push(`   - 大日志 ${l.mb} MB`);
     }
   } else {
     lines.push(`   - 无超过 ${rep.task_logs.threshold_mb} MB 的大日志文件`);
@@ -136,6 +136,18 @@ export function formatPrettyReport(rep) {
     lines.push(
       `   - 汇总: 总计=${s.total}, 已安装=${s.installed_count}, 已配置=${s.configured_count}, 已加载=${s.loaded_count}, 已验证=${s.verified_count}, 已使用=${s.used_count}, 缺规则=${s.missing_rule_count}, 待修复=${s.needs_attention_count}, 未安装=${s.not_installed_count}, 漂移=${s.drift_count || 0}, 套件就绪=${s.bundle_ready === true ? '是' : s.bundle_ready === false ? '否' : '未知'}(${s.release_version || '未知'}), 排除模拟单=${s.synthetic_jobs_excluded || 0}`,
     );
+    if (ef.job_stats) {
+      const jobs = ef.job_stats;
+      for (const [key,label] of [['desktop','桌面接力'],['web','网页'],['codex','Codex 协作']]) {
+        const b = jobs[key];
+        const time = b?.durationSamples ? `，已知耗时中位 ${b.p50Ms} ms（${b.durationSamples} 单）` : '，耗时未知';
+        lines.push(`   - ${label}作业（近期更新） ` + (b
+          ? `完成 ${b.completed}/${b.total}（${b.completedPct === null ? '无样本' : b.completedPct + '%'}），失败 ${b.failed}，待处理 ${b.pending}，待核实 ${b.uncertain}` +
+            (key === 'desktop' ? `，${b.batches} 个批量任务，共 ${b.units} 份文件` : '') + time
+          : '数据不可用'));
+      }
+      if (jobs.skipped || jobs.duplicates) lines.push(`   - 跳过 ${jobs.skipped} 条异常来源或记录，去重 ${jobs.duplicates} 条`);
+    }
     if (ef.expected_release && ef.release_matches === false) {
       lines.push(`   - 版本不匹配告警: 当前安装=${s.release_version || '未知'}，期望=${ef.expected_release}`);
     }

@@ -57,6 +57,16 @@ function digest(file,limit) {
   return digestInfo(file,limit,null,null,null,true).hash;
 }
 
+// 校验过程中发生改写时，本轮不采信新版本。保留前一组摘要以识别丢失，
+// 丢弃缓存时间，下一轮对新版本重新首采，异步校验耗时不计入新版本稳定窗口。
+function samePairAfterCheck(data,done,mark,result,now) {
+  if(mark.a===digest(data,64*1024*1024)&&mark.b===digest(done,16*1024))return true;
+  Object.assign(mark,{kind:'writing',since:now,aMtime:null,bMtime:null});
+  result.changed=true;
+  result.writing=true;
+  return false;
+}
+
 export function verifyOfficeAsync(filePath, {requiredSections=[], requiredSheets=[], timeoutMs=20000}={}) {
   return new Promise((resolveDone) => {
     const script = path.join(__dirname, 'verify-office.ps1');
@@ -100,7 +110,7 @@ function scanCore(loc, state, now, opts={}) {
   const maxBatchBytes = Number.isFinite(opts.maxBatchBytes) ? opts.maxBatchBytes : DEFAULT_MAX_BATCH_BYTES;
   const result={valid:true,ok:0,files:0,receipts:0,failed:0,changed:false,writing:false,onlyLast:false,marks:[],totalBytes:0};
   const pendingOfficeChecks = [];
-  let checked=0;
+  let markdownChecks=0, markdownBytes=0, officeChecks=0;
   for(const [i,u] of m.units.entries()){
     const sub=path.join(units,u.unit_id),out=path.join(sub,'output');
     plain(sub,true);plain(out,true);
@@ -124,9 +134,12 @@ function scanCore(loc, state, now, opts={}) {
       if(!a||!b)mark.kind=age>=240000?'incomplete':'writing';
       else if(mark.kind!=='ok'&&mark.kind!=='failed'){
         mark.kind='writing';
-        // Limit work per tick, especially PowerShell Office verification.
-        if(age>=(u.format==='md'?3000:5000) && checked===0){
-          checked++;
+        // 每轮最多四份小文本，超大单件也能独立推进。Office 单独限一份。
+        const md=u.format==='md';
+        const allowed=md ? markdownChecks<4 && (!markdownChecks || markdownBytes+ai.size<=4*1024*1024)
+          : officeChecks===0;
+        if(age>=(md?3000:5000) && allowed){
+          if(md){markdownChecks++;markdownBytes+=ai.size;}else officeChecks++;
           const safeUnit={...u,out_file:'',promoted_path:'',status:'observing'};
           if(opts.asyncMode && u.format!=='md' && !opts.verifyOfficeRunner) {
             pendingOfficeChecks.push({i, u, m, data, done, a, b, mark, safeUnit});
@@ -134,12 +147,18 @@ function scanCore(loc, state, now, opts={}) {
             // 进入稳定验收窗口时强制复核真实内容哈希
             const freshA=digest(data,64*1024*1024);
             const freshB=digest(done,16*1024);
-            mark.a=freshA; mark.b=freshB;
+            if(freshA!==a||freshB!==b){
+              Object.assign(mark,{a:freshA,b:freshB,since:now});
+              result.changed=true;
+              result.writing=true;
+              result.marks.push(mark);
+              continue;
+            }
             const v=verifyAndPromoteUnit({...m,units:[safeUnit]},safeUnit,{
               stableWindowMs:15,
               verifyOfficeRunner:opts.verifyOfficeRunner||null,
             });
-            if(freshA===digest(data,64*1024*1024)&&freshB===digest(done,16*1024)){
+            if(samePairAfterCheck(data,done,mark,result,now)){
               if(v.status==='verified'&&v.sha256===freshA)mark.kind='ok';
               else if(v.status==='needs_review'){mark.kind='failed';mark.reason=v.reason||'verify_failed';}
             }
@@ -167,7 +186,11 @@ export async function scanAsync(loc,state,now=Date.now(),opts={}){
     const {m, data, done, mark, safeUnit}=item;
     const freshA=digest(data,64*1024*1024);
     const freshB=digest(done,16*1024);
-    mark.a=freshA; mark.b=freshB;
+    if(freshA!==mark.a||freshB!==mark.b){
+      Object.assign(mark,{a:freshA,b:freshB,since:now});
+      result.changed=true;
+      continue;
+    }
     const oRes=await (opts.officeRunner
       ? opts.officeRunner(data, {requiredSections:safeUnit.required_sections||[], requiredSheets:safeUnit.required_sheets||[], timeoutMs:opts.officeTimeoutMs||20000})
       : verifyOfficeAsync(data, {requiredSections:safeUnit.required_sections||[], requiredSheets:safeUnit.required_sheets||[], timeoutMs:opts.officeTimeoutMs||20000}));
@@ -175,7 +198,7 @@ export async function scanAsync(loc,state,now=Date.now(),opts={}){
       stableWindowMs:15,
       verifyOfficeRunner:()=>oRes,
     });
-    if(freshA===digest(data,64*1024*1024)&&freshB===digest(done,16*1024)){
+    if(samePairAfterCheck(data,done,mark,result,now)){
       if(mark.kind==='writing'){
         if(v.status==='verified'&&v.sha256===freshA){mark.kind='ok';result.ok++;result.writing=result.marks.some(x=>x.kind==='writing');}
         else if(v.status==='needs_review'){mark.kind='failed';mark.reason=v.reason||'office_verify_failed';result.failed++;result.writing=result.marks.some(x=>x.kind==='writing');}
