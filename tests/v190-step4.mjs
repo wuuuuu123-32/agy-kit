@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { runBatch } from '../scripts/core/read-batch.mjs';
 import { readSmartFile, readSmartBatch } from '../scripts/agy-read.mjs';
 
@@ -294,6 +294,38 @@ test('批量请求先验证完整结构，预算、视图、字段和输入数�
   let reads=0;
   for(const req of bad) await assert.rejects(runBatch(req,async()=>{reads++;}),/invalid_batch/);
   assert.equal(reads,0);
+});
+
+test('真实 --brief 一进程读取四类视图，控制预算、重复、续读、越界与错误出口', t => {
+  const workspace = makeTmp(t), file = '内容 样本.mjs';
+  const lines = Array.from({length:200}, (_, i) => 'function f' + i + '() { return ' + i + '; }');
+  fs.writeFileSync(path.join(workspace,file), lines.join('\n'));
+  const run = (args, status = 0) => {
+    const r = spawnSync(process.execPath, [path.resolve('scripts/agy-read.mjs'),'--brief','--workspace',workspace,...args],
+      {windowsHide:true, encoding:'utf8', timeout:10000});
+    assert.equal(r.status,status);
+    return JSON.parse(r.stdout);
+  };
+  const range = ['--range',file,'1:200'];
+  const r = run(['--outline',file,'--symbol',file,'f12','--search',file,'return',...range,...range]);
+  assert.equal(r.summary.requested,5);
+  assert.equal(r.summary.read,4);
+  assert.equal(r.summary.reused,1);
+  assert.ok(r.summary.textChars <= 3000);
+  assert.equal(r.items[1].text,'13: ' + lines[12]);
+  assert.equal(r.items[2].total_matches,200);
+  assert.equal(r.items[4].reusedFrom,'v4');
+  const last = +r.items[3].text.split('\n').at(-1).split(':')[0];
+  const more = run(['--range',file,r.items[3].next.range,'--budget','500']);
+  assert.ok(more.items[0].text.startsWith((last + 1) + ': ' + lines[last]));
+  assert.ok(more.summary.textChars <= 500);
+  const mixed = run([...range,'--outline','../private.md'],1);
+  assert.equal(mixed.items[0].ok,true);
+  assert.equal(mixed.items[1].error,'path_outside_workspace');
+  assert.doesNotMatch(JSON.stringify(mixed),/private\.md/);
+  for (const args of [[], ['--range',file], [...range,'--budget','499'], [...range,'--json'],
+    Array.from({length:7}, () => range).flat()]) assert.equal(run(args,2).error,'invalid_brief');
+  assert.deepEqual(fs.readdirSync(workspace),[file]);
 });
 
 test('批量正文总预算和四类续读入口，单行截断不跳行', async t=>{

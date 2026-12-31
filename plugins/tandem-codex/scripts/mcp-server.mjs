@@ -30,6 +30,11 @@ console.warn = (...a) => console.error(...a);
 
 const LEGACY_DESC_PREFIX = '[旧第三方/DSH 通道，仅在用户明确指定原 tandem/DSH 通道时使用] ';
 const legacyToolsMap = new Map();
+// 请求取消只结束本次观察，绝不映射到撤单或中断原对话。
+const reviewWaits = new Map();
+process.stdin.once('end', () => {
+  for (const controller of reviewWaits.values()) controller.abort();
+});
 
 function loadUserTandemConfig() {
   let base = {};
@@ -156,6 +161,10 @@ async function handleMessage(raw) {
   let req;
   try { req = JSON.parse(raw); } catch { return; }
   const { id, method, params } = req;
+  if (method === 'notifications/cancelled') {
+    reviewWaits.get(params?.requestId)?.abort();
+    return;
+  }
 
   if (method === 'initialize') {
     send({
@@ -189,7 +198,16 @@ async function handleMessage(raw) {
     // 新官方 Codex 桥接分支：零 DSH 依赖；透传宿主可选 _meta 供稳定会话身份核验
     if (isCodexBridgeTool(toolName)) {
       const hostMeta = (params && typeof params._meta === 'object' && params._meta) ? params._meta : null;
-      const resp = await executeCodexBridgeTool(toolName, args, { hostMeta });
+      const controller = toolName === 'codex_job' && args.action === 'wait_auto'
+        ? new AbortController() : null;
+      if (controller) reviewWaits.set(id, controller);
+      let resp;
+      try {
+        resp = await executeCodexBridgeTool(toolName, args, { hostMeta, signal:controller?.signal });
+        if (controller?.signal.aborted) return;
+      } finally {
+        if (controller) reviewWaits.delete(id);
+      }
       send({
         jsonrpc: '2.0',
         id,

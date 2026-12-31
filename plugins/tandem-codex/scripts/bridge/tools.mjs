@@ -88,6 +88,7 @@ import {
   retainInitialTurn,
   submitBoundReview,
   waitForBoundReview,
+  waitForBoundReviewWindow,
 } from './review-queue.mjs';
 import {
   cancelJob,
@@ -347,13 +348,13 @@ export const CODEX_TOOL_DEFINITIONS = [
   },
   {
     name: 'codex_job',
-    description: '查询缓存状态、按时间片等待（单次上限 20s；若 shouldContinueWaiting=true 须继续等同一 jobId，总预算约 5 分钟，严禁因暂态中断提前报取消或重发）、实时补查/分页读取原文结果或安全停止本地等待。不会再次发起模型生成。',
+    description: '绑定回审优先 wait_auto，传 workspace 和 agySessionKey，按原投递计时共 5 分钟，shouldContinueWaiting=true 时仅追踪原 jobId。普通任务用 wait（上限 20 秒）。status 查缓存，result 补查和分页，cancel 安全撤回或停止等待。禁止重发。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['action', 'jobId'],
       properties: {
-        action: { type: 'string', enum: ['status', 'wait', 'result', 'cancel'] },
+        action: { type: 'string', enum: ['status', 'wait', 'wait_auto', 'result', 'cancel'] },
         jobId: { type: 'string' },
         workspace: { type: 'string' },
         agySessionKey: { type: 'string', description: '当前 AGY 对话的稳定 Conversation ID' },
@@ -409,7 +410,7 @@ function verifiedOrPickedTitle(picked) {
 
 function buildWaitNextStepHint(title, jobId) {
   const label = title ? `《${title}》` : '目标 Codex 对话';
-  return `已送达${label}，请仅追踪 jobId=${jobId}（严禁重发/新建/fork）。在总预算（约 5 分钟）内循环调用 codex_job(action="wait", jobId="${jobId}", waitMs=20000)；只要返回 shouldContinueWaiting=true（含 verifying_origin_status / verifying_final_answer / queued / running）就继续等待同一 jobId，切勿把单次超时或缓存中断说成“已取消”。拿到 completed 结果后按 nextCursor 读完剩余页并汇报一次。`;
+  return `已送达${label}。沿用原 workspace 和 agySessionKey 调用 codex_job(action="wait_auto", jobId="${jobId}")。仅当 shouldContinueWaiting=true 时继续等同一任务，预算耗尽可用 result 补查。禁止重发或误报取消，按 nextCursor 取完结果后汇报一次。`;
 }
 
 function taskKindToIntent(taskKind) {
@@ -804,7 +805,7 @@ async function handleCreatePersonalThreadAndOptionallySend({
   }
 }
 
-export async function executeCodexBridgeTool(name, args = {}, { hostMeta = null, clientOverride = null } = {}) {
+export async function executeCodexBridgeTool(name, args = {}, { hostMeta = null, clientOverride = null, signal } = {}) {
   try {
     if (name === 'codex_status') {
       rejectUnknownKeys(args, new Set(['scope', 'workspace', 'topicId', 'useCache']));
@@ -2115,8 +2116,12 @@ export async function executeCodexBridgeTool(name, args = {}, { hostMeta = null,
 
     if (name === 'codex_job') {
       rejectUnknownKeys(args, new Set(['action', 'jobId', 'workspace', 'agySessionKey', 'waitMs', 'cursor']));
+      const autoWait = args.action === 'wait_auto';
+      if (autoWait && (!args.workspace || 'waitMs' in args || 'cursor' in args)) {
+        throw new BridgeError(CODES.INVALID_INPUT, 'wait_auto 需要原 workspace，等待预算由宿主管理，不接受 waitMs 或 cursor');
+      }
       const ws = args.workspace ? canonicalizeWorkspace(args.workspace) : null;
-      const { sessionKey } = resolveSessionIdentity(args, { hostMeta, required: false });
+      const { sessionKey } = resolveSessionIdentity(args, { hostMeta, required: autoWait });
       const { accountHash } = await resolveCurrentAccountHash(ws?.realPath || null);
       const db = openStore();
       const job = getJob(db, args.jobId);
@@ -2128,6 +2133,13 @@ export async function executeCodexBridgeTool(name, args = {}, { hostMeta = null,
         throw new BridgeError(CODES.JOB_NOT_FOUND, '未找到指定任务');
       }
 
+      if (autoWait) {
+        if (job.route !== 'boundReview' || job.session_key !== sessionKey) {
+          throw new BridgeError(CODES.JOB_NOT_FOUND, '未找到指定回审任务');
+        }
+        const data = await waitForBoundReviewWindow({job, accountHash, client:clientOverride, signal});
+        return ok(CODES.OK, data);
+      }
       if (job.route === 'boundReview') {
         if (args.action === 'status') {
           return ok(CODES.OK, formatBoundJobSummary(job, { observationSource: 'cache' }));

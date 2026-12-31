@@ -40,6 +40,8 @@ const {
   submitBoundReview,
   waitForBoundReview,
   waitForBoundReviewUntilDone,
+  waitForBoundReviewWindow,
+  reviewWindowMs,
 } = await import('../plugins/tandem-codex/scripts/bridge/review-queue.mjs');
 const { decideRoute } = await import('../plugins/tandem-codex/scripts/bridge/routing.mjs');
 const { canonicalizeWorkspace } = await import('../plugins/tandem-codex/scripts/bridge/evidence.mjs');
@@ -1046,6 +1048,20 @@ test('12. codex_collab 端到端模拟：A 绑定续发复现旧问题、B 未�
     assert.equal(crossRead.ok, false);
     assert.equal(crossRead.code, CODES.JOB_NOT_FOUND);
 
+    const auto = {action:'wait_auto', jobId:b2.data.job.jobId, workspace:ws.realPath, agySessionKey:'conv-e2e-BBB'};
+    const callAuto = overrides => executeCodexBridgeTool('codex_job', {...auto, ...overrides}, {clientOverride:client});
+    assert.match(b2.data.nextStep, /wait_auto/);
+    assert.equal((await callAuto({agySessionKey:'conv-e2e-AAA'})).code, CODES.JOB_NOT_FOUND);
+    assert.equal((await callAuto({workspace:tmpBridgeDir})).code, CODES.JOB_NOT_FOUND);
+    assert.equal((await callAuto({waitMs:60000})).code, CODES.INVALID_INPUT);
+    const before = client.calls.length;
+    updateJob(db, auto.jobId, {started_at:Date.now() - 301000});
+    const exhausted = await callAuto({});
+    assert.equal(exhausted.ok, true);
+    assert.equal(exhausted.data.budgetExhausted, true);
+    assert.equal(exhausted.data.shouldContinueWaiting, false);
+    assert.equal(client.calls.length, before);
+
     const bUnbind = await executeCodexBridgeTool('codex_collab', {
       action: 'unbind',
       workspace: ws.realPath,
@@ -1063,6 +1079,70 @@ test('12. codex_collab 端到端模拟：A 绑定续发复现旧问题、B 未�
 // =========================================================================
 // 审核误报中断与结果回收回归（T1–T6）
 // =========================================================================
+
+test('wait_auto 按投递时间跨请求计时，切片共用连接，取消观察不撤单，完成可回读', async t => {
+  for (const raw of [undefined, '', '19999', '120001', '60000.0', '5e4']) {
+    assert.equal(reviewWindowMs({AGY_CODEX_REVIEW_WINDOW_MS:raw}), 20000);
+  }
+  const saved = process.env.AGY_CODEX_REVIEW_WINDOW_MS;
+  t.after(() => {
+    if (saved === undefined) delete process.env.AGY_CODEX_REVIEW_WINDOW_MS;
+    else process.env.AGY_CODEX_REVIEW_WINDOW_MS = saved;
+  });
+  const db = openStore(), ws = canonicalizeWorkspace(tmpWsDir), accountHash = 'acct-window';
+  const binding = upsertReviewBinding(db, {
+    accountHash, hostId:'host-test-01', agySessionKey:'conv-window-001', sourceWorkspaceKey:ws.workspaceKey,
+    topicKey:'default', targetThreadId:'th-window', displayTitle:'隔离等待样本',
+  });
+  for (const ms of [20000, 60000]) {
+    process.env.AGY_CODEX_REVIEW_WINDOW_MS = String(ms);
+    const requestId = 'req-window-' + ms;
+    let now, start, adds = 0, windows = 0;
+    const client = {
+      async call(method) {
+        if (method === 'thread/queue/add') {
+          adds++;
+          return {queuedSubmission:{id:'q-' + ms, clientUserMessageId:requestId}};
+        }
+        if (method === 'thread/queue/list') return {data:[]};
+        assert.equal(method, 'thread/turns/list');
+        const done = now - start >= 184000;
+        const items = [{type:'userMessage', clientId:requestId}];
+        if (done) items.push({type:'agentMessage', id:'answer-1', phase:'final_answer', text:'已核实'});
+        return {data:[{id:'turn-' + ms, status:done ? 'completed' : 'inProgress', items}]};
+      },
+    };
+    const sub = await submitBoundReview({
+      requestId, workspace:ws.realPath, binding, intent:'followup', sessionKey:'conv-window-001',
+      handoff:{goal:'隔离测试'}, accountHash, hostId:'host-test-01', client,
+    });
+    const readJob = () => getJob(db, sub.data.jobId);
+    start = now = readJob().started_at;
+    const observe = extra => waitForBoundReviewWindow({
+      job:readJob(), accountHash, client, nowFn:() => now, sleepFn:async delta => {now += delta;}, ...extra,
+    });
+    const ac = new AbortController();
+    await assert.rejects(observe({signal:ac.signal, sleepFn:async () => ac.abort()}), {name:'AbortError'});
+    assert.equal(readJob().cancel_requested, 0);
+    let r;
+    do {
+      r = await observe();
+      assert.equal(r.remainingMs, 300000 - (now - start));
+      assert.equal(r.budgetExhausted, false);
+      if (r.shouldContinueWaiting) {
+        assert.equal(r.slicesUsed, ms / 20000);
+        assert.ok(!('displayTitle' in r));
+      }
+      assert.ok(++windows <= 10);
+    } while (r.shouldContinueWaiting);
+    assert.equal(r.result.text, '已核实');
+    assert.equal(windows, ms === 20000 ? 10 : 4);
+    assert.equal(now - start, 184000);
+    now += 300000;
+    assert.equal((await observe()).result.text, '已核实');
+    assert.equal(adds, 1);
+  }
+});
 
 test('T1 真实时间线回放：5.6s 瞬态 interrupted 跨越多个 20s 片段至 184s 完成，零误报取消、仅投递一次', async () => {
   const db = openStore();
@@ -1518,6 +1598,14 @@ for (const drop of [false, true]) test('T7 真实 stdio 延迟首轮，丢失完
     const { jobId } = res.data.job;
     assert.equal(res.data.job.state, 'running');
     const db = openStore();
+    if (!drop) {
+      const observed = await executeCodexBridgeTool('codex_job', {
+        action:'wait_auto', jobId, workspace:tmpWsDir, agySessionKey:'agy-retain' + drop,
+      });
+      assert.equal(observed.ok, true);
+      assert.equal(observed.data.shouldContinueWaiting, false);
+      assert.equal(observed.data.result.text, '首轮延迟结果');
+    }
     const until = Date.now() + 5000;
     while (getJob(db, jobId).state === 'running' && Date.now() < until) {
       await new Promise(r => setTimeout(r, 80));

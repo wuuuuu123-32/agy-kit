@@ -9,6 +9,35 @@ const modes = new Map([
   ['outline', []], ['range', ['range']], ['symbol', ['symbol']], ['search', ['pattern', 'context']],
 ]);
 
+// 短命令只组装请求，路径、数量、预算及去重仍全部经过 runBatch。
+export function parseBriefArgs(argv) {
+  const items = [];
+  let i = 0, workspace, budget;
+  const take = () => {
+    const value = argv[i++];
+    requireValid(typeof value === 'string' && value.trim() && !value.startsWith('--'));
+    return value;
+  };
+  while (i < argv.length) {
+    const flag = argv[i++];
+    if (flag === '--budget' && budget === undefined) {
+      const raw = take();
+      requireValid(/^[1-9]\d*$/.test(raw));
+      budget = Number(raw);
+    } else if (flag === '--workspace' && workspace === undefined) {
+      workspace = take();
+    } else {
+      const mode = flag.slice(2);
+      requireValid(flag.startsWith('--') && modes.has(mode) && items.length < 6);
+      const item = {id:'v' + (items.length + 1), file:take(), mode};
+      const selector = modes.get(mode)[0];
+      if (selector) item[selector] = take();
+      items.push(item);
+    }
+  }
+  return {workspace, request:{items, budget:budget ?? 3000}};
+}
+
 function requireValid(condition) {
   if (!condition) throw new Error('invalid_batch');
 }

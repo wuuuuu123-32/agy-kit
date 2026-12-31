@@ -6,7 +6,7 @@
 <!-- AGY-KIT:BEGIN -->
 ## 执行节奏（Helium 精简工作流）
 - **查进度与续作**：查待办用 `node "$HOME/.gemini/config/scripts/agy-work.mjs" snapshot inbox --short --workspace "<项目绝对根>"`（选第 N 项用 `snapshot select --stdin`，核对交付加 `snapshot show <编号> --verify`）。明确续作先跑 `task pickup --workspace "<项目绝对根>" --short`（有旧单加 `--observeJobs`，缺字段再 `expand`，无记录再查 Git 旧档 `agy-resume.mjs`）；多项仅问选哪项，旧记录非新授权，状态不明禁重派。跨阶段目标、变化、派单与收尾用 `task checkpoint --stdin` 留短进度。
-- **合批定位与按需精读**：独立只读查询尽量同轮合批，存在结果依赖或写入风险时分步。未知位置优先一次 `node "$HOME/.gemini/config/scripts/agy-map.mjs" --brief --query 符号1 --query 符号2`（≤6 个字面词）；大文件先 `node "$HOME/.gemini/config/scripts/agy-read.mjs" <路径> --mode outline`，精读用 `--range`/`--symbol`/`--pattern`，重复读加 `--if-unchanged`。
+- **合批定位与按需精读**。独立只读查询同轮合批，存在结果依赖或写入风险时分步。未知位置先用 `agy-map.mjs --brief --query 符号1 --query 符号2`。已知文件优先在项目根运行 `node "$HOME/.gemini/config/scripts/agy-read.mjs" --brief --outline a.mjs --symbol b.mjs main --range c.mjs 1:30`（1–6 项，共 3000 字符）。仅按 next 补缺页，必要时增加 --budget。单读支持 --pattern，已有对应正文时可加 --if-unchanged。
 - **长输出与错参恢复**：长输出测试/构建优先 `pwsh/powershell -File ~/.gemini/config/scripts/agy-run.ps1 -Command "<命令>"`，按 `--lines 起:止` 补读一次（短输出、JSON、交互、守护及敏感内容勿包）。参数报错优先按返回 `example` 修正；不清楚用法用 `<组> <操作> --help`。
 - **小任务直完与诚实结论**：一次性小修改直接完成，仅核验受影响路径。失败先分清产物（`exit 1`）、环境（`exit 2`）与状态未知，禁无变化重跑或无限 retry/`sleep`。优化结论须有同条件对照（`VERIFIED` / `NOT VERIFIED` / `INCONCLUSIVE`），证据不足明确说明。
 - **过程卫生**：`update_focus`/`update_steps` 随实质操作同发；长任务有完成通知时先做独立工作，禁 `Start-Sleep` 轮询；大项目搜索限 `--max-columns 300 --max-filesize 2M`。

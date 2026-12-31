@@ -34,7 +34,7 @@ description: AGY-Codex 官方桥接与个人对话协作。凡用户说「绑定
 直接原样展示 `codex_collab` 返回的 `promptText`（最多 3 个个人对话 + 固定 `4 新开 Codex 对话并绑定`）：
 - **零候选仍保留 `4` 和搜索**；**查询失败（`QUERY_FAILED`）说明未能查询并建议重试，不得说成“没找到”**。
 - **只有部分匹配即使仅 1 项也必须让用户选**；**零匹配绝不自动新建**；**重名展示短项目名、时间及短尾号 `#...`，不要求用户输入 UUID**。
-- **选择 `1–3` 或 `4` 后**：若返回 `job`（原话带任务已自动续发），立即调用 `codex_job(action="wait", jobId=..., agySessionKey=..., waitMs=15000)` 等待并取回结果（不要让用户重复讲一遍原任务）。
+- 选择 `1–3` 或 `4` 后若已返回 `job`，按第四节追踪原任务，无需再次发送。
 
 ## 三、严禁的行为（根因防复发）
 1. **严禁**为普通“交付绑定的 Codex 对话审核 / 找 Codex 出方案”调用 `codex_threads(action="list"|"bind")` 或 `codex_consult(route="fork", sourceRef=...)`！旧分支流程仅在用户明确要求“从某个历史对话分叉”时才传 `explicitFork=true`。
@@ -46,8 +46,8 @@ description: AGY-Codex 官方桥接与个人对话协作。凡用户说「绑定
 ## 四、等待、回执与通道说明
 1. **有界持续等待与回收（严禁早退、严禁重发）**：
    - `codex_collab` 投递成功返回 `job` 后，简短提示“已送达《对话名》，正在等待审核/处理”，**随后只追踪该 `jobId`**，绝不再调 `bind_and_send`/`send`/`fork`/`turn/start`。
-   - 以单次 `codex_job(action="wait", jobId=..., agySessionKey=..., waitMs=20000)` 循环等待（总预算约 5 分钟，**不要**把 20 秒单次上限当成审核超时，也**不要**每轮重置总等待起点）。
-   - **只要返回 `shouldContinueWaiting=true`**（含 `queued`、`running`、`verifying_origin_status`、`verifying_final_answer` 或暂态异常），就继续调用 `wait` 等同一 `jobId`；确需告知用户时只说“已送达，正在核实审核状态，未重发”，**严禁**拿 `status` 缓存或单次 `interrupted` 信号当成“已取消”，也不要凭推测让用户查登录/额度/是否误点停止。
+   - 绑定回审用 `codex_job(action="wait_auto", jobId=..., workspace=..., agySessionKey=...)`，沿用投递时的项目和会话。总预算从原投递算 5 分钟。可先处理不依赖审核结论的工作。普通非绑定任务仍用 `wait`。
+   - 仅在 `shouldContinueWaiting=true` 时继续 `wait_auto` 等同一任务，无需每轮汇报。传输超时、单次 `interrupted` 或缓存状态都不能证明取消。传输超时用原身份及原编号 `result` 补查，禁止重发。预算耗尽后如用户明确要求继续等，先 `result`，仍未完成再用 `wait` 短查，勿循环已过期的 `wait_auto`。
    - 仅当出现以下之一才停止等待：
      - 拿到 `completed` 最终正文（若 `result.nextCursor` 非空，继续 `codex_job(action="result", cursor=...)` 取完剩余页后再汇报一次，避免漏掉末尾修复条件）；
      - `userCancelConfirmed=true`（用户确认撤回或停止本地等待）；

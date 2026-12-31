@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { ACTIVE_JOB_STATES, DEFAULTS } from './constants.mjs';
 import { BridgeError, CODES, appendAuditLog, shortId } from './errors.mjs';
 import { loadEncryptedResult, randomToken, saveEncryptedResult, sha256Hex } from './crypto.mjs';
@@ -1137,6 +1138,18 @@ export async function pollBoundReviewOnce({
   }
 }
 
+// 一个调用内复用同一连接。已持有首轮的进程仍由 retainInitialTurn 管理。
+async function withReviewClient(jobId, client, run) {
+  if (client || initialOwners.has(jobId)) return run(client);
+  const owned = createQueueClient(resolveRuntimeCandidate());
+  try {
+    await owned.initialize({ experimentalApi: true });
+    return await run(owned);
+  } finally {
+    await owned.close().catch(() => {});
+  }
+}
+
 /**
  * 在单个等待时间片（默认 15s，上限 20s）内持续探测同一 job。
  * - 复用单个 RPC client，避免高频重启子进程；
@@ -1152,25 +1165,18 @@ export async function waitForBoundReview({
   sleepFn = null,
   initialAttempt = 0,
   deepScanOnFinal = false,
+  signal,
 }) {
-  const capped = Math.max(0, Math.min(Number(waitMs) || DEFAULTS.defaultWaitMs, DEFAULTS.maxWaitMs));
+  const capped = Math.max(0, Math.min(waitMs === 0 ? 0 : Number(waitMs) || DEFAULTS.defaultWaitMs, DEFAULTS.maxWaitMs));
   const deadline = nowFn() + capped;
-  const doSleep = sleepFn || ((ms) => new Promise((r) => setTimeout(r, ms)));
-
-  let ownedClient = null;
-  const activeClient = client || (initialOwners.has(jobId) ? null : (() => {
-    const rt = resolveRuntimeCandidate();
-    ownedClient = createQueueClient(rt);
-    return ownedClient;
-  })());
+  const doSleep = sleepFn || (ms => sleep(ms, undefined, {signal}));
 
   let attempt = initialAttempt;
   let last = null;
-  try {
-    if (ownedClient) {
-      await ownedClient.initialize({ experimentalApi: true });
-    }
+  signal?.throwIfAborted();
+  return withReviewClient(jobId, client, async activeClient => {
     const pollOnceSafe = async (deepScan = false) => {
+      signal?.throwIfAborted();
       try {
         return await pollBoundReviewOnce({ jobId, accountHash, client: activeClient, nowFn, deepScan });
       } catch (err) {
@@ -1222,11 +1228,7 @@ export async function waitForBoundReview({
       waitSliceExhausted: false,
       attemptsUsed: attempt + 1,
     };
-  } finally {
-    if (ownedClient) {
-      await ownedClient.close().catch(() => {});
-    }
-  }
+  });
 }
 
 /**
@@ -1241,9 +1243,21 @@ export async function waitForBoundReviewUntilDone({
   sliceWaitMs = DEFAULTS.maxWaitMs,
   nowFn = Date.now,
   sleepFn = null,
+  deepScanOnFinal = true,
+  signal,
 }) {
   const startMs = nowFn();
   const totalDeadline = startMs + Math.max(0, totalBudgetMs);
+  signal?.throwIfAborted();
+  return withReviewClient(jobId, client, activeClient => runReviewSlices({
+    jobId, accountHash, client:activeClient, startMs, totalDeadline, nowFn, sleepFn, signal, deepScanOnFinal,
+    sliceWaitMs: Math.max(1, Math.min(sliceWaitMs, DEFAULTS.maxWaitMs)),
+  }));
+}
+
+async function runReviewSlices({
+  jobId, accountHash, client, startMs, totalDeadline, nowFn, sleepFn, signal, deepScanOnFinal, sliceWaitMs,
+}) {
   let attempt = 0;
   let last = null;
   let slices = 0;
@@ -1260,7 +1274,8 @@ export async function waitForBoundReviewUntilDone({
       nowFn,
       sleepFn,
       initialAttempt: attempt,
-      deepScanOnFinal: remaining <= sliceWaitMs,
+      deepScanOnFinal: deepScanOnFinal && remaining <= sliceWaitMs,
+      signal,
     });
     attempt = (last.attemptsUsed ?? (attempt + 1));
     if (!last.shouldContinueWaiting) {
@@ -1277,6 +1292,53 @@ export async function waitForBoundReviewUntilDone({
     slicesUsed: slices,
     totalWaitedMs: Math.max(0, nowFn() - startMs),
     message: '已送达，暂未取得最终回复，未重发；之后可说“取回上次结果”或“继续等 Codex”继续查询。',
+  };
+}
+
+// 仅宿主环境可放宽单次等待。未知超时能力时维持已有的 20 秒上限。
+export function reviewWindowMs(env = process.env) {
+  const raw = env.AGY_CODEX_REVIEW_WINDOW_MS;
+  const ms = Number(raw);
+  return /^[1-9]\d{4,5}$/.test(raw) && ms >= DEFAULTS.maxWaitMs && ms <= 120000
+    ? ms : DEFAULTS.maxWaitMs;
+}
+
+// 调用方已核对账号、工作区和稳定会话。总预算绑定原投递时间，跨 MCP 请求和重启不续期。
+export async function waitForBoundReviewWindow({
+  job, accountHash, client = null, nowFn = Date.now, sleepFn = null, signal,
+}) {
+  if (!job || job.route !== 'boundReview' || !accountHash || job.account_hash !== accountHash) {
+    throw new BridgeError(CODES.JOB_NOT_FOUND, '未找到指定回审任务');
+  }
+  signal?.throwIfAborted();
+  const start = job.started_at ?? job.created_at;
+  const now = nowFn();
+  const deadline = Number.isSafeInteger(start) && start > 0 && start <= now
+    ? start + DEFAULTS.boundReviewWaitBudgetMs : now;
+  const windowMs = Math.min(reviewWindowMs(), Math.max(0, deadline - now));
+  const params = {jobId:job.job_id, accountHash, client, nowFn};
+  let data;
+  if (job.result_stored || !shouldContinueWaitingBoundJob(job) || !windowMs) {
+    // 已耗尽时不再连接远端。待核实记录由 result 显式补查。
+    data = job.result_stored ? await pollBoundReviewOnce(params) : formatBoundJobSummary(job);
+    data = {...data, slicesUsed:0, totalWaitedMs:0};
+  } else {
+    data = await waitForBoundReviewUntilDone({
+      ...params, sleepFn, signal, totalBudgetMs:windowMs, deepScanOnFinal:now + windowMs >= deadline,
+    });
+  }
+  const remainingMs = Math.max(0, deadline - nowFn());
+  if (!data.shouldContinueWaiting) return {...data, windowMs, remainingMs, budgetExhausted:false};
+  // 未决时只回传决策所需字段，不反复回传标题、绑定信息、哈希等。
+  const budgetExhausted = remainingMs === 0;
+  return {
+    jobId:job.job_id, route:job.route, state:data.state, phase:data.phase, code:data.code,
+    deliveryState:data.deliveryState, needsRecheck:data.needsRecheck, userCancelConfirmed:false,
+    windowMs, remainingMs, budgetExhausted, slicesUsed:data.slicesUsed, totalWaitedMs:data.totalWaitedMs,
+    shouldContinueWaiting:!budgetExhausted, result:null,
+    message:budgetExhausted
+      ? '已到等待上限，暂未取得最终回复，未重发。可用 result 补查原任务。'
+      : '仍在核实，请继续 wait_auto 等待同一任务，禁止重发。',
   };
 }
 

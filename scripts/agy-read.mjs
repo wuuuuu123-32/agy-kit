@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
-import { DEFAULT_BUDGET, MIN_BUDGET, MAX_BUDGET, batchPathError, readBatchInput, runBatch } from './core/read-batch.mjs';
+import { DEFAULT_BUDGET, MIN_BUDGET, MAX_BUDGET, batchPathError, parseBriefArgs, readBatchInput, runBatch } from './core/read-batch.mjs';
 const MAX_SYMBOL_LINES = 200;
 
 const SENSITIVE_NAME_RE = /^(\.env(\..+)?|id_rsa.*|.*\.pem|.*\.key|.*secret.*|.*credential.*)$/i;
@@ -676,15 +676,25 @@ function parseCliArgs(argv) {
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   const argv = process.argv.slice(2);
-  if (argv.includes('--help') || argv.includes('-h')) {
+  if (argv[0] === '--brief') {
+    try {
+      const {request, workspace} = parseBriefArgs(argv.slice(1));
+      const result = await readSmartBatch(request, workspace);
+      console.log(JSON.stringify(result));
+      if (!result.ok) process.exitCode = 1;
+    } catch {
+      console.log(JSON.stringify({ok:false,error:'invalid_brief',
+        example:'node scripts/agy-read.mjs --brief --outline scripts/agy-map.mjs --range scripts/agy-work.mjs 1:15'}));
+      process.exitCode = 2;
+    }
+  } else if (argv.includes('--help') || argv.includes('-h')) {
     console.log(JSON.stringify({usage:'agy-read.mjs <文件> [--mode outline|symbol|search|range|diff] [--budget 500..24000] [--json]\n' +
       '定位用 --symbol <名称> 或 --pattern <表达式> [--context 0..8]。按行读取用 --range 10:50。\n' +
       '--if-unchanged 按视图跳过重复内容。diff 每次重查，非 Git 文件会保存本地基线预览。\n' +
+      'agy-read.mjs --brief [--workspace 根] [--budget 3000] 可组合 1–6 项 --outline 文件、--range 文件 1:30、--symbol 文件 名称、--search 文件 字面词。输出 JSON，无缓存。\n' +
       'agy-read.mjs --batch --stdin --json [--workspace 根] 读取 1–6 个相对路径，无缓存。支持 outline/symbol/search（字面词）/range，UTF-8 输入 ≤64 KiB。总正文默认 6000，每项至少 500 字符。',
       batchExample:{budget:6000,items:[{id:'entry',file:'scripts/agy-read.mjs',mode:'range',range:'1:12'}]}}));
-    process.exit(0);
-  }
-  if (argv.includes('--batch')) {
+  } else if (argv.includes('--batch')) {
     try {
       const flags = new Set(['--batch','--stdin','--json']);
       let workspace;

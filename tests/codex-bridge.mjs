@@ -701,6 +701,9 @@ test('mcp-server 在 DSH 缺失、报错、正常三种模式下均无阻塞提�
   // 1) DSH 缺失
   const missingRes = await runMcpProbe({ AGY_TANDEM_DIR: path.join(dir, 'does-not-exist') });
   const missingNames = missingRes.list.result.tools.map((x) => x.name);
+  const jobSchema = missingRes.list.result.tools.find(x => x.name === 'codex_job').inputSchema;
+  assert.ok(jobSchema.properties.action.enum.includes('wait_auto'));
+  assert.equal(jobSchema.properties.waitMs.maximum, 20000);
   assert.deepEqual(missingNames.sort(), ['codex_collab', 'codex_consult', 'codex_job', 'codex_preferences', 'codex_status', 'codex_threads']);
   assert.equal(missingRes.status.result.isError, false);
   assert.equal(JSON.parse(missingRes.status.result.content[0].text).ok, true);
