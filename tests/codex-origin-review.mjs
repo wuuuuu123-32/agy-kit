@@ -925,6 +925,48 @@ test('11. 显式新建个人对话：无 [AGY] 前缀、不设只读锁、空白
     assert.equal(rRetry.ok, true);
     assert.equal(rRetry.data.recovered, true);
     assert.equal(cWithTask.calls.filter((c) => c.method === 'thread/start').length, 1);
+
+    // 桌面接手：空线程未列出，创建连接退出后可读。用两条独立连接模拟桌面与桥接。
+    for (const mode of ['send', 'blank', 'open-fails']) {
+      const writer = makePersonalClient({persistBlank:false});
+      const reader = makeFakeQueueClient();
+      const events = [];
+      writer.initialize = async () => events.push('init');
+      writer.close = async () => {
+        events.push('closed');
+        for (const [id, t] of writer.threads) reader.threads.set(id, t);
+      };
+      reader.desktopHandoff = {writer, open:async id => {
+        assert.ok(reader.threads.has(id));
+        assert.equal(reader.queues.size, 0);
+        events.push('open');
+        if (mode === 'open-fails') throw new Error('launch failed');
+      }};
+      const args = {
+        action:mode === 'blank' ? 'create_and_bind' : 'create_bind_and_send',
+        workspace:ws.realPath, agySessionKey:'conv-desktop-' + mode, newTitle:'桌面接手',
+        requestId:'req-desktop-' + mode, taskKind:'plan', handoff:{goal:'隔离验证'},
+      };
+      const create = () => executeCodexBridgeTool('codex_collab', args, {clientOverride:reader});
+      const first = await create();
+      if (mode === 'open-fails') {
+        assert.equal(first.code, CODES.TARGET_UNAVAILABLE);
+        assert.equal((await create()).code, CODES.CREATE_UNCERTAIN);
+      } else {
+        assert.equal(first.ok, true);
+        assert.equal(first.data.desktopOpenRequested, true);
+        assert.equal(first.data.sent, mode === 'send');
+        if (mode === 'send') {
+          assert.equal(first.data.job.deliveryMode, 'queue_rpc');
+          assert.equal((await create()).data.job.jobId, first.data.job.jobId);
+        }
+      }
+      assert.deepEqual(events, ['init','closed','open']);
+      const calls = [...writer.calls, ...reader.calls].map(c=>c.method);
+      assert.equal(calls.filter(m=>m==='thread/start').length, 1);
+      assert.equal(calls.filter(m=>m==='thread/queue/add').length, mode === 'send' ? 1 : 0);
+      assert.ok(!calls.some(m=>['turn/start','thread/resume','turn/interrupt'].includes(m)));
+    }
   } finally {
     if (prevBin === undefined) delete process.env.AGY_CODEX_BIN; else process.env.AGY_CODEX_BIN = prevBin;
     if (prevScenario === undefined) delete process.env.FAKE_CODEX_SCENARIO; else process.env.FAKE_CODEX_SCENARIO = prevScenario;
@@ -1127,7 +1169,7 @@ test('wait_auto 按投递时间跨请求计时，切片共用连接，取消观�
     let r;
     do {
       r = await observe();
-      assert.equal(r.remainingMs, 300000 - (now - start));
+      assert.equal(r.remainingMs, 1200000 - (now - start));
       assert.equal(r.budgetExhausted, false);
       if (r.shouldContinueWaiting) {
         assert.equal(r.slicesUsed, ms / 20000);
@@ -1138,10 +1180,55 @@ test('wait_auto 按投递时间跨请求计时，切片共用连接，取消观�
     assert.equal(r.result.text, '已核实');
     assert.equal(windows, ms === 20000 ? 10 : 4);
     assert.equal(now - start, 184000);
-    now += 300000;
+    now += 1200000;
     assert.equal((await observe()).result.text, '已核实');
     assert.equal(adds, 1);
   }
+});
+
+test('桌面首轮和续轮跨过 5 分钟，持续显示 interrupted 仍自动取回同轮长回复', async () => {
+  const db = openStore(), ws = canonicalizeWorkspace(tmpWsDir);
+  const accountHash = 'acct-desktop-long', hostId = 'host-test-01', sessionKey = 'conv-desktop-long';
+  const targetThreadId = 'th-desktop-long';
+  const binding = upsertReviewBinding(db, {
+    accountHash, hostId, agySessionKey:sessionKey, sourceWorkspaceKey:ws.workspaceKey,
+    topicKey:'default', targetThreadId, displayTitle:'桌面长回复',
+  });
+  const client = makeFakeQueueClient([{id:targetThreadId, turns:[]}]);
+  for (const duration of [367000, 750000]) {
+    const requestId = 'long-' + duration;
+    const {data:{jobId}} = await submitBoundReview({
+      workspace:ws.realPath, accountHash, hostId, sessionKey, binding, client,
+      requestId, intent:'followup', handoff:{goal:'隔离回放'},
+    });
+    const read = () => getJob(db,jobId);
+    const start = read().started_at;
+    const turn = {id:'turn-' + duration, status:'interrupted', items:[{type:'userMessage',clientId:requestId}]};
+    const answer = '长'.repeat(13000) + '结论';
+    let now = start;
+    const sleepFn = async ms => {
+      now += ms;
+      if (now - start >= 8000 && client.queues.size) {
+        client.queues.clear();
+        client.threads.get(targetThreadId).turns.unshift(turn);
+      }
+      if (now - start >= duration && turn.status !== 'completed') {
+        turn.status = 'completed';
+        turn.items.push({type:'agentMessage',id:'final',phase:'final_answer',text:answer});
+      }
+    };
+    let r;
+    do {
+      r = await waitForBoundReviewWindow({job:read(), accountHash, client, nowFn:()=>now, sleepFn});
+      assert.ok(now - start <= duration + 20000);
+      assert.equal(r.budgetExhausted, false);
+    } while (r.shouldContinueWaiting);
+    assert.equal(r.state,'completed');
+    assert.equal(r.result.nextCursor,12000);
+    const tail = await pollBoundReviewOnce({jobId,accountHash,client,cursor:r.result.nextCursor});
+    assert.equal(r.result.text + tail.result.text,answer);
+  }
+  assert.equal(client.calls.filter(c=>c.method==='thread/queue/add').length,2);
 });
 
 test('T1 真实时间线回放：5.6s 瞬态 interrupted 跨越多个 20s 片段至 184s 完成，零误报取消、仅投递一次', async () => {
@@ -1647,7 +1734,8 @@ for (const newer of [true, false]) test('T8 仅释放旧单，不串轮、不重
   } else {
     const t = getJob(db, jobId).updated_at;
     assert.equal((await poll(() => t + 185000)).state, 'running');
-    assert.equal((await poll(() => t + 301000)).shouldContinueWaiting, false);
+    assert.equal((await poll(() => t + 301000)).shouldContinueWaiting, true);
+    assert.equal((await poll(() => t + 1201000)).shouldContinueWaiting, false);
   }
   await send(req + '-next');
   assert.equal(getJob(db, jobId).phase, 'origin_unresolved');

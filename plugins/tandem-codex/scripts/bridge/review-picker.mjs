@@ -1,4 +1,6 @@
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { DEFAULTS, HISTORY_SOURCE_KINDS, resolveBridgePaths } from './constants.mjs';
 import { BridgeError, CODES, shortId } from './errors.mjs';
 import { randomToken } from './crypto.mjs';
@@ -765,10 +767,22 @@ export async function checkPersonalThreadDiscoverable(client, threadId, title = 
   }
 }
 
+// 仅允许把刚创建的线程 ID 交给 Windows 注册的 Codex 协议。正文和标题均不进入命令行。
+export async function openNewDesktopThread(threadId) {
+  if (process.platform !== 'win32' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(threadId)) {
+    throw new BridgeError(CODES.TARGET_UNAVAILABLE, '当前平台或新对话标识不支持桌面接手');
+  }
+  const shell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  await promisify(execFile)(shell, [
+    '-NoProfile', '-NonInteractive', '-Command',
+    `Start-Process -FilePath 'codex://threads/${threadId}' -ErrorAction Stop`,
+  ], { windowsHide: true, timeout: 10000 });
+}
+
 /**
  * 显式创建独立个人 Codex 桌面对话（不 fork、不继承历史、不用 [AGY] 前缀、不用 scratchCwd、不设只读锁死策略）。
  * 若提供 initialPromptText，则仅发送真实任务作为唯一首条消息（不发占位消息）；
- * 完成后立即由调用方关闭 client 释放 writer 锁，保证桌面端可继续自由输入。
+ * 桌面接手时不传首条消息，先关闭创建进程，再通过独立连接排队。
  */
 export async function createAndVerifyPersonalThread({
   client,

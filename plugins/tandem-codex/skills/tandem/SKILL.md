@@ -46,13 +46,14 @@ description: AGY-Codex 官方桥接与个人对话协作。凡用户说「绑定
 ## 四、等待、回执与通道说明
 1. **有界持续等待与回收（严禁早退、严禁重发）**：
    - `codex_collab` 投递成功返回 `job` 后，简短提示“已送达《对话名》，正在等待审核/处理”，**随后只追踪该 `jobId`**，绝不再调 `bind_and_send`/`send`/`fork`/`turn/start`。
-   - 绑定回审用 `codex_job(action="wait_auto", jobId=..., workspace=..., agySessionKey=...)`，沿用投递时的项目和会话。总预算从原投递算 5 分钟。可先处理不依赖审核结论的工作。普通非绑定任务仍用 `wait`。
+   - 绑定回审用 `codex_job(action="wait_auto", jobId=..., workspace=..., agySessionKey=...)`，沿用投递时的项目和会话。从原投递算，排队最多 5 分钟，定位到执行轮后最多 20 分钟。按工具回执继续，可先处理不依赖审核结论的工作。普通非绑定任务仍用 `wait`。
+   - 新建返回 `desktopOpenRequested=true` 表示已请求桌面打开该对话。只按原任务回执判断进度，不要求用户刷新、切换窗口或转述答案。若桌面打开失败，保留原目标，不自行重建或改投。
    - 仅在 `shouldContinueWaiting=true` 时继续 `wait_auto` 等同一任务，无需每轮汇报。传输超时、单次 `interrupted` 或缓存状态都不能证明取消。传输超时用原身份及原编号 `result` 补查，禁止重发。预算耗尽后如用户明确要求继续等，先 `result`，仍未完成再用 `wait` 短查，勿循环已过期的 `wait_auto`。
    - 仅当出现以下之一才停止等待：
      - 拿到 `completed` 最终正文（若 `result.nextCursor` 非空，继续 `codex_job(action="result", cursor=...)` 取完剩余页后再汇报一次，避免漏掉末尾修复条件）；
      - `userCancelConfirmed=true`（用户确认撤回或停止本地等待）；
      - `MIXED_USER_TURN`、`turn_id_conflict`、权限/账号不匹配或确认失败；
-     - 达到 5 分钟总预算：如实说“已送达，暂未取得最终回复，未重发”，提示可说“取回上次结果 / 继续等 Codex”（无后台常驻机制时不得承诺“后台会自动通知”）。
+     - 收到 `budgetExhausted=true` 时先用原编号 `result` 补查一次。仍未决再如实说明是否还在排队或已开始但未取得最终回复，提示可说“取回上次结果 / 继续等 Codex”。不得承诺后台自动通知。
    - 若用户中途要求停止等待，调 `codex_job(action="cancel", jobId=..., agySessionKey=...)` 并说明已停止本地等待（不会发 `turn/interrupt`，原 Codex 仍可能继续）。
 2. **回复状态必须区分清楚**（展示实际对话标题，无需把 job ID 和 RPC 状态码刷满聊天）：
    - `已绑定，未发送`

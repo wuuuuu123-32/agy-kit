@@ -23,6 +23,7 @@ export const DEFAULTS = Object.freeze({
   queuePollIntervalMs: 2000,
   queueSettleGraceMs: 20000,
   boundReviewWaitBudgetMs: 5 * 60 * 1000,
+  boundTurnWaitBudgetMs: 20 * 60 * 1000,
   boundReviewBackoffScheduleMs: Object.freeze([2000, 3000, 5000, 8000, 10000]),
   boundReviewMaxTurnScanPages: 4,
   probeCacheTtlMs: 5 * 60 * 1000,

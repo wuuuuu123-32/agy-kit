@@ -71,6 +71,7 @@ import {
   formatRelativeTime,
   listRecentPersonalThreads,
   matchPersonalThreadByTitle,
+  openNewDesktopThread,
   selectFromPickerSnapshot,
   verifyPersonalTargetThread,
 } from './review-picker.mjs';
@@ -348,7 +349,7 @@ export const CODEX_TOOL_DEFINITIONS = [
   },
   {
     name: 'codex_job',
-    description: '绑定回审优先 wait_auto，传 workspace 和 agySessionKey，按原投递计时共 5 分钟，shouldContinueWaiting=true 时仅追踪原 jobId。普通任务用 wait（上限 20 秒）。status 查缓存，result 补查和分页，cancel 安全撤回或停止等待。禁止重发。',
+    description: '绑定回审优先 wait_auto，传 workspace 和 agySessionKey。从原投递算，排队 5 分钟，已定位执行轮最多 20 分钟。shouldContinueWaiting=true 时继续追踪原 jobId，无需用户刷新。普通任务用 wait（上限 20 秒）。status 查缓存，result 补查和分页，cancel 安全撤回或停止等待。禁止重发。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -523,6 +524,14 @@ async function handleCreatePersonalThreadAndOptionallySend({
   let rec = reqId
     ? getPendingPersonalCreateByRequest(db, { accountHash, hostId, requestId: reqId })
     : findActivePendingPersonalCreate(db, { accountHash, hostId, agySessionKey: sessionKey, topicKey });
+  if (rec && (rec.agy_session_key !== sessionKey || rec.workspace_key !== ws.workspaceKey)) {
+    throw new BridgeError(CODES.REQUEST_CONFLICT, '新建请求与原会话或工作区不匹配');
+  }
+  if (rec?.state === 'desktop_pending') {
+    return fail(CODES.CREATE_UNCERTAIN, '已有新对话正在交接或未确认完成，请按原任务核实，禁止重新创建或投递。', {
+      targetThreadShort: shortId(rec.target_thread_id, 8),
+    });
+  }
   if (rec && rec.state === 'bound' && rec.target_thread_id) {
     const existingBinding = findActiveReviewBinding(db, {
       accountHash, hostId, agySessionKey: sessionKey, topicKey, includePaused: true,
@@ -564,8 +573,15 @@ async function handleCreatePersonalThreadAndOptionallySend({
       await ownedClient.initialize({ experimentalApi: true });
     }
 
-    // 情况 1：只创建并绑定（不发消息、不消耗回复、不发占位消息）
-    if (!pendingTask) {
+    // 桌面接手只由本机显式启用，不接受工具参数开启。已存在的创建记录不另开窗口。
+    const desktop = !rec && (clientOverride ? clientOverride.desktopHandoff :
+      process.platform === 'win32' && process.env.AGY_CODEX_DESKTOP_HANDOFF === '1' &&
+      !process.env.FAKE_CODEX_SCENARIO && {
+        writer: createQueueClient(resolveRuntimeCandidate({workspace: ws.realPath})),
+        open: openNewDesktopThread,
+      });
+    if (!pendingTask || desktop) {
+      if (pendingTask) sanitizeHandoff(pendingTask.intent, pendingTask.handoff, ws.realPath);
       if (!rec) {
         rec = savePendingPersonalCreate(db, {
           accountHash,
@@ -579,20 +595,39 @@ async function handleCreatePersonalThreadAndOptionallySend({
           state: 'creating',
         });
       }
-      const created = await createAndVerifyPersonalThread({
-        client,
-        workspaceRealPath: ws.realPath,
-        title: effectiveTitle,
-        initialPromptText: null,
-        existingThreadId: rec.target_thread_id || null,
-      });
+      let created;
+      try {
+        if (desktop) await desktop.writer.initialize({ experimentalApi: true });
+        created = await createAndVerifyPersonalThread({
+          client: desktop ? desktop.writer : client,
+          workspaceRealPath: ws.realPath,
+          title: effectiveTitle,
+          existingThreadId: rec.target_thread_id || null,
+        });
+      } finally {
+        if (desktop) await desktop.writer.close();
+      }
       updatePendingPersonalCreate(db, rec.create_id, {
         target_thread_id: created.threadId,
-        state: created.discoverable ? 'created' : 'pending_first_message',
-        last_error: created.discoverable ? null : 'PERSONAL_THREAD_REQUIRES_FIRST_MESSAGE',
+        state: desktop ? 'desktop_pending' : created.discoverable ? 'created' : 'pending_first_message',
+        last_error: desktop || created.discoverable ? null : 'PERSONAL_THREAD_REQUIRES_FIRST_MESSAGE',
       });
 
-      if (!created.readable || !created.discoverable) {
+      if (desktop) {
+        // 空对话可能不在列表里。创建进程退出后通过独立连接按 ID 验证持久性。
+        const target = await verifyPersonalTargetThread(client, created.threadId);
+        if (target.threadId !== created.threadId || !target.cwdRaw ||
+            canonicalizeWorkspace(target.cwdRaw).workspaceKey !== ws.workspaceKey) {
+          throw new BridgeError(CODES.THREAD_CHANGED, '新对话的标识或项目不一致，未打开、未投递');
+        }
+        try {
+          await desktop.open(created.threadId);
+        } catch {
+          return fail(CODES.TARGET_UNAVAILABLE, '新对话已创建，桌面打开失败。保留原绑定，未发消息，禁止重复创建。', {
+            sent: false, targetThreadShort: created.threadShort,
+          });
+        }
+      } else if (!created.readable || !created.discoverable) {
         return fail(
           CODES.PERSONAL_THREAD_REQUIRES_FIRST_MESSAGE,
           `当前 Codex 桌面要求发送第一条真实消息后才会持久化并出现在对话列表中。为避免发送占位消息或谎报已绑定，已保留待建意图「${created.title}」；请给出第一条实际任务（我会在新建时直接作为首条发送），或在 Codex 桌面手动建好后按名称绑定。`,
@@ -619,6 +654,21 @@ async function handleCreatePersonalThreadAndOptionallySend({
         displayTitle: created.title,
         allowedArtifactRoots,
       });
+      if (pendingTask) {
+        const sub = await submitBoundReview({
+          ...pendingTask, workspace: ws.realPath, binding: saved, sessionKey, accountHash, hostId, client,
+        });
+        updatePendingPersonalCreate(db, rec.create_id, { state: 'bound', job_id: sub.data.jobId, last_error: null });
+        const accepted = sub.code === CODES.ACCEPTED;
+        return ok(sub.code, {
+          paired: true, created: true, sent: accepted, desktopOpenRequested: true,
+          bindingId: saved.binding_id, revision: saved.revision, title: saved.display_title,
+          targetThreadShort: created.threadShort, targetWorkspaceShort: saved.target_workspace_short,
+          deliveryState: sub.data.deliveryState, deliveryLabel: sub.data.deliveryLabel, job: sub.data,
+          nextStep: accepted ? buildWaitNextStepHint(saved.display_title, sub.data.jobId)
+            : '仅按原 jobId 用 result 核对，禁止重发或再次新建。',
+        });
+      }
       updatePendingPersonalCreate(db, rec.create_id, { state: 'bound', last_error: null });
       return ok(CODES.OK, {
         paired: true,
@@ -632,7 +682,10 @@ async function handleCreatePersonalThreadAndOptionallySend({
         targetThreadShort: shortId(saved.target_thread_id, 8),
         targetWorkspaceShort: saved.target_workspace_short,
         deliveryMode: saved.delivery_mode,
-        note: cap.supported
+        ...(desktop ? { desktopOpenRequested: true, discoverableInList: created.discoverable } : {}),
+        note: desktop && cap.supported
+          ? '已请求桌面打开并绑定，未发送消息。首条实际任务后才可能出现在列表。'
+          : cap.supported
           ? '已创建并绑定独立个人 Codex 对话（未发送占位消息、未继承旧历史）。'
           : '已创建并绑定，但当前运行时暂不支持自动队列投递。',
       });

@@ -15,15 +15,18 @@ import { createQueueClient, resolveRuntimeCandidate } from './runtime.mjs';
 import { selectFinalAnswerFromItems } from './worker.mjs';
 
 // turn/start 的宿主必须活到该轮结束，不能跟随 MCP 等待片结束。
-// 只登记正在执行的首轮；不保存提示词，也不启动常驻轮询器。
+// 仅在首轮执行期间保留连接。完成通知丢失时，即使 AGY 暂停等待也要释放写入权。
 const initialOwners = new Map();
 export function retainInitialTurn(client, job) {
   const id = job.job_id;
   return new Promise(resolve => {
     let settled = false;
+    let timer;
+    let probing = null;
     const finish = async (disconnected = false) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       client.off('notification', onEvent);
       client.off('disconnect', onDisconnect);
       let result = null;
@@ -34,9 +37,9 @@ export function retainInitialTurn(client, job) {
       } catch {
         // 已投递，正文尚未落盘时仍可按原 jobId recover。
       } finally {
+        await client.close().catch(() => {});
         initialOwners.delete(id);
         resolve(result);
-        await client.close().catch(() => {});
       }
     };
     const onDisconnect = () => void finish(true);
@@ -44,17 +47,26 @@ export function retainInitialTurn(client, job) {
       if (msg?.method === 'turn/completed' && msg.params?.threadId === job.target_thread_id
           && msg.params?.turn?.id === job.target_turn_id) void finish();
     };
-    // 等待者和 recover 也能用原连接补查，避免通知丢失后永远卡在内存中。
-    initialOwners.set(id, {
-      client,
-      async probe() {
-        if (settled) return;
-        const { match } = await scanTurnsForClientMessage(client, job.target_thread_id,
-          job.client_user_message_id, { expectedTurnId: job.target_turn_id });
-        if (match.turnId === job.target_turn_id &&
-            ['completed', 'failed', 'answer_uncertain'].includes(match.status)) await finish();
-      },
-    });
+    const probe = () => {
+      if (settled || probing) return probing;
+      clearTimeout(timer);
+      probing = scanTurnsForClientMessage(client, job.target_thread_id,
+        job.client_user_message_id, { expectedTurnId: job.target_turn_id })
+        .then(({ match }) => {
+          if (match.turnId === job.target_turn_id &&
+              ['completed', 'failed', 'answer_uncertain'].includes(match.status)) return finish();
+        }).finally(() => {
+          probing = null;
+          if (!settled) scheduleProbe();
+        });
+      return probing;
+    };
+    const scheduleProbe = () => {
+      timer = setTimeout(() => { probe()?.catch(() => {}); }, DEFAULTS.maxWaitMs);
+      timer.unref();
+    };
+    initialOwners.set(id, { client, probe });
+    scheduleProbe();
     client.on('notification', onEvent);
     client.once('disconnect', onDisconnect);
     if (client.closed) onDisconnect();
@@ -834,7 +846,7 @@ export async function pollBoundReviewOnce({
   // 其他 app-server 读取尚未落盘的首轮可能误见 interrupted。
   const owner = initialOwners.get(jobId);
   if (owner && owner.client !== client) {
-    if (deepScan || nowFn() - job.started_at > DEFAULTS.maxWaitMs) await owner.probe();
+    if (deepScan) await owner.probe();
     const latest = getJob(db, jobId);
     if (latest?.result_stored) {
       const cached = loadEncryptedResult(jobId);
@@ -971,7 +983,7 @@ export async function pollBoundReviewOnce({
       : m.status === 'answer_uncertain' ? 'verifying_final_answer' : null;
     if (verifyingPhase && job.target_turn_id && m.turnId === job.target_turn_id &&
         job.phase === verifyingPhase && !initialOwners.has(jobId) &&
-        (newerCompleted || nowFn() - job.updated_at >= DEFAULTS.boundReviewWaitBudgetMs)) {
+        (newerCompleted || nowFn() - job.updated_at >= boundWaitBudget(job))) {
       const tx = applyBoundPollTransition(db, jobId, {
         expectedPhase: job.phase, expectedUpdated: job.updated_at, target_turn_id: m.turnId,
         state: 'uncertain', phase: 'origin_unresolved', delivery_state: 'paused',
@@ -1303,6 +1315,13 @@ export function reviewWindowMs(env = process.env) {
     ? ms : DEFAULTS.maxWaitMs;
 }
 
+// 跨进程读正在执行的轮次可能一直显示 interrupted。已定位原轮才延长等待，
+// 单纯排队或完成后正文仍有歧义时，不额外空等。
+function boundWaitBudget(job) {
+  return job?.target_turn_id && job.phase !== 'verifying_final_answer'
+    ? DEFAULTS.boundTurnWaitBudgetMs : DEFAULTS.boundReviewWaitBudgetMs;
+}
+
 // 调用方已核对账号、工作区和稳定会话。总预算绑定原投递时间，跨 MCP 请求和重启不续期。
 export async function waitForBoundReviewWindow({
   job, accountHash, client = null, nowFn = Date.now, sleepFn = null, signal,
@@ -1313,8 +1332,8 @@ export async function waitForBoundReviewWindow({
   signal?.throwIfAborted();
   const start = job.started_at ?? job.created_at;
   const now = nowFn();
-  const deadline = Number.isSafeInteger(start) && start > 0 && start <= now
-    ? start + DEFAULTS.boundReviewWaitBudgetMs : now;
+  const validStart = Number.isSafeInteger(start) && start > 0 && start <= now;
+  const deadline = validStart ? start + boundWaitBudget(job) : now;
   const windowMs = Math.min(reviewWindowMs(), Math.max(0, deadline - now));
   const params = {jobId:job.job_id, accountHash, client, nowFn};
   let data;
@@ -1327,7 +1346,9 @@ export async function waitForBoundReviewWindow({
       ...params, sleepFn, signal, totalBudgetMs:windowMs, deepScanOnFinal:now + windowMs >= deadline,
     });
   }
-  const remainingMs = Math.max(0, deadline - nowFn());
+  // 本窗口内可能刚从排队进入执行，包括恰好在第 5 分钟出队。
+  const latest = getJob(openStore(), job.job_id);
+  const remainingMs = validStart ? Math.max(0, start + boundWaitBudget(latest) - nowFn()) : 0;
   if (!data.shouldContinueWaiting) return {...data, windowMs, remainingMs, budgetExhausted:false};
   // 未决时只回传决策所需字段，不反复回传标题、绑定信息、哈希等。
   const budgetExhausted = remainingMs === 0;
@@ -1338,7 +1359,7 @@ export async function waitForBoundReviewWindow({
     shouldContinueWaiting:!budgetExhausted, result:null,
     message:budgetExhausted
       ? '已到等待上限，暂未取得最终回复，未重发。可用 result 补查原任务。'
-      : '仍在核实，请继续 wait_auto 等待同一任务，禁止重发。',
+      : '继续 wait_auto 等待同一任务，无需用户切换或刷新桌面对话，禁止重发。',
   };
 }
 
