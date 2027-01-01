@@ -146,9 +146,11 @@ export function scanJobStats(geminiHome, workspace, cutoff, env = process.env, n
     if ((!live && !inRoot(geminiHome,dir)) || !fs.existsSync(dir)) continue;
     try {
       plain(dir,true);
-      const files = fs.readdirSync(dir);
+      const files = fs.readdirSync(dir, {withFileTypes: true});
       sources++;
-      for (const f of files) {
+      for (const entry of files) {
+        if (entry.isDirectory()) continue;
+        const f = entry.name;
         if (!/^(dr|gl)_\d{8}_\d{6}_[a-f0-9]{6}\.json$/i.test(f)) continue;
         try {
           const m = json(path.join(dir,f));

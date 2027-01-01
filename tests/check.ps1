@@ -378,3 +378,5 @@ node --test tests/v202-package.mjs
 if ($LASTEXITCODE) { throw 'v202 failed' }
 node --test tests/v202-matrix.mjs
 if ($LASTEXITCODE) { throw 'v202 failed' }
+node --test tests/v202-p2-opt.mjs
+if ($LASTEXITCODE) { throw 'v202 p2-opt failed' }

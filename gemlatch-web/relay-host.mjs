@@ -17,6 +17,22 @@ import {probeLiveGeminiWindow,createLocalContinueTransport} from './relay-win-ui
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const norm=p=>path.resolve(p).replaceAll('\\','/').toLowerCase();
 const ttl=15000;
+export const POLL_MIN_MS=1000;
+export const POLL_IDLE_BASE_MS=1500;
+export const POLL_MAX_IDLE_MS=3000;
+// 仅在无热活动（无变更、无写入、无新任务、无待决续跑探针）时温和退避，上限 3000ms 以对齐心跳节拍。
+export function nextPollDelay({activeCount=0,hot=false,idleMs=0,hasPending=false}={}){
+  if(hasPending||(activeCount>0&&hot))return POLL_MIN_MS;
+  const idle=Math.max(0,Number(idleMs)||0);
+  if(activeCount>0){
+    if(idle>=60000)return POLL_MAX_IDLE_MS;
+    if(idle>=15000)return 2000;
+    return POLL_MIN_MS;
+  }
+  if(idle>=90000)return POLL_MAX_IDLE_MS;
+  if(idle>=30000)return 2500;
+  return POLL_IDLE_BASE_MS;
+}
 const check=(ok,code)=>{if(!ok)throw Error(code);};
 const dbFile=(file)=>{
   for(const suffix of ['','-journal','-wal','-shm']){
@@ -56,7 +72,10 @@ function registry(sc,mode='read'){
       'CREATE TABLE IF NOT EXISTS host(id INTEGER PRIMARY KEY,owner TEXT,pid INTEGER,born INTEGER,beat INTEGER);'+
       'CREATE TABLE IF NOT EXISTS jobs(job TEXT PRIMARY KEY,round TEXT,until_ms INTEGER,phase TEXT,owner TEXT,last_ok INTEGER,error TEXT,auto_continue_status TEXT,auto_continue_at INTEGER);'+
       'CREATE TABLE IF NOT EXISTS host_events(id INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER,kind TEXT,owner TEXT,pid INTEGER,ppid INTEGER,proc_born INTEGER,reason TEXT,last_scan_at INTEGER);'+
-      'CREATE TABLE IF NOT EXISTS jobs_history(id INTEGER PRIMARY KEY AUTOINCREMENT,job TEXT,round TEXT,phase TEXT,archived_at INTEGER,reason TEXT);');
+      'CREATE TABLE IF NOT EXISTS jobs_history(id INTEGER PRIMARY KEY AUTOINCREMENT,job TEXT,round TEXT,phase TEXT,archived_at INTEGER,reason TEXT);'+
+      'CREATE INDEX IF NOT EXISTS idx_jobs_phase_last_ok ON jobs(phase,last_ok);'+
+      'CREATE INDEX IF NOT EXISTS idx_jobs_owner_phase ON jobs(owner,phase);'+
+      'CREATE INDEX IF NOT EXISTS idx_jobs_history_job_at ON jobs_history(job,archived_at);');
     // 兼容迁移旧版 jobs 表
     const cols=new Set(db.prepare('PRAGMA table_info(jobs)').all().map(c=>c.name));
     if(!cols.has('auto_continue_status'))db.exec('ALTER TABLE jobs ADD COLUMN auto_continue_status TEXT');
@@ -88,26 +107,26 @@ function instrument(db,owner,id,phase,error=null){
 async function tick(sc,db,h,row,autoOpts={}){
   const {job:id,round}=row;
   const {loc,m}=scopedJob(sc,id,round);
-  if(m.status==='verified'||m.relay_cleaned){instrument(db,h,id,'collected');return;}
+  if(m.status==='verified'||m.relay_cleaned){instrument(db,h,id,'collected');return {hot:true};}
   const j=journal(loc.db,id,{namespace:sc.key});
   try{
     let s=j.read();
     if(s?.round&&s.round!==round)throw Error('round_changed');
     if(s?.stop||['format_ready','invalid','send_unknown','resume_unresolved'].includes(s?.state)){
-      instrument(db,h,id,s.stop?'stopped':s.state);return;
+      instrument(db,h,id,s.stop?'stopped':s.state);return {hot:true};
     }
     if(Date.now()>=row.until_ms){
-      j.release(h,'expired');instrument(db,h,id,'expired');return;
+      j.release(h,'expired');instrument(db,h,id,'expired');return {hot:true};
     }
     let fresh=false;
     if(s?.owner!==h){
       s=j.claim(round,m.units.length,h);
-      if(!s){instrument(db,h,id,'lease_wait');return;}
+      if(!s){instrument(db,h,id,'lease_wait');return {hot:true};}
       fresh=true;
     }
     const now=Date.now();
     const wake=now-s.beat>30000;
-    if(wake){s=j.markWakeRescan(h,now);if(!s)return;}
+    if(wake){s=j.markWakeRescan(h,now);if(!s)return {hot:true};}
     let sample=await scanAsync(loc,s,now,{forceHash:fresh||wake});
     // Cached metadata alone must not certify completion.
     if(sample.ok===m.units.length){
@@ -116,10 +135,16 @@ async function tick(sc,db,h,row,autoOpts={}){
       sample=checked;
     }
     const cur=query(db);
-    if(!live(cur)||cur.owner!==h||!rowActive(entry(db,id)))return;
+    if(!live(cur)||cur.owner!==h||!rowActive(entry(db,id)))return {hot:true};
     const next=j.sample(h,s.rev,sample);
-    if(!next)return; // concurrent control event: re-read next tick
+    if(!next)return {hot:true}; // concurrent control event: re-read next tick
     instrument(db,h,id,next.owner?'observing':next.state);
+    const lastRefBase=Math.max(next.sentAt||0,next.progress||0,next.continuedAt||0,next.resumedFromSleepAt||0);
+    let hot=Boolean(
+      fresh||wake||sample.changed||sample.writing||sample.ok<sample.files||
+      !next.owner||next.state==='check_stall'||next.rev<4||
+      (lastRefBase>0&&Date.now()-lastRefBase<15000)
+    );
 
     // 可选受限断联自动续跑（默认关闭，仅在显式 --auto-continue 时启用；同一串行 tick 内执行，零 rev 冲突）
     if(!autoOpts.signal?.aborted&&autoOpts.autoContinue&&next.owner&&next.sentAt&&next.binding&&next.sessionMeta){
@@ -158,7 +183,7 @@ async function tick(sc,db,h,row,autoOpts={}){
           if(next.state==='check_stall'){
             db.prepare("UPDATE jobs SET auto_continue_status='held',hold_reason='quiet',auto_continue_at=? WHERE job=?").run(Date.now(),id);
           }
-          return;
+          return {hot};
         }
         const silentTracker=autoOpts.silentTracker;
         const silentDetectedMap=autoOpts.silentDetectedMap;
@@ -193,6 +218,7 @@ async function tick(sc,db,h,row,autoOpts={}){
             const ev=await probeFn();
             if(ev&&ev.sameAccount&&ev.sameWindow&&ev.sameConversation&&ev.notGenerating&&ev.unlocked){
               if(ev.explicitDisconnect){
+                hot=true;
                 silentDetectedMap?.delete(id);
                 silentTracker?.delete(id);
                 j.signal('ended',round,{binding:next.binding,scoped:true,graceMs:policy.fastGraceMs});
@@ -200,6 +226,7 @@ async function tick(sc,db,h,row,autoOpts={}){
               }else if(policy.allowSilentStall&&ev.draftEmpty&&(ev.domTextDigest||ev.silentStall)){
                 const nowMs=Date.now();
                 if(ev.silentStall&&!ev.domTextDigest){
+                  hot=true;
                   silentDetectedMap?.set(id,true);
                   j.signal('ended',round,{binding:next.binding,scoped:true,graceMs:policy.fastGraceMs});
                   recordHostEvent(db,'silent_stall_detected',h,autoOpts.procBorn,null,nowMs);
@@ -207,6 +234,7 @@ async function tick(sc,db,h,row,autoOpts={}){
                   const prev=silentTracker?.get(id);
                   if(prev&&prev.digest===ev.domTextDigest){
                     if(nowMs-prev.since>=policy.silentConfirmMs&&nowMs-lastRef>=policy.silentIdleMs){
+                      hot=true;
                       silentDetectedMap?.set(id,true);
                       j.signal('ended',round,{binding:next.binding,scoped:true,graceMs:policy.fastGraceMs});
                       recordHostEvent(db,'silent_stall_detected',h,autoOpts.procBorn,null,nowMs);
@@ -267,6 +295,7 @@ async function tick(sc,db,h,row,autoOpts={}){
             .run(st,Date.now(),reason,id,round,h);
           recordHostEvent(db,'auto_continue_'+st,h,autoOpts.procBorn,reason||outcome,Date.now());
           if(st==='accepted'){
+            hot=true;
             silentTracker?.delete(id);
             silentDetectedMap?.delete(id);
             instrument(db,h,id,'observing');
@@ -274,6 +303,7 @@ async function tick(sc,db,h,row,autoOpts={}){
         }
       }
     }
+    return {hot};
   }catch(e){j.release(h,'observer_error');throw e;}
   finally{j.close();}
 }
@@ -339,6 +369,9 @@ export async function serve(sc,{signal,onReady=()=>{},autoContinue=false,continu
     recordHostEvent(db,'host_ready',owner,now,autoContinue?'auto_continue_on':null,null);
     onReady({ok:true,state:'host_ready',pid:process.pid,autoContinue:Boolean(autoContinue)});
     let beat=now;
+    let lastHotAt=now;
+    let prevActiveCount=0;
+    const jobHot=new Map();
     while(!signal?.aborted){
       const t=Date.now();
       if(t<beat){exitReason='clock_skew';recordHostEvent(db,'clock_skew',owner,now,'clock_skew',lastScanAt);throw Error('clock_skew');}
@@ -352,16 +385,47 @@ export async function serve(sc,{signal,onReady=()=>{},autoContinue=false,continu
       }
       if(query(db)?.owner!==owner){exitReason='host_fenced';break;}
       const rows=db.prepare("SELECT * FROM jobs WHERE phase IN ('queued','observing','lease_wait') ORDER BY last_ok ASC LIMIT 32").all();
+      const activeIds=new Set();
+      let roundHot=false;
       for(const row of rows){
         if(sc.inline&&row.job!==sc.inline.job)continue;
+        activeIds.add(row.job);
+        if(row.phase!=='observing'||jobHot.get(row.job)===true)roundHot=true;
         if(pending.has(row.job))continue;
         lastScanAt=Date.now();
         const p=tick(sc,db,owner,row,autoOpts)
-          .catch(e=>instrument(db,owner,row.job,'observer_error',briefError(e)))
+          .then(res=>{
+            const isHot=Boolean(res?.hot);
+            jobHot.set(row.job,isHot);
+            if(isHot)lastHotAt=Date.now();
+          })
+          .catch(e=>{
+            jobHot.set(row.job,true);
+            lastHotAt=Date.now();
+            instrument(db,owner,row.job,'observer_error',briefError(e));
+          })
           .finally(()=>pending.delete(row.job));
         pending.set(row.job,p);
       }
-      await delay(rows.length?1000:1500);
+      for(const k of jobHot.keys())if(!activeIds.has(k))jobHot.delete(k);
+      if(activeIds.size>0){
+        if(roundHot||prevActiveCount===0)lastHotAt=Date.now();
+      }else if(prevActiveCount>0){
+        lastHotAt=Date.now();
+      }
+      prevActiveCount=activeIds.size;
+      const waitMs=nextPollDelay({
+        activeCount:activeIds.size,
+        hot:roundHot,
+        idleMs:Date.now()-lastHotAt,
+        hasPending:pending.size>0,
+      });
+      try{
+        await delay(waitMs,undefined,signal?{signal}:undefined);
+      }catch(e){
+        if(signal?.aborted)break;
+        throw e;
+      }
     }
   }catch(e){
     exitReason=/^[a-z_]{3,40}$/.test(e?.message||'')?e.message:'error';

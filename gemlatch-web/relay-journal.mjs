@@ -65,6 +65,7 @@ export function journal(file,job,{readOnly=false,clock=Date.now,namespace='local
       created_at INTEGER NOT NULL,
       acked_at INTEGER DEFAULT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_window_events_round_at ON window_events (round, at);
   `);
   function hasOutboxTable() {
     const row = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='outbox'").get();

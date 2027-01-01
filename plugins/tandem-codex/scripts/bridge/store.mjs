@@ -179,6 +179,12 @@ function initSchema(db) {
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_topics_key
       ON topics (account_hash, workspace_key, topic_key, topic_kind);
+    CREATE INDEX IF NOT EXISTS idx_jobs_updated_purpose
+      ON jobs (updated_at, purpose);
+    CREATE INDEX IF NOT EXISTS idx_jobs_binding_created
+      ON jobs (binding_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_jobs_target_route_state
+      ON jobs (target_thread_id, route, state);
 
     CREATE TABLE IF NOT EXISTS session_pointers (
       account_hash TEXT NOT NULL,

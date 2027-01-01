@@ -54,6 +54,7 @@ const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks (parent_task_id);
   CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks (state);
   CREATE INDEX IF NOT EXISTS idx_tasks_ws ON tasks (workspace_key, updated_at);
+  CREATE INDEX IF NOT EXISTS idx_tasks_ws_branch_state ON tasks (workspace_key, is_git, git_branch, state, updated_at);
 
   CREATE TABLE IF NOT EXISTS session_focus (
     session_key TEXT PRIMARY KEY,
@@ -68,6 +69,7 @@ const SCHEMA_SQL = `
     result_json TEXT NOT NULL,
     created_at INTEGER NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS idx_task_ops_task ON task_operations (task_id);
 
   CREATE TABLE IF NOT EXISTS task_evidence (
     task_id TEXT NOT NULL,
@@ -89,6 +91,7 @@ const SCHEMA_SQL = `
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (task_id, backend, job_id)
   );
+  CREATE INDEX IF NOT EXISTS idx_task_job_refs_job ON task_job_refs (backend, job_id);
 
   CREATE TABLE IF NOT EXISTS preferences (
     pref_id TEXT PRIMARY KEY,
@@ -163,6 +166,12 @@ const SCHEMA_SQL = `
   );
 `;
 
+const INDEX_SQL = `
+  CREATE INDEX IF NOT EXISTS idx_tasks_ws_branch_state ON tasks (workspace_key, is_git, git_branch, state, updated_at);
+  CREATE INDEX IF NOT EXISTS idx_task_ops_task ON task_operations (task_id);
+  CREATE INDEX IF NOT EXISTS idx_task_job_refs_job ON task_job_refs (backend, job_id);
+`;
+
 function backupDbFile(dbPath) {
   if (!fs.existsSync(dbPath)) return null;
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -228,6 +237,9 @@ export function openWorkDb({ create = false, dbPath = '' } = {}) {
       db.close();
       throw err;
     }
+  } else if (create && existingVersion === CURRENT_SCHEMA_VERSION) {
+    // 幂等补齐新增二级索引，不升级 schemaVersion，保持只读兼容性。
+    try { db.exec(INDEX_SQL); } catch {}
   }
 
   return Object.assign(db, {

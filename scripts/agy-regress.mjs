@@ -146,11 +146,11 @@ const groups = [
       'gemlatch-web/relay-scan.mjs','gemlatch-web/relay-host.mjs','gemlatch-web/desktop-relay.mjs',
       'gemlatch-web/relay-watch.mjs','gemlatch-web/relay-journal.mjs','gemlatch-web/relay-policy.mjs',
       'tests/relay-host.mjs','tests/relay-continue.mjs','tests/relay-watch.mjs',
-      'tests/relay-m1.mjs','tests/relay-m2.mjs','tests/relay-r2.mjs',
+      'tests/relay-m1.mjs','tests/relay-m2.mjs','tests/relay-r2.mjs','tests/v202-p2-opt.mjs',
     ],
     tests: [
       'tests/relay-host.mjs','tests/relay-continue.mjs','tests/relay-watch.mjs','tests/relay-m1.mjs',
-      'tests/relay-m2.mjs','tests/relay-r2.mjs','tests/v194-desktop-relay.mjs',
+      'tests/relay-m2.mjs','tests/relay-r2.mjs','tests/v194-desktop-relay.mjs','tests/v202-p2-opt.mjs',
     ],
   },
   {
