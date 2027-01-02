@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "skills": {
+    "codex-delegate": {
+      "description": {
+        "mode": "replace",
+        "value": "按需外挂：当用户明确点名交给 Codex / GPT 跑，或需要把目录隔离、互不依赖的长任务分流给本机 Codex CLI（最多 3 路并行）以节省主力额度时使用。常规并行调研、前端验证或常规多文件改造优先使用 Antigravity 原生 invoke_subagent / run_workflow / browser，不自动抢占。"
+      },
+      "noteMode": "default",
+      "replacements": []
+    },
+    "study-pack": {
+      "description": {
+        "mode": "preserve-source"
+      },
+      "noteMode": "none",
+      "replacements": [
+        {
+          "id": "ag-junction-note",
+          "from": "`references/` 与 `scripts/` 按需选读，仅采用与当前任务、格式和运行环境兼容的内容。",
+          "to": "AGY 的 `references/` 和 `scripts/` 联接自 DSH。按需选读，仅采用与当前任务、格式和宿主兼容的内容。"
+        },
+        {
+          "id": "pdf-problem-crop",
+          "from": "需要拆题图时可配合裁剪工具，题号模糊先核对，仍影响解答时再问。",
+          "to": "需要拆题图时可用 `pdf-problem-crop`，题号模糊先核对，仍影响解答时再问。"
+        },
+        {
+          "id": "pdf-page-qa",
+          "from": "需要 PDF 时优先复用项目 Markdown + KaTeX → Chrome 无头导出脚本（兼容旧 HTML + MathJax 路线），导出后核验实际 PDF（无裸公式、空白页与乱码），并抽页渲染亲眼查看关键图表、裁切与排版。",
+          "to": "需要 PDF 时优先复用项目 Markdown + KaTeX → `md2pdf.py` → Chrome，检查实际 PDF，抽页渲染后用 `read_file` 查看或按项目约定用 `page-qa.mjs` 审图。"
+        },
+        {
+          "id": "d3-example-label",
+          "from": "[optics-rayleigh-example.md](./examples/optics-rayleigh-example.md) | 讲义与聊天对照，附离散短例。",
+          "to": "[optics-rayleigh-example.md](./examples/optics-rayleigh-example.md) | D3 讲义与聊天对照，附离散短例。"
+        },
+        {
+          "id": "release-script-label",
+          "from": "默认 Markdown+KaTeX 路线不介入；`make-release.mjs` 仅用于仓库发版 |",
+          "to": "默认 Markdown+KaTeX 路线不介入；`make-release.mjs` 仅用于 `study-pack` GitHub 仓库发版 |"
+        }
+      ]
+    },
+    "daily-study-pack": {
+      "description": {
+        "mode": "preserve-source"
+      },
+      "noteMode": "none",
+      "replacements": [
+        {
+          "id": "ag-role-and-junction",
+          "from": "- 制作每日包时，本文件负责容量、任务分配、文件结构和交付检查。写讲义与详解时复用 `study-pack` 的核心教学原则，按需选读示范，已加载则直接复用。缺失时提示缺口，不回退旧模板。\n- 旧五文件规则不覆盖本文件。",
+          "to": "- 制作每日包时，本文件负责容量、任务分配、文件结构和发布验收。写讲义与详解时复用 `study-pack` 的核心教学原则，按需选读示范，已加载则直接复用。缺失时提示缺口，不回退旧模板。\n- 本地 `scripts/`、`references/` 联接自 DSH。旧宿主和旧五文件规则不覆盖本文件。"
+        },
+        {
+          "id": "pdf-page-qa",
+          "from": "- **PDF**：优先使用项目 Markdown + KaTeX → Chrome 无头导出脚本（兼容旧 HTML 路线）。留意 CDN 超时，导出后用 PDF 库检查实际 PDF 的未渲染公式、空白页和乱码，并抽页渲染亲眼检查变动页、关键图表、裁切、字体与配图。",
+          "to": "- **PDF**：优先复用项目 `_scripts/md2pdf.py`（KaTeX + Chrome）。留意 CDN 超时，用 `pymupdf` 等查实际 PDF 的未渲染公式、空白页和乱码。对变动页和关键图表检查裁切、字体与配图，按项目要求用 `~/.gemini/config/scripts/page-qa.mjs` 和实际审图生成所需回执。"
+        },
+        {
+          "id": "study-check-coverage",
+          "from": "- **结构、题号与答案覆盖**：按项目配备的校验脚本逐项核对。仅查结构时不得宣称内容覆盖通过；核对覆盖必须基于可信题目清单逐题、逐小问比对，不能只统计题数（仅按标题计数防不住重复一道与漏一道相抵）。",
+          "to": "- **结构、题号与答案覆盖**：使用 `~/.gemini/config/skills/zero-base-motivation-explainer/scripts/study-check.mjs`。按需查该工具所在 Skill 的 `SKILL.md` 的工具摘要，无需重新触发兼容入口。`check` 的 `structure` 仅查结构，`coverage` 需要可信题目清单，核对题号和小问，不能只比数量。项目检查器（如离散 `_scripts/verify_pack.py`）补充课程特有日期、题量、格式等要求，标题计数防不住重复与漏题相抵。"
+        },
+        {
+          "id": "release-stage-and-reuse",
+          "from": "- **正式发布**：仅在任务包含发布时执行预检（真实 PDF、锚点与审图回执）、备份、原子/可恢复切换与中断恢复，同一候选只走一条发布流程。\n- **如实汇报**：区分通过、失败、未检查与不适用。缺输入或未检查不得报通过，机械检查不能证明推导正确、符号易懂或图示充分。",
+          "to": "- **正式发布**：仅在任务包含发布时执行。遵循 `study-check.mjs` 的 `release` 范围检查与 `stage` 预检，核验真实 PDF、锚点并集和所需回执，通过后再 `commit`，中断按记录 `recover`。同一候选只走一条发布流程。\n- **如实汇报**：区分通过、失败、未检查与不适用。相同候选和环境下的可信结果可复用。缺输入或未检查不得报通过，机械检查不能证明推导正确、符号易懂或图示充分。"
+        }
+      ]
+    }
+  }
+}

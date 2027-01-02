@@ -382,6 +382,10 @@ function Resolve-RepoSourcePath([string]$RepoRootDir, [string]$RelKey) {
     if ($RelKey -eq 'skills/gemlatch-web/SKILL.md') {
         return Join-Path $RepoRootDir 'gemlatch-web\skill\SKILL.md'
     }
+    if ($RelKey.StartsWith('skills/gemlatch-web/references/')) {
+        $sub = $RelKey.Substring('skills/gemlatch-web/references/'.Length) -replace '/', '\'
+        return Join-Path $RepoRootDir ('gemlatch-web\skill\references\' + $sub)
+    }
     if ($RelKey.StartsWith('skills/gemlatch-web/scripts/')) {
         $sub = $RelKey.Substring('skills/gemlatch-web/scripts/'.Length) -replace '/', '\'
         return Join-Path $RepoRootDir ('gemlatch-web\' + $sub)
@@ -620,6 +624,14 @@ if (-not $SkipGemlatch) {
     if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $glScriptsDst | Out-Null }
 
     Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\skill\SKILL.md") -Dst (Join-Path $glSkillDst "SKILL.md") -RelKey "skills/gemlatch-web/SKILL.md"
+    $glRefSrc = Join-Path $repoRoot "gemlatch-web\skill\references"
+    if (Test-Path -LiteralPath $glRefSrc -PathType Container) {
+        $glRefDst = Join-Path $glSkillDst "references"
+        if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $glRefDst | Out-Null }
+        Get-ChildItem -LiteralPath $glRefSrc -File | Sort-Object Name | ForEach-Object {
+            Copy-ManagedFile -Src $_.FullName -Dst (Join-Path $glRefDst $_.Name) -RelKey ("skills/gemlatch-web/references/" + $_.Name)
+        }
+    }
     foreach ($f in $gemlatchFiles) {
         Copy-ManagedFile -Src (Join-Path $repoRoot "gemlatch-web\$f") -Dst (Join-Path $glScriptsDst $f) -RelKey ("skills/gemlatch-web/scripts/" + $f)
     }

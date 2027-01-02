@@ -16,7 +16,7 @@ $S = Join-Path $HOME '.gemini\config\skills\gemlatch-web\scripts'
 node "$S\gemlatch-cli.mjs" host ensure --workdir $PWD.Path
 node "$S\gemlatch-cli.mjs" host oneshot --dry-run --spec <spec.json> --workdir $PWD.Path   # 预演校验（≈110 字节，不建单不发送）
 node "$S\gemlatch-cli.mjs" host oneshot --live-ui --spec <spec.json> --workdir $PWD.Path --timeout-ms 1800000
-node "$S\gemlatch-cli.mjs" collect --hosted <job_id>
+node "$S\gemlatch-cli.mjs" collect --hosted <job_id> --workdir $PWD.Path
 ~~~
 
 1. 根目录固定使用非隐藏独立目录，如 `E:/agy-desktop-relay01`。禁止挂载工作区、台账或敏感材料。先看本轮指令及本机 `ui.noFocus`、`ui.noPopup`。用户说“我来”“别打扰”“别弹窗”或免打扰开启时只建包，使用 `batch plan --hosted --spec <文件> --workdir <目录>` 和 `relay copy --job <id>` 供手动触发。禁止 UIA、开窗、截图、剪贴板和自动发送。`--local-only` 不写接力目录，`--dry-run` 不建包、不返回触发句。
@@ -24,7 +24,7 @@ node "$S\gemlatch-cli.mjs" collect --hosted <job_id>
    - 仅显式试用单命令观察时，在无其他活跃任务、无独立宿主的工作区给 oneshot 加 --inline-host，无需另起守护。仅在命令运行期间监控，退出后看 inlineEnded。中断后用 host await --inline-host --job <原编号> --workdir <目录> 只接收文件，不发消息。此路径未完成 AGY 内真实验证，禁止自动回退或重派。
 3. 日常用 `gemlatch-cli.mjs host oneshot --live-ui --spec <文件> --workdir <目录> --timeout-ms 1800000` 一次建单、直发、等待。不要先 plan 同一单。仅首发可临时展开已最小化窗口，期间可能可见。首发结束后仅当窗口身份、前台和最近输入未变才尝试收回。已接管、最小化、草稿、权限或会话不明均应尊重用户当前状态。禁止使用 `desktop-control`、`focusFallback`、旧 `dispatch-desktop.ps1` 或自写脚本强行点击、停止、取消或重派。窗口未启动或不可用时报告原因。
 4. 宿主 `--auto-continue` 只读检查，不展开窗口。最小化时只看文件，自动续发暂停。可见且确认断联或持续停滞时，核对绑定、账号、无草稿和权限弹窗，双检后只允许发送“继续”。最多 5 次，每次间隔至少 30 秒，上次有新进展才可再续。发送不明禁止重试。界面显示生成中或被最小化时继续有界等待，距最近进展满 10 分钟仍无变化则报告阻塞。某一份缺章节可先收齐其余文件，不能自动覆盖。不要用 `schedule`、截图、频繁 status 查询代替等待。命令断开优先一次 `host await --job <id> --workdir <目录>`，超时或状态冲突不擅自停止回答、另开任务或转网页。
-5. `collect --hosted <id>` 显式校验回写，托管保留接力目录。区分收到、格式通过、回写和内容终审。手改后用 `relay revise --job <id> --unit <uid>`，终审前 `relay manifest --job <id> --out <json>` 纳入计划页给 `page-qa.mjs --manifest`。大批可用 scan --short 取页码范围，more=true 则补读完整清单并使用最新扫描编号。带清单扫描后 approve 须带同一 --manifest。查询 `status`、`read`、`relay doctor` 只读。
+5. 使用 `collect --hosted <id> --workdir <原工作目录>` 显式收集并校验回写（必须沿用建单时的工作目录，托管保留接力目录）。遇到 `unsafe_window`、`host_not_started`、`check_registration` 或发送状态不明时，先核对原任务及实际发送状态，遵守 `neverRedispatch`，详见 [托管接力排错](./references/troubleshooting.md)。区分收到、格式通过、回写和内容终审。手改后用 `relay revise --job <id> --unit <uid>`，终审前 `relay manifest --job <id> --out <json>` 纳入计划页给 `page-qa.mjs --manifest`。大批优先用 `scan --short` 缩短输出，按返回的最新 `--scan <id>` 对明确页码/目标或 `--all-pending` 执行 `approve`（`more=true` 时补读完整清单）。带清单扫描后 `approve` 须带同一 `--manifest`。查询 `status`、`read`、`relay doctor` 只读。
 旧单普通 host await 默认由独立子进程只读等待。observer_lost、observer_timeout、wait_cancelled 或 monitor_lost 只表示观察异常或结束，先查原单与宿主，禁止重派。observerExit=unknown 先确认旧观察者已退出。保留 AGY 原命令通知，不给交互、守护、oneshot 或未验证的等待延后提醒。查上次用量优先 agy-delivery.mjs --workspace <目录> --short，自动分段不代表交付确认。
 
 6. 汇报先说结果、异常和是否需要用户处理。区分临时展开、实际前台与监控在线。按 `windowAudit` 的 initialForeground、expandedFromMinimized、restoreRequested、minimizedAfterReturn、foreground 和 coverage 说明首发到等待返回期间的观察结果。未记录或 partial 写证据不完整，不许承诺全程零干扰。续发看 continueCount，held 只表示没发。复盘用 `relay-cost.mjs <transcript> --latest-request <单元数>` 从最近用户消息统计到已记录步骤。多条指令时按实际起止步用显式范围，注明范围、准备/收尾、子代理与未统计项，不把派单后局部数字当整轮成本。Gemini 端消耗未知。交付后离线复核用 `relay-cost.mjs <transcript_full.jsonl> --delivery <单元数> <请求起始步> <交付步> --children`，按本机父子索引核对，分列压缩、子会话和下次用户输入前的迟到调用。incomplete 或观测期未结束时明确标注。

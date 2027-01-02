@@ -13,6 +13,7 @@ foreach ($p in 'core', 'full') {
     foreach ($f in 'run-gemlatch.ps1', 'run-background-batch.ps1', 'run-swarm.ps1', 'plan-swarm.mjs', 'web-auth.mjs', 'web-circuit.mjs', 'recover-chat.mjs', 'batch-ledger.mjs', 'batch-runner.mjs', 'extract-core.mjs', 'progress-state.mjs', 'desktop-relay.mjs', 'relay-journal.mjs', 'relay-policy.mjs', 'relay-scan.mjs', 'relay-watch.mjs', 'relay-host.mjs', 'relay-account.mjs', 'serve-host.ps1', 'relay-win-uia.ps1', 'relay-window-watch.ps1', 'relay-window-audit.mjs', 'relay-win-ui.mjs', 'relay-cost.mjs', 'relay-await-guard.mjs', 'relay-delivery.mjs', 'relay-brief.mjs', 'relay-raw.mjs', 'relay-ui.mjs', 'relay-oneshot.mjs', 'relay-t3.mjs', 'diagnose-ttft.mjs', 'handoff.mjs', 'gemlatch-cli.mjs', 'mcp-server.mjs', 'extract-last-reply.mjs', 'prepare-web.mjs', 'cleanup-chat.mjs') {
         Assert-True (Test-Path "$d/$p/skills/gemlatch-web/scripts/$f") "missing gemlatch $f in $p"
     }
+    Assert-True (Test-Path "$d/$p/skills/gemlatch-web/references/troubleshooting.md") "missing gemlatch troubleshooting ref in $p"
     foreach ($sf in 'diagnose.ps1', 'agy-energy.ps1', 'agy-resume.mjs', 'agy-work.mjs', 'agy-brief.mjs', 'agy-run.ps1', 'agy-map.mjs', 'agy-read.mjs', 'agy-health.mjs', 'page-qa.mjs', 'course-check.mjs', 'HANDOFF.md', 'conversation-title-core.mjs', 'set-conv-title.mjs') {
         Assert-True (Test-Path "$d/$p/scripts/$sf") "missing script $sf in $p"
     }
@@ -30,6 +31,7 @@ foreach ($p in 'core', 'full') {
     Assert-True (@(Get-ChildItem "$d/$p/plugins" -Directory).Count -eq $expected) "plugin count mismatch for $p"
     if ($p -eq 'full') {
         Assert-True (Test-Path "$d/$p/plugins/quality-gate/scripts/hook.mjs") "missing quality-gate hook in $p"
+        Assert-True (Test-Path "$d/$p/plugins/personal-skills/skill-adaptations.json") "missing personal-skills adaptations in $p"
     }
 }
 & ./install.ps1 -TargetRoot "$d/selected" -Plugins @('personal-memory','mailbox-notify') -SkipMailboxNotify 6>$null
@@ -378,5 +380,7 @@ node --test tests/v202-package.mjs
 if ($LASTEXITCODE) { throw 'v202 failed' }
 node --test tests/v202-matrix.mjs
 if ($LASTEXITCODE) { throw 'v202 failed' }
+node --test tests/personal-skills-sync.mjs
+if ($LASTEXITCODE) { throw 'personal-skills-sync failed' }
 node --test tests/v202-p2-opt.mjs
 if ($LASTEXITCODE) { throw 'v202 p2-opt failed' }

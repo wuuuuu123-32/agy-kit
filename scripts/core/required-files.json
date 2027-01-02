@@ -80,6 +80,7 @@
   ],
   "gemlatch": [
     "skills/gemlatch-web/SKILL.md",
+    "skills/gemlatch-web/references/troubleshooting.md",
     "skills/gemlatch-web/scripts/gemlatch-cli.mjs",
     "skills/gemlatch-web/scripts/mcp-server.mjs",
     "skills/gemlatch-web/scripts/desktop-relay.mjs",
@@ -170,7 +171,8 @@
     "personal-skills": [
       "plugins/personal-skills/plugin.json",
       "plugins/personal-skills/rules/AGENTS.md",
-      "plugins/personal-skills/sync-skills.mjs"
+      "plugins/personal-skills/sync-skills.mjs",
+      "plugins/personal-skills/skill-adaptations.json"
     ],
     "open-artifacts": [
       "plugins/open-artifacts/plugin.json",
