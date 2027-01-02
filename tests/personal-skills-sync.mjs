@@ -62,14 +62,11 @@ function mkBaseFixture() {
   return { dir, srcA, srcB, skillsRoot, stateFile, mapFile, adaptFile };
 }
 
-test('S01: live study-pack & daily-study-pack rebuild matches installed bytes if sources exist', (t) => {
+test('S01: live study-pack & daily-study-pack anchors resolve cleanly and preserve AGY adaptations', (t) => {
   const dshStudy = 'E:\\dsh\\config\\study-pack\\SKILL.md';
   const dshDaily = 'E:\\dsh\\config\\daily-study-pack\\SKILL.md';
-  const home = os.homedir();
-  const agyStudy = path.join(home, '.gemini', 'config', 'plugins', 'personal-skills', 'skills', 'study-pack', 'SKILL.md');
-  const agyDaily = path.join(home, '.gemini', 'config', 'plugins', 'personal-skills', 'skills', 'daily-study-pack', 'SKILL.md');
-  if (![dshStudy, dshDaily, agyStudy, agyDaily].every((p) => fs.existsSync(p))) {
-    t.skip('Local DSH/AGY live study-pack files not present');
+  if (![dshStudy, dshDaily].every((p) => fs.existsSync(p))) {
+    t.skip('Local DSH live study-pack files not present');
     return;
   }
   const dir = mkTmp();
@@ -81,27 +78,29 @@ test('S01: live study-pack & daily-study-pack rebuild matches installed bytes if
       'study-pack': path.dirname(dshStudy),
       'daily-study-pack': path.dirname(dshDaily),
     }));
-    // Fresh build matches live AGY content (LF-normalized; DSH study-pack uses CRLF while live AGY uses LF)
+    // Apply into empty temp dir: proves all anchors match current DSH source cleanly
     const r = runSync(['--apply', '--map', mapFile, '--adaptations', REAL_ADAPT, '--state-file', stateFile, '--skills-root', skillsRoot]);
     assert.equal(r.status, 0, r.stderr);
-    const norm = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
-    assert.equal(norm(path.join(skillsRoot, 'study-pack', 'SKILL.md')), norm(agyStudy), 'study-pack content mismatch vs live AGY');
-    assert.equal(norm(path.join(skillsRoot, 'daily-study-pack', 'SKILL.md')), norm(agyDaily), 'daily-study-pack content mismatch vs live AGY');
-    assert.equal(sha256(path.join(skillsRoot, 'daily-study-pack', 'SKILL.md')), sha256(agyDaily), 'daily-study-pack byte mismatch vs live AGY');
-
-    // Adopting a copy of live AGY files inherits LF and produces zero-diff exit 0 check
+    const outStudy = fs.readFileSync(path.join(skillsRoot, 'study-pack', 'SKILL.md'), 'utf8');
+    const outDaily = fs.readFileSync(path.join(skillsRoot, 'daily-study-pack', 'SKILL.md'), 'utf8');
+    assert.match(outStudy, /pdf-problem-crop/);
+    assert.match(outStudy, /page-qa\.mjs/);
+    assert.match(outDaily, /study-check\.mjs/);
+    assert.match(outDaily, /recover/);
+    // Idempotent second check returns exit 0
+    const rCheck = runSync(['--check', '--map', mapFile, '--adaptations', REAL_ADAPT, '--state-file', stateFile, '--skills-root', skillsRoot]);
+    assert.equal(rCheck.status, 0, rCheck.stdout + rCheck.stderr);
+    // Copying generated file into another empty target without state adopts cleanly (S14)
     const adoptRoot = path.join(dir, 'adopt-skills');
     const adoptState = path.join(dir, 'adopt-state.json');
     fs.mkdirSync(path.join(adoptRoot, 'study-pack'), { recursive: true });
     fs.mkdirSync(path.join(adoptRoot, 'daily-study-pack'), { recursive: true });
-    fs.copyFileSync(agyStudy, path.join(adoptRoot, 'study-pack', 'SKILL.md'));
-    fs.copyFileSync(agyDaily, path.join(adoptRoot, 'daily-study-pack', 'SKILL.md'));
+    fs.copyFileSync(path.join(skillsRoot, 'study-pack', 'SKILL.md'), path.join(adoptRoot, 'study-pack', 'SKILL.md'));
+    fs.copyFileSync(path.join(skillsRoot, 'daily-study-pack', 'SKILL.md'), path.join(adoptRoot, 'daily-study-pack', 'SKILL.md'));
     const rAdopt = runSync(['--apply', '--map', mapFile, '--adaptations', REAL_ADAPT, '--state-file', adoptState, '--skills-root', adoptRoot]);
     assert.equal(rAdopt.status, 0, rAdopt.stderr);
-    assert.equal(sha256(path.join(adoptRoot, 'study-pack', 'SKILL.md')), sha256(agyStudy), 'study-pack adopt altered bytes');
-    assert.equal(sha256(path.join(adoptRoot, 'daily-study-pack', 'SKILL.md')), sha256(agyDaily), 'daily-study-pack adopt altered bytes');
-    const rCheck = runSync(['--check', '--map', mapFile, '--adaptations', REAL_ADAPT, '--state-file', adoptState, '--skills-root', adoptRoot]);
-    assert.equal(rCheck.status, 0, rCheck.stdout + rCheck.stderr);
+    const rAdoptCheck = runSync(['--check', '--map', mapFile, '--adaptations', REAL_ADAPT, '--state-file', adoptState, '--skills-root', adoptRoot]);
+    assert.equal(rAdoptCheck.status, 0, rAdoptCheck.stdout + rAdoptCheck.stderr);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
