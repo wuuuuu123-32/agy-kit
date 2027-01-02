@@ -6,10 +6,13 @@
 // - apply 必须 userConfirmed:true、回归无退步、且基线 SHA-256 与当前目标一致（手改则保留用户修改并报 BASELINE_DRIFT_RECOMPARE_REQUIRED）；
 // - rollback 同样核对 appliedSha256 保护用户后续手改。
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { envelope, redactText } from './redact.mjs';
 import { discoverMemoryCandidates } from './memory-candidates.mjs';
+import { captureStagedArtifact, consolidateStagedArtifacts, listStagedArtifacts } from './memory-staging.mjs';
+import { createMemoryStore } from '../../plugins/personal-memory/scripts/memory-core.mjs';
 
 import { sha256Hex as sha256Text } from '../core/digest.mjs';
 import { classifyCorrectionIntent, resolveProposalsDir, readJsonQuiet, writeJsonAtomic } from './proposal-common.mjs';
@@ -278,10 +281,42 @@ export function formatUpdateReport({ items = [], hostLoadedStatus = 'unknown' } 
   });
 }
 
+function resolveMemoryStoreForProposal(payload = {}, opts = {}) {
+  const defaultRoot = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'personal-memory');
+  const notesDir = payload.notesDir || opts.notesDir || path.join(defaultRoot, 'notes');
+  const mnemonRoot = payload.mnemonRoot ?? opts.mnemonRoot ?? path.join(os.homedir(), '.mnemon');
+  const tombstonesFile = payload.tombstonesFile || opts.tombstonesFile || undefined;
+  return createMemoryStore({ mnemonRoot, notesDir, tombstonesFile });
+}
+
 export function handleProposalCommand(action, payload = {}, opts = {}) {
   switch (action) {
     case 'classify': return classifyCorrectionIntent(payload);
     case 'discover': return discoverMemoryCandidates(payload, opts);
+    case 'capture': return captureStagedArtifact(payload, opts);
+    case 'consolidate': return consolidateStagedArtifacts(payload, opts);
+    case 'staging': return listStagedArtifacts(payload, opts);
+    case 'forget': {
+      const store = resolveMemoryStoreForProposal(payload, opts);
+      try {
+        const res = store.forgetMemory(payload);
+        return envelope({ ok: res.ok, code: res.code || (res.ok ? 'OK' : 'FAILED'), evidenceLevel: 'local', data: res });
+      } finally { store.closeWatchers(); }
+    }
+    case 'unforget': {
+      const store = resolveMemoryStoreForProposal(payload, opts);
+      try {
+        const res = store.unforgetMemory(payload);
+        return envelope({ ok: res.ok, code: res.code || (res.ok ? 'OK' : 'FAILED'), evidenceLevel: 'local', data: res });
+      } finally { store.closeWatchers(); }
+    }
+    case 'tombstones': {
+      const store = resolveMemoryStoreForProposal(payload, opts);
+      try {
+        const res = store.listTombstones(payload);
+        return envelope({ ok: res.ok, code: res.code || 'OK', evidenceLevel: 'local', data: res });
+      } finally { store.closeWatchers(); }
+    }
     case 'create': return createProposal(payload, opts);
     case 'reject': return rejectProposal(payload, opts);
     case 'apply': return applyProposal(payload, opts);

@@ -357,7 +357,7 @@ export const WORK_GROUPS = Object.freeze({
     },
   },
   proposal: {
-    summary: '纠正分类、提案管理、更新汇报与（后续）增量候选发现。',
+    summary: '纠正分类、提案管理、增量候选发现、可追溯遗忘与两阶段增量整理。',
     actions: {
       classify: {
         summary: '分类用户纠正意图（纯解释/临时偏好/单次待复测/规则提案）。',
@@ -367,11 +367,55 @@ export const WORK_GROUPS = Object.freeze({
         examples: ['echo \'{"text":"这次别弹窗"}\' | node scripts/agy-work.mjs proposal classify --stdin'],
       },
       discover: {
-        summary: '只读源材料增量发现高信号记忆候选，默认仅更新本地派生索引（传 updateIndex:false 零写入）。',
+        summary: '只读源材料增量发现高信号记忆候选，默认仅更新本地派生索引（传 updateIndex:false 零写入），自动遵守遗忘墓碑。',
         usage: 'node scripts/agy-work.mjs proposal discover --stdin',
         required: [],
-        optional: ['sources', 'records', 'project', 'proposalsDir', 'updateIndex'],
+        optional: ['sources', 'records', 'project', 'proposalsDir', 'tombstonesFile', 'updateIndex'],
         examples: ['echo \'{"records":[{"text":"默认先定位再读片段"}],"updateIndex":false}\' | node scripts/agy-work.mjs proposal discover --stdin'],
+      },
+      capture: {
+        summary: 'Phase 1：幂等捕获结构化成果到暂存队列（不改写摘要或笔记，可选 fromTaskId 只读导入已完成任务）。',
+        usage: 'node scripts/agy-work.mjs proposal capture --stdin',
+        required: [],
+        optional: ['text', 'items', 'fromTaskId', 'title', 'source', 'sourceRef', 'project', 'course', 'scope', 'kind', 'section', 'verified', 'idempotencyKey', 'proposalsDir', 'tombstonesFile'],
+        examples: ['echo \'{"text":"默认先跑局部单测再回归","project":"demo","verified":true}\' | node scripts/agy-work.mjs proposal capture --stdin'],
+      },
+      consolidate: {
+        summary: 'Phase 2：按需增量整理已确认成果至受管摘要（默认 apply:false 预览；失败仅回滚摘要快照，保留 Phase 1 成果可续跑）。',
+        usage: 'node scripts/agy-work.mjs proposal consolidate --stdin',
+        required: [],
+        optional: ['apply', 'limit', 'project', 'course', 'scope', 'resumeRunId', 'includeUnverified', 'proposalsDir', 'notesDir', 'tombstonesFile'],
+        examples: ['echo \'{"apply":false,"limit":8}\' | node scripts/agy-work.mjs proposal consolidate --stdin'],
+        risk: 'apply:true 会更新受管摘要 managed-summary.md（先拍快照，基线不符或有手改则拒绝覆盖）。',
+      },
+      staging: {
+        summary: '只读查看 Phase 1 暂存队列状态与最近 Phase 2 整理记录。',
+        usage: 'node scripts/agy-work.mjs proposal staging [--stdin]',
+        required: [],
+        optional: ['status', 'proposalsDir'],
+        examples: ['node scripts/agy-work.mjs proposal staging'],
+      },
+      forget: {
+        summary: '可追溯遗忘记忆（默认 apply:false 仅 dry-run 预览；apply:true 写墓碑防复活，绝不改 ~/.mnemon）。',
+        usage: 'node scripts/agy-work.mjs proposal forget --stdin',
+        required: [],
+        optional: ['filePath', 'title', 'query', 'contentSha256', 'source', 'project', 'course', 'account', 'scope', 'reason', 'mode', 'apply', 'wildcardScope', 'notesDir', 'tombstonesFile'],
+        examples: ['echo \'{"query":"示例","apply":false}\' | node scripts/agy-work.mjs proposal forget --stdin'],
+        risk: 'apply:true 会写入墓碑；mode=deactivate_agy_note 仅停用插件内 notes，外部 ~/.mnemon 自动降级为 suppress。',
+      },
+      unforget: {
+        summary: '按 tombstoneId 撤销遗忘墓碑（保留审计历史，不物理擦除）。',
+        usage: 'node scripts/agy-work.mjs proposal unforget --stdin',
+        required: ['tombstoneId'],
+        optional: ['reason', 'notesDir', 'tombstonesFile'],
+        examples: ['echo \'{"tombstoneId":"TMB-12345678"}\' | node scripts/agy-work.mjs proposal unforget --stdin'],
+      },
+      tombstones: {
+        summary: '只读列出记忆遗忘墓碑记录。',
+        usage: 'node scripts/agy-work.mjs proposal tombstones [--stdin]',
+        required: [],
+        optional: ['includeRevoked', 'notesDir', 'tombstonesFile'],
+        examples: ['node scripts/agy-work.mjs proposal tombstones'],
       },
       create: {
         summary: '生成最小差异规则提案（不自动修改目标文件）。',

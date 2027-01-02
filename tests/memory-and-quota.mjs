@@ -520,3 +520,299 @@ test('跨块跳过整条超长记录，等待尾行换行后只消费下一条',
   assert.deepEqual(scan().candidates.map(c => c.text), ['以后必须保留正常记录']);
   assert.equal(scan().silent, true);
 });
+
+import { captureStagedArtifact, consolidateStagedArtifacts, listStagedArtifacts } from '../scripts/work/memory-staging.mjs';
+import { startTask, finishTask } from '../scripts/work/tasks.mjs';
+import { spawn, spawnSync } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { once } from 'node:events';
+
+test('M7 可追溯遗忘与防复活：dry-run、墓碑防重存/重建/重扫、跨项目隔离、外部源保护与撤销恢复', (t) => {
+  const dir = makeTmp(t, 'agy-m7-');
+  const mnemonRoot = path.join(dir, 'mnemon');
+  const activeDir = path.join(mnemonRoot, 'documents', 'active');
+  const runtimeDir = path.join(mnemonRoot, 'runtime');
+  const notesDir = path.join(dir, 'notes');
+  const propDir = path.join(dir, 'proposals');
+  fs.mkdirSync(activeDir, { recursive: true });
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const extFile = path.join(activeDir, 'legacy-note.md');
+  const extContent = '---\ntitle: 外部排坑文档\n---\n\n旧版临时端口是 9527 不要复用';
+  fs.writeFileSync(extFile, extContent, 'utf8');
+  const userMd = path.join(runtimeDir, 'USER.md');
+  fs.writeFileSync(userMd, '# 用户画像\n偏好简洁中文回复\n', 'utf8');
+
+  const store = createMemoryStore({ mnemonRoot, notesDir });
+  t.after(() => store.closeWatchers());
+
+  // 1) 同文写入 proj-a 和 proj-b + 一条无范围老笔记
+  const sharedText = '默认启用严格增量验收流程';
+  const noteA = store.saveMemory({ title: '严格流程A', content: sharedText, project: 'proj-a' });
+  const noteB = store.saveMemory({ title: '严格流程B', content: sharedText, project: 'proj-b' });
+  const unscopedFile = path.join(notesDir, 'unscoped-old.md');
+  fs.writeFileSync(unscopedFile, '---\ntitle: 无范围旧规则\n---\n\n旧版无范围缓存路径在 E:/old-cache\n', 'utf8');
+  assert.equal(noteA.ok && noteB.ok, true);
+  assert.equal(store.rebuildDerivedIndex().indexed, 5);
+
+  // 2) 默认 dry-run 预览不写墓碑
+  const dry = store.forgetMemory({ filePath: noteA.filePath, reason: 'proj-a 已弃用' });
+  assert.equal(dry.ok, true);
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.applied, false);
+  assert.equal(store.listTombstones().count, 0);
+
+  // 3) 拒绝直接删除外部 ~/.mnemon 源
+  const extDeny = store.forgetMemory({ filePath: extFile, allowExternalDelete: true, apply: true });
+  assert.equal(extDeny.ok, false);
+  assert.equal(extDeny.code, 'EXTERNAL_SOURCE_PROTECTED');
+  assert.equal(fs.readFileSync(extFile, 'utf8'), extContent);
+
+  // 4) 实际遗忘 proj-a（deactivate_agy_note）-> 检索屏蔽、审计可见、索引排除、proj-b 完好
+  const fA = store.forgetMemory({ filePath: noteA.filePath, mode: 'deactivate_agy_note', reason: '不再使用', apply: true });
+  assert.equal(fA.ok, true);
+  assert.equal(fA.applied, true);
+  assert.equal(fA.createdTombstones.length, 1);
+  assert.equal(fA.deactivatedFiles.length, 1);
+  const tidA = fA.createdTombstones[0].tombstoneId;
+
+  const recA = store.searchMemories('严格增量验收', { scope: { project: 'proj-a' }, strictScope: true, forceResync: true });
+  assert.equal(recA.hits.length, 0);
+  assert.equal(recA.forgottenExcluded, 1);
+
+  const auditA = store.searchMemories('严格增量验收', { scope: { project: 'proj-a' }, includeForgotten: true, forceResync: true });
+  assert.ok(auditA.hits.some((h) => h.forgottenBy === tidA));
+
+  const recB = store.searchMemories('严格增量验收', { scope: { project: 'proj-b' }, strictScope: true, forceResync: true });
+  assert.equal(recB.hits.length, 1);
+  assert.equal(recB.hits[0].title, '严格流程B');
+
+  // 5) 防复活：同标题或换标题在 proj-a 重存同文均被拦截；proj-b 不受影响
+  const reSaveSame = store.saveMemory({ title: '严格流程A', content: sharedText, project: 'proj-a' });
+  assert.equal(reSaveSame.ok, false);
+  assert.equal(reSaveSame.code, 'FORGOTTEN_BY_TOMBSTONE');
+  const reSaveNewTitle = store.saveMemory({ title: '换个标题重存', content: sharedText, project: 'proj-a' });
+  assert.equal(reSaveNewTitle.ok, false);
+  assert.equal(reSaveNewTitle.code, 'FORGOTTEN_BY_TOMBSTONE');
+
+  // 6) 重建索引仍遵守墓碑
+  const rebuilt = store.rebuildDerivedIndex();
+  assert.equal(rebuilt.forgottenSkipped, 1);
+  const idx = JSON.parse(fs.readFileSync(path.join(dir, '.state', 'memory-index.json'), 'utf8'));
+  assert.equal(Object.hasOwn(idx.entries, noteA.filePath), false);
+  assert.equal(Object.hasOwn(idx.entries, noteB.filePath), true);
+
+  // 7) 增量候选发现遵守墓碑（proj-a 跳过，proj-b 保留）
+  const dA = discoverMemoryCandidates({
+    records: [{ text: sharedText, project: 'proj-a' }],
+    project: 'proj-a',
+    updateIndex: false,
+  }, { proposalsDir: propDir, tombstonesFile: store.tombstonesFile });
+  assert.equal(dA.data.silent, true);
+  assert.equal(dA.data.skippedForgotten, 1);
+  const dB = discoverMemoryCandidates({
+    records: [{ text: sharedText, project: 'proj-b' }],
+    project: 'proj-b',
+    updateIndex: false,
+  }, { proposalsDir: propDir, tombstonesFile: store.tombstonesFile });
+  assert.equal(dB.data.candidates.length, 1);
+
+  // 8) 外部源传入 deactivate_agy_note 自动降级为 suppress，绝不改 ~/.mnemon
+  const fExt = store.forgetMemory({ filePath: extFile, mode: 'deactivate_agy_note', reason: '屏蔽过期端口', apply: true });
+  assert.equal(fExt.ok, true);
+  assert.equal(fExt.externalModified, false);
+  assert.equal(fExt.protectedExternalSources.length, 1);
+  assert.equal(fs.readFileSync(extFile, 'utf8'), extContent);
+  assert.equal(store.searchMemories('旧版临时端口', { forceResync: true }).hits.length, 0);
+
+  // 9) 无范围旧笔记遗忘不误伤其他项目明确条目
+  const fUn = store.forgetMemory({ filePath: unscopedFile, apply: true });
+  assert.equal(fUn.ok, true);
+  assert.equal(store.searchMemories('old-cache', { forceResync: true }).hits.length, 0);
+  const scopedSameText = store.saveMemory({
+    title: '新项目缓存路径',
+    content: '旧版无范围缓存路径在 E:/old-cache',
+    project: 'proj-b',
+  });
+  assert.equal(scopedSameText.ok, true);
+
+  // 10) 撤销墓碑（unforget）：恢复检索与 AGY 笔记状态，并保留 revoked 审计记录
+  const un = store.unforgetMemory({ tombstoneId: tidA, reason: '确认仍需保留' });
+  assert.equal(un.ok, true);
+  assert.equal(un.reactivated, true);
+  const recAAfter = store.searchMemories('严格增量验收', { scope: { project: 'proj-a' }, strictScope: true, forceResync: true });
+  assert.equal(recAAfter.hits.length, 1);
+  const allTombs = store.listTombstones({ includeRevoked: true });
+  assert.ok(allTombs.items.some((x) => x.tombstoneId === tidA && x.status === 'revoked' && x.revokedReason === '确认仍需保留'));
+  assert.equal(store.listTombstones({ includeRevoked: false }).items.some((x) => x.tombstoneId === tidA), false);
+
+  // 11) readProfile 对显式遗忘的 USER.md 只屏蔽不修改原文件
+  const fUser = store.forgetMemory({ filePath: userMd, apply: true });
+  assert.match(store.readProfile(), /已在 AGY 墓碑 .* 中遗忘屏蔽/);
+  assert.match(fs.readFileSync(userMd, 'utf8'), /偏好简洁中文回复/);
+  store.unforgetMemory({ tombstoneId: fUser.createdTombstones[0].tombstoneId });
+  assert.match(store.readProfile(), /偏好简洁中文回复/);
+});
+
+test('M8 分阶段保存与增量整理：幂等捕获、fromTaskId只读导入、预览/回滚快照/保留手改/断点续跑与墓碑联动', (t) => {
+  const dir = makeTmp(t, 'agy-m8-');
+  const propDir = path.join(dir, 'proposals');
+  const notesDir = path.join(dir, 'notes');
+  const dbPath = path.join(dir, 'work.sqlite');
+  const wsDir = path.join(dir, 'ws');
+  fs.mkdirSync(wsDir, { recursive: true });
+  const targetSummary = path.join(notesDir, 'managed-summary.md');
+
+  // 1) Phase 1 幂等捕获 + 敏感拦截 + 未核实草稿保留
+  const c1 = captureStagedArtifact({
+    items: [
+      { text: '默认优先使用简体中文输出汇报', kind: 'preference', project: 'proj-a', verified: true },
+      { text: '构建前先运行聚焦回归测试', kind: 'fact', project: 'proj-a', verified: true },
+      { text: 'sk-1234567890abcdef1234567890secret', kind: 'fact', project: 'proj-a', verified: true },
+      { text: '未经证实的临时猜测不应自动整理', kind: 'fact', project: 'proj-a', verified: false },
+    ],
+  }, { proposalsDir: propDir, notesDir });
+  assert.equal(c1.ok, true);
+  assert.equal(c1.data.capturedCount, 3);
+  assert.equal(c1.data.rejectedCount, 1);
+  assert.equal(c1.data.summaryModified, false);
+  assert.equal(fs.existsSync(targetSummary), false);
+
+  // 重复捕获完全幂等，不重复入库
+  const cDup = captureStagedArtifact({
+    text: '默认优先使用简体中文输出汇报',
+    kind: 'preference',
+    project: 'proj-a',
+    verified: true,
+  }, { proposalsDir: propDir, notesDir });
+  assert.equal(cDup.data.capturedCount, 0);
+  assert.equal(cDup.data.deduplicatedCount, 1);
+
+  // 2) 从已完成任务只读导入结论（拒绝未完成任务）
+  const activeTask = startTask({ workspace: wsDir, title: '进行中任务' }, { dbPath });
+  assert.equal(activeTask.ok, true);
+  const denyActive = captureStagedArtifact({ fromTaskId: activeTask.data.task.taskId, dbPath }, { proposalsDir: propDir, notesDir });
+  assert.equal(denyActive.ok, false);
+  assert.equal(denyActive.code, 'TASK_NOT_DONE');
+
+  finishTask({
+    workspace: wsDir,
+    taskId: activeTask.data.task.taskId,
+    expectedRevision: activeTask.data.task.revision,
+    conclusion: '缓存目录默认置于 E 盘独立路径',
+  }, { dbPath });
+  const okTask = captureStagedArtifact({ fromTaskId: activeTask.data.task.taskId, dbPath, project: 'proj-a' }, { proposalsDir: propDir, notesDir });
+  assert.equal(okTask.ok, true);
+  assert.equal(okTask.data.capturedCount, 1);
+  assert.equal(okTask.data.captured[0].source, 'task_finish');
+
+  // 3) Phase 2 预览（apply:false）零写入，仅选中 verified=true 的 3 条
+  const prev = consolidateStagedArtifacts({ apply: false }, { proposalsDir: propDir, notesDir });
+  assert.equal(prev.ok, true);
+  assert.equal(prev.data.dryRun, true);
+  assert.equal(prev.data.pendingCount, 3);
+  assert.equal(fs.existsSync(targetSummary), false);
+
+  // 4) 模拟 Phase 2 在第二个 section 失败 -> 摘要快照完整回滚（回到不存在），Phase 1 成果一条不丢
+  const failRun = consolidateStagedArtifacts(
+    { apply: true },
+    { proposalsDir: propDir, notesDir, failOnSectionIndex: 1 },
+  );
+  assert.equal(failRun.ok, false);
+  assert.equal(failRun.data.rolledBack, true);
+  assert.equal(failRun.data.preservedArtifacts, 3);
+  assert.equal(failRun.data.canResume, true);
+  assert.equal(fs.existsSync(targetSummary), false);
+  const stAfterFail = listStagedArtifacts({}, { proposalsDir: propDir });
+  assert.equal(stAfterFail.data.counts.failed_retryable, 3);
+  assert.equal(stAfterFail.data.counts.pending, 1); // verified:false 仍安全保持 pending
+
+  // 5) 捕获后、续跑前若某条被遗忘 -> Phase 2 自动标 suppressed 不写入摘要
+  const memStore = createMemoryStore({ mnemonRoot: path.join(dir, 'mnemon'), notesDir });
+  t.after(() => memStore.closeWatchers());
+  const cacheText = '缓存目录默认置于 E 盘独立路径';
+  const tombRes = memStore.forgetMemory({
+    contentSha256: createHash('sha256').update(cacheText, 'utf8').digest('hex'),
+    project: 'proj-a',
+    reason: '策略变更',
+    apply: true,
+  });
+  assert.equal(tombRes.ok, true);
+
+  // 6) 从失败 run 断点续跑 -> 成功提交其余 2 条，遗忘项标 suppressed，未核实项保留
+  const okRun = consolidateStagedArtifacts(
+    { apply: true, resumeRunId: failRun.data.runId },
+    { proposalsDir: propDir, notesDir },
+  );
+  assert.equal(okRun.ok, true);
+  assert.equal(okRun.data.consolidatedCount, 2);
+  assert.equal(okRun.data.suppressedCount, 1);
+  const summaryRaw = fs.readFileSync(targetSummary, 'utf8');
+  assert.match(summaryRaw, /默认优先使用简体中文输出汇报/);
+  assert.match(summaryRaw, /构建前先运行聚焦回归测试/);
+  assert.doesNotMatch(summaryRaw, /缓存目录默认置于 E 盘/);
+
+  // 7) 无剩余可执行条目 -> 静默零写入
+  const idle = consolidateStagedArtifacts({ apply: true }, { proposalsDir: propDir, notesDir });
+  assert.equal(idle.ok, true);
+  assert.equal(idle.data.silent, true);
+  assert.equal(idle.data.processed, 0);
+
+  // 8) 再次失败回滚绝不覆盖用户手动修改
+  const cap2 = captureStagedArtifact({ text: '禁止跳过失败回归直接发布', kind: 'preference', project: 'proj-a', verified: true }, { proposalsDir: propDir, notesDir });
+  assert.equal(cap2.data.capturedCount, 1);
+  const manualLine = '用户外部手改内容';
+  fs.appendFileSync(targetSummary, `\n${manualLine}\n`, 'utf8');
+  const driftRun = consolidateStagedArtifacts({ apply: true }, { proposalsDir: propDir, notesDir });
+  assert.equal(driftRun.ok, false);
+  assert.equal(driftRun.code, 'BASELINE_DRIFT_RECOMPARE_REQUIRED');
+  assert.match(fs.readFileSync(targetSummary, 'utf8'), new RegExp(manualLine));
+});
+
+test('M7/M8 MCP 工具与 agy-work CLI 端到端冒烟', async (t) => {
+  const dir = makeTmp(t, 'agy-m78-e2e-');
+  const pmRoot = path.join(dir, 'plugins', 'personal-memory');
+  fs.cpSync(path.resolve('plugins/personal-memory/scripts'), path.join(pmRoot, 'scripts'), { recursive: true });
+  fs.copyFileSync(path.resolve('plugins/mcp-frames.mjs'), path.join(dir, 'plugins', 'mcp-frames.mjs'));
+
+  const child = spawn(process.execPath, [path.join(pmRoot, 'scripts', 'mcp-server.mjs')], {
+    env: { ...process.env, USERPROFILE: dir, HOME: dir },
+  });
+  t.after(() => child.kill());
+  const rl = createInterface({ input: child.stdout });
+  async function callMcp(name, args) {
+    const line = once(rl, 'line', { signal: AbortSignal.timeout(4000) });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) + '\n');
+    return JSON.parse((await line)[0]).result;
+  }
+
+  const saved = await callMcp('memory_save', { title: '测试遗忘', content: 'MCP端到端墓碑验证词', project: 'proj-m' });
+  assert.equal(Boolean(saved.isError), false);
+  const dry = JSON.parse((await callMcp('memory_forget', { title: '测试遗忘', project: 'proj-m' })).content[0].text);
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.applied, false);
+  const applied = JSON.parse((await callMcp('memory_forget', { title: '测试遗忘', project: 'proj-m', apply: true })).content[0].text);
+  assert.equal(applied.applied, true);
+  const tid = applied.createdTombstones[0].tombstoneId;
+  const listRes = JSON.parse((await callMcp('memory_tombstones', {})).content[0].text);
+  assert.equal(listRes.count, 1);
+  const recalled = (await callMcp('memory_recall', { query: 'MCP端到端墓碑验证词', scope: { project: 'proj-m' } })).content[0].text;
+  assert.match(recalled, /未检索到匹配的历史记忆/);
+  const undone = JSON.parse((await callMcp('memory_unforget', { tombstoneId: tid })).content[0].text);
+  assert.equal(undone.status, 'revoked');
+  child.stdin.end();
+  await once(child, 'exit');
+
+  // agy-work CLI proposal capture / staging / consolidate 预览
+  const propDir = path.join(dir, 'proposals');
+  const notesDir = path.join(pmRoot, 'notes');
+  const cli = path.resolve('scripts/agy-work.mjs');
+  const runCli = (args, body) => {
+    const r = spawnSync(process.execPath, [cli, ...args], { input: JSON.stringify(body), encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    return JSON.parse(r.stdout);
+  };
+  assert.equal(runCli(['proposal', 'capture', '--stdin'], { text: 'CLI 增量整理验证规则', project: 'proj-c', proposalsDir: propDir, notesDir }).data.capturedCount, 1);
+  assert.equal(runCli(['proposal', 'staging', '--stdin'], { proposalsDir: propDir }).data.counts.pending, 1);
+  assert.equal(runCli(['proposal', 'consolidate', '--stdin'], { apply: false, proposalsDir: propDir, notesDir }).data.dryRun, true);
+  assert.equal(runCli(['proposal', 'tombstones', '--stdin'], { includeRevoked: true, notesDir }).data.count, 1);
+});

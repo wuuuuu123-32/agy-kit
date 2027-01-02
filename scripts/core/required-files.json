@@ -56,6 +56,7 @@
     "scripts/work/git-context.mjs",
     "scripts/work/prefs.mjs",
     "scripts/work/memory-candidates.mjs",
+    "scripts/work/memory-staging.mjs",
     "scripts/work/proposal-common.mjs",
     "scripts/work/proposals.mjs",
     "scripts/work/resume-check.mjs",

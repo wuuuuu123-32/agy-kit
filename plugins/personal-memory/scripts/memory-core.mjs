@@ -47,6 +47,120 @@ function sha256Hex(text) {
   return createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex');
 }
 
+function normScopeVal(val) {
+  if (val === undefined || val === null) return '';
+  return String(val).trim().toLowerCase();
+}
+
+function normPathKey(p) {
+  if (!p) return '';
+  const abs = path.resolve(String(p));
+  return process.platform === 'win32' ? abs.toLowerCase() : abs;
+}
+
+function writeJsonAtomicLocal(filePath, obj) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
+  try {
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+
+export function loadTombstoneStore(tombstonesFile) {
+  const empty = { schema: 'agy.memory.tombstones.v1', items: [] };
+  if (!tombstonesFile || !fs.existsSync(tombstonesFile)) return empty;
+  try {
+    const parsed = JSON.parse(stripBom(fs.readFileSync(tombstonesFile, 'utf8')));
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.items)) return empty;
+    return { schema: 'agy.memory.tombstones.v1', items: parsed.items };
+  } catch {
+    return empty;
+  }
+}
+
+function scopeMatchesTombstone(itemScope, ruleScope, wildcardScope = false) {
+  if (!ruleScope || typeof ruleScope !== 'object') return true;
+  for (const field of ['project', 'course', 'account', 'scope']) {
+    if (!Object.hasOwn(ruleScope, field)) continue;
+    const ruleVal = ruleScope[field];
+    if (ruleVal === undefined) continue;
+    if (wildcardScope && (ruleVal === null || ruleVal === '')) continue;
+    if (normScopeVal(itemScope?.[field]) !== normScopeVal(ruleVal)) return false;
+  }
+  return true;
+}
+
+function collectCandidateDigests(candidate) {
+  const out = new Set();
+  const push = (v) => {
+    const s = String(v || '').trim().toLowerCase();
+    if (s) out.add(s);
+  };
+  if (candidate.contentSha256) push(candidate.contentSha256);
+  if (candidate.sourceDigest) push(candidate.sourceDigest);
+  if (candidate.textSha256) push(candidate.textSha256);
+  if (candidate.bodySha256) push(candidate.bodySha256);
+  if (Array.isArray(candidate.digests)) for (const d of candidate.digests) push(d);
+  return out;
+}
+
+export function matchTombstone(candidate, tombstones) {
+  if (!candidate || !Array.isArray(tombstones) || tombstones.length === 0) return null;
+  const candPath = normPathKey(candidate.file || candidate.filePath);
+  const candTitle = String(candidate.title || candidate.meta?.title || '').trim().toLowerCase();
+  const candSource = String(candidate.source || '').trim().toLowerCase();
+  const candScope = {
+    project: candidate.project ?? candidate.meta?.project ?? '',
+    course: candidate.course ?? candidate.meta?.course ?? '',
+    account: candidate.account ?? candidate.meta?.account ?? '',
+    scope: candidate.scope ?? candidate.meta?.scope ?? '',
+  };
+  const candDigests = collectCandidateDigests(candidate);
+
+  for (const t of tombstones) {
+    if (!t || t.status !== 'active') continue;
+    const match = t.match || {};
+    if (match.source && normScopeVal(match.source) !== candSource) continue;
+    if (!scopeMatchesTombstone(candScope, t.scope, Boolean(t.wildcardScope))) continue;
+
+    const ruleDigests = new Set(
+      [
+        match.contentSha256,
+        match.sourceDigest,
+        match.textSha256,
+        match.bodySha256,
+        ...(Array.isArray(match.digests) ? match.digests : []),
+      ].filter(Boolean).map((x) => String(x).trim().toLowerCase()),
+    );
+    const rulePath = normPathKey(match.filePath);
+    const ruleTitle = String(match.title || '').trim().toLowerCase();
+
+    if (ruleDigests.size > 0) {
+      for (const d of candDigests) {
+        if (ruleDigests.has(d)) return t;
+      }
+      if (rulePath && candPath && rulePath === candPath && match.matchFileOnly === true) {
+        return t;
+      }
+      continue;
+    }
+    if (rulePath && candPath && rulePath === candPath) return t;
+    if (ruleTitle && candTitle && ruleTitle === candTitle) return t;
+    if (!rulePath && !ruleTitle && match.source && candSource && normScopeVal(match.source) === candSource) {
+      return t;
+    }
+  }
+  return null;
+}
+
+export function getActiveTombstones(tombstonesFile) {
+  return loadTombstoneStore(tombstonesFile).items.filter((t) => t && t.status === 'active');
+}
+
 function stripBom(s) {
   return typeof s === 'string' && s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
 }
@@ -124,15 +238,38 @@ export function buildSupplementTokens(primaryTokens) {
   return expanded;
 }
 
-export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, indexFile } = {}) {
+export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, indexFile, tombstonesFile } = {}) {
   const effectiveNotesDir = notesDir ? path.resolve(notesDir) : null;
   const effectiveIndexFile = indexFile
     ? path.resolve(indexFile)
     : (effectiveNotesDir ? path.join(path.dirname(effectiveNotesDir), '.state', 'memory-index.json') : null);
+  const effectiveTombstonesFile = tombstonesFile
+    ? path.resolve(tombstonesFile)
+    : (effectiveNotesDir ? path.join(path.dirname(effectiveNotesDir), '.state', 'tombstones.json') : null);
   const entries = new Map();
   const changed = new Set();
   const watchers = new Map();
   let refreshAt = 0;
+
+  function readTombstones() {
+    return loadTombstoneStore(effectiveTombstonesFile);
+  }
+
+  function activeTombstones() {
+    return readTombstones().items.filter((t) => t && t.status === 'active');
+  }
+
+  function entryTombstoneCandidate(entry) {
+    return {
+      file: entry.path,
+      source: entry.source,
+      title: entry.meta?.title || entry.name,
+      meta: entry.meta || {},
+      contentSha256: entry.contentSha256,
+      sourceDigest: entry.meta?.sourceDigest || null,
+      digests: [entry.contentSha256, entry.meta?.sourceDigest, entry.rawBodySha256].filter(Boolean),
+    };
+  }
 
   function listAllMemoryFiles() {
     const files = [];
@@ -200,6 +337,8 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
         const text = stripBom(fs.readFileSync(f.path, 'utf8'));
         const parsed = parseFrontmatter(text);
         const scoped = hasExplicitScopeMeta(parsed.meta);
+        const bodyTrimmed = parsed.body.trim();
+        const headingStripped = bodyTrimmed.replace(/^# [^\n]+\n+/, '').trim();
         entries.set(f.path, {
           ...f,
           name: path.basename(f.path),
@@ -212,7 +351,8 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
           nameLower: path.basename(f.path).toLowerCase(),
           meta: parsed.meta,
           scopeState: scoped ? 'scoped' : 'unscoped_clue',
-          contentSha256: sha256Hex(parsed.body.trim()),
+          contentSha256: sha256Hex(bodyTrimmed),
+          rawBodySha256: headingStripped ? sha256Hex(headingStripped) : null,
         });
       } catch {
         entries.delete(f.path);
@@ -297,12 +437,29 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
     scope = null,
     strictScope = false,
     includeSuperseded = false,
+    includeForgotten = false,
     allowSupplement = true,
     nowMs = Date.now(),
     forceResync = false,
   } = {}) {
     const all = loadEntries(forceResync);
-    const activeEntries = all.filter((e) => e.meta.status !== 'deactivated');
+    const tombstones = activeTombstones();
+    let forgottenExcluded = 0;
+    const activeEntries = [];
+    const forgottenMap = new Map();
+    for (const e of all) {
+      const tomb = matchTombstone(entryTombstoneCandidate(e), tombstones);
+      if (tomb) {
+        if (!includeForgotten) {
+          forgottenExcluded += 1;
+          continue;
+        }
+        forgottenMap.set(e.path, tomb.tombstoneId);
+      } else if (e.meta.status === 'deactivated') {
+        continue;
+      }
+      activeEntries.push(e);
+    }
 
     // 先计算同范围 supersedes 取代关系
     const supersededMap = new Map();
@@ -357,6 +514,7 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
           expiresAt: e.meta.expiresAt || null,
           mtimeNotEffective: !e.meta.effectiveAt,
           supersededBy,
+          forgottenBy: forgottenMap.get(e.path) || null,
           score: 0,
           snippet: e.body.trim().slice(0, 300),
         }));
@@ -365,6 +523,7 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
         searchRounds: 1,
         supplementUsed: false,
         crossScopeExcluded,
+        forgottenExcluded,
         conflicts: [],
         noEvidence: recent.length === 0,
         evidenceSufficient: recent.some((h) => h.scopeMatch !== 'unscoped_clue') || !hasScopeConstraint,
@@ -395,6 +554,7 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
             expired,
             mtimeNotEffective: !e.meta.effectiveAt,
             supersededBy,
+            forgottenBy: forgottenMap.get(e.path) || null,
             matchedCount,
             score: scopeMatch === 'exact' ? score + 2 : score,
             snippet,
@@ -459,6 +619,7 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
       searchRounds,
       supplementUsed,
       crossScopeExcluded,
+      forgottenExcluded,
       conflicts,
       noEvidence: sliced.length === 0,
       evidenceSufficient,
@@ -468,13 +629,27 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
   }
 
   function readProfile() {
+    const tombstones = activeTombstones();
     const out = [];
-    for (const [label, rel] of [
-      ['USER.md（用户画像与偏好）', path.join(mnemonRoot, 'runtime', 'USER.md')],
-      ['MEMORY.md（核心长期记忆）', path.join(mnemonRoot, 'runtime', 'MEMORY.md')],
+    for (const [label, rel, source] of [
+      ['USER.md（用户画像与偏好）', path.join(mnemonRoot, 'runtime', 'USER.md'), 'mnemon-user'],
+      ['MEMORY.md（核心长期记忆）', path.join(mnemonRoot, 'runtime', 'MEMORY.md'), 'mnemon-memory'],
     ]) {
       if (fs.existsSync(rel)) {
-        out.push(`## ${label}\n\n` + fs.readFileSync(rel, 'utf8'));
+        const text = stripBom(fs.readFileSync(rel, 'utf8'));
+        const parsed = parseFrontmatter(text);
+        const tomb = matchTombstone({
+          file: rel,
+          source,
+          title: path.basename(rel),
+          meta: parsed.meta,
+          contentSha256: sha256Hex(parsed.body.trim()),
+        }, tombstones);
+        if (tomb) {
+          out.push(`## ${label}\n\n（已在 AGY 墓碑 ${tomb.tombstoneId} 中遗忘屏蔽；原 ~/.mnemon 文件未被修改。）`);
+        } else {
+          out.push(`## ${label}\n\n` + text);
+        }
       }
     }
     return out.length ? out.join('\n\n---\n\n') : '未找到 ~/.mnemon 核心画像文件。';
@@ -513,11 +688,32 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
     fs.mkdirSync(effectiveNotesDir, { recursive: true });
 
     const contentSha256 = sha256Hex(content);
+    const bodySha256 = sha256Hex(`# ${title}\n\n${content}`);
     const scopeTag = `${input.course || ''}|${input.project || ''}|${input.scope || ''}`;
+
+    // 防复活：若待保存内容与作用域命中有效墓碑，拒绝静默写回
+    const tomb = matchTombstone({
+      source: 'agy-note',
+      title,
+      project: input.project || '',
+      course: input.course || '',
+      account: input.account || '',
+      scope: input.scope || '',
+      digests: [contentSha256, bodySha256],
+    }, activeTombstones());
+    if (tomb) {
+      return {
+        ok: false,
+        code: 'FORGOTTEN_BY_TOMBSTONE',
+        tombstoneId: tomb.tombstoneId,
+        reason: tomb.reason || '已遗忘',
+        error: `该记忆已被墓碑 ${tomb.tombstoneId} 遗忘屏蔽；如需重新记录请先撤销遗忘（unforget）。`,
+      };
+    }
 
     // 内容去重：同标题 + 同范围 + 同正文 SHA-256 不重复创建
     for (const existing of loadEntries(true)) {
-      if (existing.source !== 'agy-note') continue;
+      if (existing.source !== 'agy-note' || existing.meta.status === 'deactivated') continue;
       const eScopeTag = `${existing.meta.course || ''}|${existing.meta.project || ''}|${existing.meta.scope || ''}`;
       const existingDigest = existing.meta.sourceDigest || existing.contentSha256;
       if (existing.meta.title === title && eScopeTag === scopeTag && existingDigest === contentSha256) {
@@ -594,18 +790,389 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
 
   function cleanupStaleDerivedIndex() {
     if (!effectiveIndexFile || !fs.existsSync(effectiveIndexFile)) {
-      return { ok: true, removed: 0, remaining: 0 };
+      return { ok: true, removed: 0, forgottenRemoved: 0, remaining: 0 };
     }
     const idx = JSON.parse(fs.readFileSync(effectiveIndexFile, 'utf8'));
+    const tombstones = activeTombstones();
     const nextEntries = {};
     let removed = 0;
+    let forgottenRemoved = 0;
     for (const [k, v] of Object.entries(idx.entries || {})) {
-      if (fs.existsSync(k)) nextEntries[k] = v;
-      else removed += 1;
+      if (!fs.existsSync(k)) {
+        removed += 1;
+        continue;
+      }
+      const tomb = matchTombstone({
+        file: k,
+        source: v?.source || 'agy-note',
+        title: v?.title || path.basename(k),
+        project: v?.project || '',
+        course: v?.course || '',
+        account: v?.account || '',
+        scope: v?.scope || '',
+        contentSha256: v?.contentSha256 || null,
+        sourceDigest: v?.sourceDigest || null,
+        digests: v?.digests || [],
+      }, tombstones);
+      if (tomb) {
+        forgottenRemoved += 1;
+        continue;
+      }
+      nextEntries[k] = v;
     }
     idx.entries = nextEntries;
-    fs.writeFileSync(effectiveIndexFile, JSON.stringify(idx, null, 2), 'utf8');
-    return { ok: true, removed, remaining: Object.keys(nextEntries).length };
+    writeJsonAtomicLocal(effectiveIndexFile, idx);
+    return { ok: true, removed, forgottenRemoved, remaining: Object.keys(nextEntries).length };
+  }
+
+  function rebuildDerivedIndex() {
+    if (!effectiveIndexFile) {
+      return { ok: false, code: 'INDEX_FILE_MISSING', error: '未配置 indexFile 或 notesDir' };
+    }
+    const all = loadEntries(true);
+    const tombstones = activeTombstones();
+    const nextEntries = {};
+    let forgottenSkipped = 0;
+    let deactivatedSkipped = 0;
+    for (const e of all) {
+      if (matchTombstone(entryTombstoneCandidate(e), tombstones)) {
+        forgottenSkipped += 1;
+        continue;
+      }
+      if (e.meta.status === 'deactivated') {
+        deactivatedSkipped += 1;
+        continue;
+      }
+      nextEntries[e.path] = {
+        title: e.meta.title || e.name,
+        source: e.source,
+        scope: e.meta.scope || null,
+        course: e.meta.course || null,
+        project: e.meta.project || null,
+        account: e.meta.account || null,
+        contentSha256: e.contentSha256,
+        sourceDigest: e.meta.sourceDigest || null,
+        digests: [e.contentSha256, e.meta.sourceDigest, e.rawBodySha256].filter(Boolean),
+        recordedAt: e.meta.recordedAt || e.meta.date || null,
+        status: 'active',
+      };
+    }
+    writeJsonAtomicLocal(effectiveIndexFile, {
+      schema: 'agy.memory.index.v1',
+      rebuiltAt: new Date().toISOString(),
+      entries: nextEntries,
+    });
+    return {
+      ok: true,
+      code: 'OK',
+      indexed: Object.keys(nextEntries).length,
+      forgottenSkipped,
+      deactivatedSkipped,
+    };
+  }
+
+  function buildScopeForEntry(entry, fallbackScope = {}) {
+    return {
+      project: normScopeVal(entry?.meta?.project ?? fallbackScope.project ?? ''),
+      course: normScopeVal(entry?.meta?.course ?? fallbackScope.course ?? ''),
+      account: normScopeVal(entry?.meta?.account ?? fallbackScope.account ?? ''),
+      scope: normScopeVal(entry?.meta?.scope ?? fallbackScope.scope ?? ''),
+    };
+  }
+
+  function isInsideNotesDir(absPath) {
+    if (!effectiveNotesDir || !absPath) return false;
+    const rel = path.relative(effectiveNotesDir, absPath);
+    return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+  }
+
+  function reactivateMemory(filePath) {
+    if (!filePath) return { ok: false, code: 'INVALID_INPUT' };
+    const abs = path.resolve(String(filePath));
+    if (!isInsideNotesDir(abs) || path.basename(abs) === 'managed-summary.md') {
+      return { ok: false, code: 'PATH_DENIED' };
+    }
+    if (!fs.existsSync(abs)) return { ok: false, code: 'NOT_FOUND' };
+    const raw = fs.readFileSync(abs, 'utf8');
+    if (!/^status:\s*deactivated\s*$/m.test(raw)) {
+      return { ok: true, code: 'OK', filePath: abs, status: 'unchanged' };
+    }
+    const updated = raw.replace(/^status:\s*deactivated\s*$/m, 'status: active');
+    fs.writeFileSync(abs, updated, 'utf8');
+    changed.add(abs.toLowerCase());
+    return { ok: true, code: 'OK', filePath: abs, status: 'active' };
+  }
+
+  function forgetMemory(input = {}) {
+    if (input.allowExternalDelete === true || input.mode === 'delete_external') {
+      return {
+        ok: false,
+        code: 'EXTERNAL_SOURCE_PROTECTED',
+        externalModified: false,
+        error: '拒绝删除或修改外部原始记忆（如 ~/.mnemon）。请使用默认 suppress（仅 AGY 遗忘屏蔽）或人工独立授权处理外部文件。',
+      };
+    }
+    if (!effectiveTombstonesFile) {
+      return { ok: false, code: 'TOMBSTONES_FILE_MISSING', error: '未配置 tombstonesFile 或 notesDir' };
+    }
+    const mode = input.mode === 'deactivate_agy_note' ? 'deactivate_agy_note' : 'suppress';
+    const apply = input.apply === true;
+    const reason = String(input.reason || 'user_requested_forget').trim().slice(0, 300);
+    const wildcardScope = input.wildcardScope === true;
+
+    const reqScope = {};
+    for (const f of ['project', 'course', 'account', 'scope']) {
+      if (input[f] !== undefined && input[f] !== null && String(input[f]).trim() !== '') {
+        reqScope[f] = String(input[f]).trim();
+      }
+    }
+    const reqFile = input.filePath ? path.resolve(String(input.filePath)) : null;
+    const reqTitle = input.title ? String(input.title).trim() : null;
+    const reqDigest = input.contentSha256 ? String(input.contentSha256).trim().toLowerCase() : null;
+    const reqSource = input.source ? String(input.source).trim() : null;
+    const reqQuery = input.query ? String(input.query).trim() : null;
+
+    if (!reqFile && !reqTitle && !reqDigest && !reqSource && !reqQuery) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        error: '请至少指定 filePath、title、contentSha256、source 或 query 之一。',
+      };
+    }
+
+    const all = loadEntries(true);
+    const matchedEntries = [];
+    for (const e of all) {
+      if (reqSource && normScopeVal(e.source) !== normScopeVal(reqSource)) continue;
+      if (Object.keys(reqScope).length > 0 && !scopeMatchesTombstone({
+        project: e.meta.project || '',
+        course: e.meta.course || '',
+        account: e.meta.account || '',
+        scope: e.meta.scope || '',
+      }, reqScope, false)) {
+        continue;
+      }
+      let hit = false;
+      if (reqFile && normPathKey(e.path) === normPathKey(reqFile)) hit = true;
+      if (reqTitle && normScopeVal(e.meta.title || e.name) === normScopeVal(reqTitle)) hit = true;
+      if (reqDigest) {
+        const dSet = new Set([e.contentSha256, e.meta.sourceDigest, e.rawBodySha256].filter(Boolean).map((x) => String(x).toLowerCase()));
+        if (dSet.has(reqDigest)) hit = true;
+      }
+      if (!hit && reqQuery) {
+        const tokens = tokenizeQuery(reqQuery);
+        if (tokens.length > 0 && scoreEntry(e, tokens).score > 0) hit = true;
+      }
+      if (!hit && !reqFile && !reqTitle && !reqDigest && !reqQuery && reqSource) hit = true;
+      if (hit) matchedEntries.push(e);
+    }
+
+    const now = new Date().toISOString();
+    const planned = [];
+    const protectedExternalSources = [];
+    const agyNotesToDeactivate = [];
+
+    if (matchedEntries.length > 0) {
+      for (const e of matchedEntries) {
+        const isExternal = e.source !== 'agy-note';
+        const isManagedSummary = path.basename(e.path) === 'managed-summary.md';
+        const effectiveMode = (mode === 'deactivate_agy_note' && !isExternal && !isManagedSummary && isInsideNotesDir(e.path))
+          ? 'deactivate_agy_note'
+          : 'suppress';
+        if (isExternal && mode === 'deactivate_agy_note') {
+          protectedExternalSources.push({ file: e.path, source: e.source, action: 'downgraded_to_suppress' });
+        }
+        if (effectiveMode === 'deactivate_agy_note') {
+          agyNotesToDeactivate.push(e.path);
+        }
+        const digests = [...new Set([e.contentSha256, e.meta.sourceDigest, e.rawBodySha256].filter(Boolean).map((x) => String(x).toLowerCase()))];
+        planned.push({
+          tombstoneId: `TMB-${sha256Hex(`${e.path}|${digests.join(',')}|${now}|${randomUUID()}`).slice(0, 8)}`,
+          status: 'active',
+          mode: effectiveMode,
+          reason,
+          wildcardScope: false,
+          scope: buildScopeForEntry(e),
+          match: {
+            filePath: e.path,
+            source: e.source,
+            title: e.meta.title || e.name,
+            digests,
+            contentSha256: e.contentSha256,
+            sourceDigest: e.meta.sourceDigest || null,
+            matchFileOnly: input.matchFileOnly === true,
+          },
+          createdAt: now,
+          revokedAt: null,
+          revokedReason: null,
+        });
+      }
+    } else if (reqDigest || reqTitle || reqFile) {
+      const ruleScope = wildcardScope
+        ? Object.fromEntries(Object.entries(reqScope))
+        : {
+          project: normScopeVal(reqScope.project || ''),
+          course: normScopeVal(reqScope.course || ''),
+          account: normScopeVal(reqScope.account || ''),
+          scope: normScopeVal(reqScope.scope || ''),
+        };
+      planned.push({
+        tombstoneId: `TMB-${sha256Hex(`${reqFile || ''}|${reqTitle || ''}|${reqDigest || ''}|${JSON.stringify(ruleScope)}|${now}|${randomUUID()}`).slice(0, 8)}`,
+        status: 'active',
+        mode: 'suppress',
+        reason,
+        wildcardScope,
+        scope: ruleScope,
+        match: {
+          ...(reqFile ? { filePath: reqFile } : {}),
+          ...(reqSource ? { source: reqSource } : {}),
+          ...(reqTitle ? { title: reqTitle } : {}),
+          ...(reqDigest ? { digests: [reqDigest], contentSha256: reqDigest } : {}),
+          ...(input.matchFileOnly === true ? { matchFileOnly: true } : {}),
+        },
+        createdAt: now,
+        revokedAt: null,
+        revokedReason: null,
+      });
+    }
+
+    const previewMatches = matchedEntries.map((e) => ({
+      file: e.path,
+      source: e.source,
+      title: e.meta.title || e.name,
+      scope: buildScopeForEntry(e),
+      status: e.meta.status || 'active',
+      wouldDeactivate: agyNotesToDeactivate.includes(e.path),
+    }));
+
+    if (!apply) {
+      return {
+        ok: true,
+        code: 'OK',
+        dryRun: true,
+        applied: false,
+        externalModified: false,
+        matches: previewMatches,
+        wouldCreateTombstones: planned.map((t) => ({
+          tombstoneId: t.tombstoneId,
+          mode: t.mode,
+          scope: t.scope,
+          match: t.match,
+          reason: t.reason,
+        })),
+        protectedExternalSources,
+        agyNotesToDeactivate,
+      };
+    }
+
+    if (planned.length === 0) {
+      return {
+        ok: false,
+        code: 'NO_MATCHING_MEMORY',
+        applied: false,
+        externalModified: false,
+        error: '未找到匹配的记忆条目，未写入任何墓碑。',
+      };
+    }
+
+    const store = readTombstones();
+    const created = [];
+    const deduplicated = [];
+    for (const candidate of planned) {
+      const existing = store.items.find((t) => {
+        if (!t || t.status !== 'active') return false;
+        const sameScope = JSON.stringify(t.scope || {}) === JSON.stringify(candidate.scope || {})
+          && Boolean(t.wildcardScope) === Boolean(candidate.wildcardScope);
+        if (!sameScope) return false;
+        if (normPathKey(t.match?.filePath) !== normPathKey(candidate.match?.filePath)) return false;
+        if (normScopeVal(t.match?.title) !== normScopeVal(candidate.match?.title)) return false;
+        const aDig = (t.match?.digests || []).slice().sort().join(',');
+        const bDig = (candidate.match?.digests || []).slice().sort().join(',');
+        return aDig === bDig;
+      });
+      if (existing) {
+        deduplicated.push(existing.tombstoneId);
+      } else {
+        store.items.push(candidate);
+        created.push(candidate);
+      }
+    }
+
+    writeJsonAtomicLocal(effectiveTombstonesFile, store);
+
+    const deactivatedFiles = [];
+    for (const fp of agyNotesToDeactivate) {
+      const d = deactivateMemory(fp);
+      if (d.ok) deactivatedFiles.push(fp);
+    }
+    const indexCleanup = cleanupStaleDerivedIndex();
+
+    return {
+      ok: true,
+      code: 'OK',
+      dryRun: false,
+      applied: true,
+      externalModified: false,
+      matches: previewMatches,
+      createdTombstones: created.map((t) => ({
+        tombstoneId: t.tombstoneId,
+        mode: t.mode,
+        scope: t.scope,
+        title: t.match.title || null,
+        source: t.match.source || null,
+        filePath: t.match.filePath || null,
+      })),
+      deduplicatedTombstones: deduplicated,
+      deactivatedFiles,
+      protectedExternalSources,
+      indexCleanup,
+    };
+  }
+
+  function unforgetMemory({ tombstoneId, reason = 'user_revoked_tombstone' } = {}) {
+    if (!effectiveTombstonesFile) {
+      return { ok: false, code: 'TOMBSTONES_FILE_MISSING' };
+    }
+    const id = String(tombstoneId || '').trim();
+    if (!id) return { ok: false, code: 'INVALID_INPUT', error: 'tombstoneId 不能为空' };
+    const store = readTombstones();
+    const target = store.items.find((t) => t && t.tombstoneId === id);
+    if (!target) return { ok: false, code: 'TOMBSTONE_NOT_FOUND', tombstoneId: id };
+    if (target.status === 'revoked') {
+      return { ok: true, code: 'ALREADY_REVOKED', tombstoneId: id, restored: false, idempotent: true };
+    }
+    target.status = 'revoked';
+    target.revokedAt = new Date().toISOString();
+    target.revokedReason = String(reason || 'user_revoked_tombstone').slice(0, 300);
+    writeJsonAtomicLocal(effectiveTombstonesFile, store);
+
+    let reactivated = false;
+    if (target.mode === 'deactivate_agy_note' && target.match?.filePath) {
+      const r = reactivateMemory(target.match.filePath);
+      reactivated = r.ok && r.status === 'active';
+    }
+    refreshAt = 0;
+    const indexRebuild = effectiveIndexFile ? rebuildDerivedIndex() : null;
+    return {
+      ok: true,
+      code: 'OK',
+      tombstoneId: id,
+      status: 'revoked',
+      reactivated,
+      externalModified: false,
+      indexRebuild,
+    };
+  }
+
+  function listTombstones({ includeRevoked = false } = {}) {
+    const items = readTombstones().items.filter((t) => t && (includeRevoked || t.status === 'active'));
+    return {
+      ok: true,
+      code: 'OK',
+      tombstonesFile: effectiveTombstonesFile,
+      count: items.length,
+      items,
+    };
   }
 
   const MANAGED_SECTIONS = Object.freeze([
@@ -880,7 +1447,12 @@ export function createMemoryStore({ mnemonRoot = DEFAULT_MNEMON_ROOT, notesDir, 
     saveMemory,
     deactivateMemory,
     cleanupStaleDerivedIndex,
+    rebuildDerivedIndex,
+    forgetMemory,
+    unforgetMemory,
+    listTombstones,
     mergeManagedSummary,
     closeWatchers,
+    tombstonesFile: effectiveTombstonesFile,
   };
 }

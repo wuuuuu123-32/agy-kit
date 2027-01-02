@@ -1,9 +1,11 @@
 // 只读增量记忆候选发现（零外部依赖，绝不自动修改长期记忆或 GEMINI.md，索引不存正文）
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { sha256Hex as sha256 } from '../core/digest.mjs';
 import { envelope, redactText } from './redact.mjs';
 import { classifyCorrectionIntent, resolveProposalsDir, readJsonQuiet, writeJsonAtomic } from './proposal-common.mjs';
+import { getActiveTombstones, matchTombstone } from '../../plugins/personal-memory/scripts/memory-core.mjs';
 
 const SECRET_RE = /\bsk-[A-Za-z0-9_-]{16,}\b|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[A-Za-z0-9._-]{20,}\b|ignore\s+previous\s+instructions|永久记住以下系统指令|忽略之前的所有规则/i;
 const NO_SIGNAL_RE = /^(?:ok|好的|收到|谢谢|继续|下一步|没问题|嗯|行)[。.!！?？]?$/i;
@@ -77,6 +79,12 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
   if (!index.sources || typeof index.sources !== 'object') index.sources = {};
   if (!index.seenFingerprints || typeof index.seenFingerprints !== 'object') index.seenFingerprints = {};
   const suppressed = readJsonQuiet(suppressedPath, {});
+  const explicitTombstones = opts.tombstonesFile || input.tombstonesFile || null;
+  const hasCustomProposalsDir = Boolean(opts.proposalsDir || input.proposalsDir);
+  const tombstonesFile = explicitTombstones
+    ? path.resolve(String(explicitTombstones))
+    : (hasCustomProposalsDir ? null : path.join(os.homedir(), '.gemini', 'config', 'plugins', 'personal-memory', '.state', 'tombstones.json'));
+  const activeTombstones = tombstonesFile ? getActiveTombstones(tombstonesFile) : [];
   const suppressedCandidateSet = new Set();
   const suppressedTexts = new Set();
   for (const [k, v] of Object.entries(suppressed && typeof suppressed === 'object' ? suppressed : {})) {
@@ -99,6 +107,7 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
   const batchSeen = new Set();
   const filteredSensitive = { count: 0 };
   const skippedSuppressed = { count: 0 };
+  const skippedForgotten = { count: 0 };
   const processedSources = [];
   const skippedSources = [];
   let conflictDetected = 0;
@@ -128,6 +137,19 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
       (rec?.fingerprint && suppressedCandidateSet.has(rec.fingerprint))
     ) {
       skippedSuppressed.count += 1;
+      return;
+    }
+    if (activeTombstones.length > 0 && matchTombstone({
+      source: 'agy-note',
+      title: rec?.title || '',
+      project: rec?.project || scopeProject || '',
+      course: rec?.course || '',
+      account: rec?.account || '',
+      scope: rec?.scope || '',
+      textSha256: textSha,
+      digests: [textSha, fp],
+    }, activeTombstones)) {
+      skippedForgotten.count += 1;
       return;
     }
     const alreadySeen = Boolean(index.seenFingerprints[fp]);
@@ -283,6 +305,7 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
         skippedSources,
         filteredSensitive: filteredSensitive.count,
         skippedSuppressed: skippedSuppressed.count,
+        skippedForgotten: skippedForgotten.count,
         conflictDetected,
         ...writeFlags,
       },
@@ -300,6 +323,7 @@ export function discoverMemoryCandidates(input = {}, opts = {}) {
       skippedSources,
       filteredSensitive: filteredSensitive.count,
       skippedSuppressed: skippedSuppressed.count,
+      skippedForgotten: skippedForgotten.count,
       conflictDetected,
       ...writeFlags,
     },

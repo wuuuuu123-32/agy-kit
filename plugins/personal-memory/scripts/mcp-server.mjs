@@ -42,6 +42,7 @@ const TOOLS = [
         },
         strictScope: { type: 'boolean', description: '为 true 时排除范围不明的老笔记' },
         includeSuperseded: { type: 'boolean', description: '是否包含已被同范围新笔记取代的旧条目' },
+        includeForgotten: { type: 'boolean', description: '仅供审计：是否包含已被墓碑遗忘屏蔽的条目' },
         allowSupplement: { type: 'boolean', description: '首轮无可靠命中时是否允许最多 1 轮受控别名补查（默认 true）' },
       },
       additionalProperties: false,
@@ -73,6 +74,53 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'memory_forget',
+    description: '可追溯遗忘一条或一组记忆（默认 apply=false 仅 dry-run 预览影响面；apply=true 写入永久墓碑防止检索/重建/重新导入复活）。默认绝不修改 ~/.mnemon 或其他工具原始文件。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string', description: '可选：按文件绝对路径定位记忆' },
+        title: { type: 'string', description: '可选：按记忆标题匹配' },
+        query: { type: 'string', description: '可选：按关键词预览匹配条目（实际执行按精确条目建墓碑）' },
+        contentSha256: { type: 'string', description: '可选：按正文 SHA-256 精确匹配或预立墓碑' },
+        source: { type: 'string', description: '可选：来源过滤（agy-note/mnemon-active 等）' },
+        project: { type: 'string', description: '可选：限定项目范围' },
+        course: { type: 'string', description: '可选：限定课程范围' },
+        account: { type: 'string', description: '可选：限定账号范围' },
+        scope: { type: 'string', description: '可选：限定 scope 字段' },
+        reason: { type: 'string', description: '遗忘原因（留作审计）' },
+        mode: { type: 'string', enum: ['suppress', 'deactivate_agy_note'], description: '默认 suppress（只写墓碑不改源文件）；deactivate_agy_note 仅对插件内 notes 生效且外部源自动降级为 suppress' },
+        apply: { type: 'boolean', description: '默认 false 仅预览影响面；传 true 才落盘墓碑' },
+        wildcardScope: { type: 'boolean', description: '仅在预立规则型墓碑时允许未指定范围字段作通配' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'memory_unforget',
+    description: '按 tombstoneId 撤销遗忘墓碑（保留审计历史，不物理擦除记录；如曾停用 AGY 内笔记则同步恢复）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tombstoneId: { type: 'string', description: '墓碑 ID（例如 TMB-xxxxxxxx）' },
+        reason: { type: 'string', description: '可选：撤销原因' },
+      },
+      required: ['tombstoneId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'memory_tombstones',
+    description: '只读列出当前 AGY 记忆遗忘墓碑记录。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeRevoked: { type: 'boolean', description: '是否包含已撤销的墓碑历史（默认 false）' },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 function send(msg) {
@@ -91,7 +139,7 @@ function handleMessage(raw) {
       result: {
         protocolVersion: params?.protocolVersion || '2024-11-05',
         capabilities: { tools: {} },
-        serverInfo: { name: 'personal-memory-mcp', version: '1.2.0' },
+        serverInfo: { name: 'personal-memory-mcp', version: '1.3.0' },
       },
     });
     return;
@@ -109,16 +157,17 @@ function handleMessage(raw) {
           scope: args.scope || null,
           strictScope: Boolean(args.strictScope),
           includeSuperseded: Boolean(args.includeSuperseded),
+          includeForgotten: Boolean(args.includeForgotten),
           allowSupplement: args.allowSupplement !== false,
         });
         const header = [
-          `> 提示：检索结果仅作历史线索，不构成当前操作授权（检索轮次=${res.searchRounds}${res.supplementUsed ? '，已受控补查1轮' : ''}${res.crossScopeExcluded ? `，已剔除跨域=${res.crossScopeExcluded}` : ''}）。`,
+          `> 提示：检索结果仅作历史线索，不构成当前操作授权（检索轮次=${res.searchRounds}${res.supplementUsed ? '，已受控补查1轮' : ''}${res.crossScopeExcluded ? `，已剔除跨域=${res.crossScopeExcluded}` : ''}${res.forgottenExcluded ? `，已按墓碑屏蔽=${res.forgottenExcluded}` : ''}）。`,
         ];
         if (res.conflicts.length) {
           header.push(`> 注意：发现 ${res.conflicts.length} 处冲突或过期条目，请核对生效时间后再采信。`);
         }
         const body = res.hits.length
-          ? res.hits.map((h, i) => `### ${i + 1}. [${h.source}|${h.scopeMatch}] ${h.title} (score=${h.score})\n路径: ${h.file}\n时间: recorded=${h.recordedAt || 'unknown'} / effective=${h.effectiveAt || '未标注（mtime不代表生效日）'}${h.expired ? ' [已过期]' : ''}${h.supersededBy ? ` [已被 ${h.supersededBy} 取代]` : ''}\n\`\`\`\n${h.snippet}\n\`\`\``).join('\n\n')
+          ? res.hits.map((h, i) => `### ${i + 1}. [${h.source}|${h.scopeMatch}] ${h.title} (score=${h.score})\n路径: ${h.file}\n时间: recorded=${h.recordedAt || 'unknown'} / effective=${h.effectiveAt || '未标注（mtime不代表生效日）'}${h.expired ? ' [已过期]' : ''}${h.supersededBy ? ` [已被 ${h.supersededBy} 取代]` : ''}${h.forgottenBy ? ` [墓碑屏蔽:${h.forgottenBy}]` : ''}\n\`\`\`\n${h.snippet}\n\`\`\``).join('\n\n')
           : '未检索到匹配的历史记忆（无依据，请勿猜测）。';
         send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `${header.join('\n')}\n\n${body}` }] } });
       } else if (name === 'memory_profile') {
@@ -132,6 +181,15 @@ function handleMessage(raw) {
         } else {
           send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `✅ 已保存到长期记忆: ${saved.filePath}` }] } });
         }
+      } else if (name === 'memory_forget') {
+        const res = store.forgetMemory(args);
+        send({ jsonrpc: '2.0', id, result: { isError: !res.ok, content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] } });
+      } else if (name === 'memory_unforget') {
+        const res = store.unforgetMemory(args);
+        send({ jsonrpc: '2.0', id, result: { isError: !res.ok, content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] } });
+      } else if (name === 'memory_tombstones') {
+        const res = store.listTombstones(args);
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] } });
       } else {
         send({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: `Unknown tool: ${name}` }] } });
       }

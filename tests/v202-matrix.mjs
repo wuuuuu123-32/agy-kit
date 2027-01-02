@@ -142,6 +142,7 @@ test('桥接、接力、统计与基准各命中实际入口，开发去重且�
 test('Helium 入口按依赖选测，模板含同步与生效检查，发布仍跑双端', () => {
   for (const [source, required] of [
     ['scripts/work/memory-candidates.mjs', 'tests/memory-and-quota.mjs'],
+    ['scripts/work/memory-staging.mjs', 'tests/memory-and-quota.mjs'],
     ['scripts/work/proposal-common.mjs', 'tests/memory-and-quota.mjs'],
     ['scripts/work/proposals.mjs', 'tests/evolution-and-control-center.mjs'],
     ['scripts/cli/help.mjs', 'tests/daily-cli.mjs'],
