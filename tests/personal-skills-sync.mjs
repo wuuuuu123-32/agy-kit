@@ -256,3 +256,60 @@ test('S12b: junction pointing to wrong target is refused without touching target
     fs.rmSync(f.dir, { recursive: true, force: true });
   }
 });
+
+test('S16+S17+S18+S19: fail-closed when adaptations file, protected rule, or protected source is missing; ordinary skill keeps default note', () => {
+  const dir = mkTmp();
+  try {
+    const spSrc = path.join(dir, 'src-study-pack');
+    const dpSrc = path.join(dir, 'src-daily-study-pack');
+    const ordSrc = path.join(dir, 'src-ordinary');
+    const skillsRoot = path.join(dir, 'skills');
+    const stateFile = path.join(dir, 'state.json');
+    const mapFile = path.join(dir, 'map.json');
+    const adaptFile = path.join(dir, 'adapt.json');
+
+    writeUtf8(path.join(spSrc, 'SKILL.md'), '---\nname: study-pack\ndescription: sp\n---\n\nSP body.\n');
+    writeUtf8(path.join(dpSrc, 'SKILL.md'), '---\nname: daily-study-pack\ndescription: dp\n---\n\nDP body.\n');
+    writeUtf8(path.join(ordSrc, 'SKILL.md'), '---\nname: ordinary\ndescription: ord\n---\n\nORD body.\n');
+    writeUtf8(mapFile, JSON.stringify({ 'study-pack': spSrc, 'daily-study-pack': dpSrc, ordinary: ordSrc }));
+
+    // Valid initial install with explicit rules for protected skills and NO rule for ordinary (S19)
+    writeUtf8(adaptFile, JSON.stringify({
+      schemaVersion: 1,
+      skills: {
+        'study-pack': { description: { mode: 'preserve-source' }, noteMode: 'none', replacements: [] },
+        'daily-study-pack': { description: { mode: 'preserve-source' }, noteMode: 'none', replacements: [] },
+      },
+    }));
+    const rInit = runSync(['--apply', '--map', mapFile, '--adaptations', adaptFile, '--state-file', stateFile, '--skills-root', skillsRoot]);
+    assert.equal(rInit.status, 0, rInit.stderr);
+    // S19: ordinary unconfigured skill still receives default note
+    assert.match(fs.readFileSync(path.join(skillsRoot, 'ordinary', 'SKILL.md'), 'utf8'), /\[Antigravity 适配提示\]/);
+    const spBefore = sha256(path.join(skillsRoot, 'study-pack', 'SKILL.md'));
+    const dpBefore = sha256(path.join(skillsRoot, 'daily-study-pack', 'SKILL.md'));
+
+    // S16: missing adaptations file -> non-zero, zero writes
+    const r16 = runSync(['--check', '--map', mapFile, '--adaptations', path.join(dir, 'missing.json'), '--state-file', stateFile, '--skills-root', skillsRoot]);
+    assert.notEqual(r16.status, 0);
+    assert.equal(sha256(path.join(skillsRoot, 'study-pack', 'SKILL.md')), spBefore);
+    assert.equal(sha256(path.join(skillsRoot, 'daily-study-pack', 'SKILL.md')), dpBefore);
+
+    // S17: adaptations exists but protected rule dropped -> exit 3, zero writes
+    const badAdapt = path.join(dir, 'adapt-dropped.json');
+    writeUtf8(badAdapt, JSON.stringify({
+      schemaVersion: 1,
+      skills: { 'daily-study-pack': { description: { mode: 'preserve-source' }, noteMode: 'none', replacements: [] } },
+    }));
+    const r17 = runSync(['--apply', '--map', mapFile, '--adaptations', badAdapt, '--state-file', stateFile, '--skills-root', skillsRoot]);
+    assert.equal(r17.status, 3);
+    assert.equal(sha256(path.join(skillsRoot, 'study-pack', 'SKILL.md')), spBefore);
+    assert.equal(sha256(path.join(skillsRoot, 'daily-study-pack', 'SKILL.md')), dpBefore);
+
+    // S18: protected source SKILL.md missing -> exit 3, must NOT return 0
+    fs.unlinkSync(path.join(dpSrc, 'SKILL.md'));
+    const r18 = runSync(['--check', '--map', mapFile, '--adaptations', adaptFile, '--state-file', stateFile, '--skills-root', skillsRoot]);
+    assert.equal(r18.status, 3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

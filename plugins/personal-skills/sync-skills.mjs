@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+const PROTECTED_SKILLS = new Set(['study-pack', 'daily-study-pack', 'codex-delegate']);
 
 function sha256Buf(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -273,7 +274,10 @@ function main() {
   let map, adaptations, state;
   try {
     map = loadJsonFile(opts.mapFile, true);
-    adaptations = loadJsonFile(opts.adaptationsFile, false) || { schemaVersion: 1, skills: {} };
+    adaptations = loadJsonFile(opts.adaptationsFile, true);
+    if (!adaptations || adaptations.schemaVersion !== 1 || !adaptations.skills || typeof adaptations.skills !== 'object' || Array.isArray(adaptations.skills)) {
+      throw new Error(`Invalid adaptations config structure: ${opts.adaptationsFile}`);
+    }
     state = loadJsonFile(opts.stateFile, false) || { schemaVersion: 1, skills: {} };
     if (!state.skills || typeof state.skills !== 'object') state.skills = {};
   } catch (err) {
@@ -303,9 +307,18 @@ function main() {
   const skipped = [];
 
   for (const [name, srcDir] of entries) {
+    const isProtected = PROTECTED_SKILLS.has(name);
+    if (isProtected && !Object.prototype.hasOwnProperty.call(skillRules, name)) {
+      conflicts.push(`[${name}] missing required adaptation entry in skill-adaptations.json (refusing fallback overwrite)`);
+      continue;
+    }
     const srcMd = path.join(srcDir, 'SKILL.md');
     if (!fs.existsSync(srcMd)) {
-      skipped.push(`[skip] missing ${srcMd}`);
+      if (isProtected || (opts.only && opts.only.has(name))) {
+        conflicts.push(`[${name}] missing source SKILL.md: ${srcMd}`);
+      } else {
+        skipped.push(`[skip] missing ${srcMd}`);
+      }
       continue;
     }
     const dstDir = path.join(opts.skillsRoot, name);
