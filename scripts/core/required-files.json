@@ -163,6 +163,7 @@
     ],
     "personal-memory": [
       "plugins/personal-memory/plugin.json",
+      "plugins/personal-memory/rules/AGENTS.md",
       "plugins/personal-memory/skills/personal-memory/SKILL.md",
       "plugins/personal-memory/scripts/mcp-server.mjs",
       "plugins/personal-memory/scripts/memory-core.mjs",

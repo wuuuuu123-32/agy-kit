@@ -10,6 +10,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ensureWritableDb, parseJsonSafe, resolveWorkDbPath, withWorkDb, withReadOnlyWorkDb } from './db.mjs';
 import { envelope, isModuleEnabled, redactObject, redactText } from './redact.mjs';
+import { captureStagedArtifact } from './memory-staging.mjs';
 
 export { detectWorkspaceMeta };
 
@@ -1141,7 +1142,7 @@ export function finishTask(input = {}, opts = {}) {
   const trustedRes = getTrustedScopeIfProvided(input, sc, opts);
   if (!trustedRes.ok) return envelope({ ok: false, code: trustedRes.code, data: { error: trustedRes.error } });
 
-  return withWorkDb({ create: false, dbPath: opts.dbPath }, (db) => {
+  const result = withWorkDb({ create: false, dbPath: opts.dbPath }, (db) => {
     if (!db) return envelope({ ok: false, code: 'NO_STATE', data: { taskId } });
     const w = ensureWritableDb(db);
     if (!w.ok) return envelope({ ok: false, code: w.code });
@@ -1369,6 +1370,43 @@ export function finishTask(input = {}, opts = {}) {
       throw err;
     }
   });
+
+  // 半自动 Phase 1 暂存：仅在真实日用库或显式启用时，把已核实完成的任务结论静默写入暂存队列
+  // 绝不修改 notes/、managed-summary.md 或 ~/.mnemon，且任何异常都不阻塞 finishTask 返回。
+  try {
+    const env = opts.env || process.env;
+    const disabled = env?.AGY_DISABLE_AUTO_MEMORY_CAPTURE === '1' || process.env.AGY_DISABLE_AUTO_MEMORY_CAPTURE === '1';
+    const isCustomDb = Boolean(opts.dbPath || env?.AGY_WORK_DB || process.env.AGY_WORK_DB);
+    const shouldAutoCapture = !disabled && (
+      opts.autoCaptureStaging === true
+      || Boolean(opts.proposalsDir)
+      || !isCustomDb
+    );
+    const closed = result?.data?.closedTask;
+    const rawConclusion = String(input.conclusion || '').trim();
+    const conclusion = String(result?.data?.returnedSummary?.conclusion || '').trim();
+    const wasRedacted = rawConclusion !== '' && rawConclusion !== conclusion;
+    if (shouldAutoCapture && result?.ok === true && closed?.state === 'done' && !wasRedacted && conclusion.length >= 6 && !result.data?.replayed) {
+      const projectName = input.workspace ? path.basename(path.resolve(String(input.workspace))) : '';
+      captureStagedArtifact({
+        title: closed.title || closed.taskId,
+        text: conclusion,
+        source: 'task_finish',
+        sourceRef: `task:${closed.taskId}`,
+        taskId: closed.taskId,
+        workspaceKey: closed.workspaceKey || null,
+        project: projectName,
+        kind: 'fact',
+        verified: true,
+      }, {
+        proposalsDir: opts.proposalsDir,
+        notesDir: opts.notesDir,
+        tombstonesFile: opts.tombstonesFile,
+      });
+    }
+  } catch { /* 静默兜底：不影响 finishTask 主回执 */ }
+
+  return result;
 }
 
 export function resumeTask(input = {}, opts = {}) {

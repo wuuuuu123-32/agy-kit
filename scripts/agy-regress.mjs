@@ -73,7 +73,7 @@ const groups = [
     name: 'memory-and-proposals',
     files: [
       'scripts/work/memory-candidates.mjs', 'scripts/work/memory-staging.mjs', 'scripts/work/proposals.mjs', 'scripts/work/proposal-common.mjs',
-      'plugins/personal-memory/scripts/memory-core.mjs', 'plugins/personal-memory/scripts/mcp-server.mjs', 'tests/memory-and-quota.mjs',
+      'plugins/personal-memory/rules/AGENTS.md', 'plugins/personal-memory/scripts/memory-core.mjs', 'plugins/personal-memory/scripts/mcp-server.mjs', 'tests/memory-and-quota.mjs',
     ],
     tests: ['tests/memory-and-quota.mjs', 'tests/evolution-and-control-center.mjs', 'tests/daily-cli.mjs'],
   },

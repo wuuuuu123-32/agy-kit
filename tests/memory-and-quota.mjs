@@ -816,3 +816,70 @@ test('M7/M8 MCP 工具与 agy-work CLI 端到端冒烟', async (t) => {
   assert.equal(runCli(['proposal', 'consolidate', '--stdin'], { apply: false, proposalsDir: propDir, notesDir }).data.dryRun, true);
   assert.equal(runCli(['proposal', 'tombstones', '--stdin'], { includeRevoked: true, notesDir }).data.count, 1);
 });
+
+test('M9 半自动省心模式：finishTask 自动静默进 Phase 1、取消/密钥/禁用开关安全拦截且不碰摘要', (t) => {
+  const dir = makeTmp(t, 'agy-m9-');
+  const dbPath = path.join(dir, 'work.sqlite');
+  const propDir = path.join(dir, 'proposals');
+  const notesDir = path.join(dir, 'notes');
+  const wsDir = path.join(dir, 'demo-proj');
+  fs.mkdirSync(wsDir, { recursive: true });
+  const summaryPath = path.join(notesDir, 'managed-summary.md');
+
+  // 1) 未显式启用且为自定义 dbPath 时，绝不触发自动捕获（保护隔离）
+  const t0 = startTask({ workspace: wsDir, title: '隔离任务' }, { dbPath });
+  finishTask({
+    workspace: wsDir,
+    taskId: t0.data.task.taskId,
+    expectedRevision: t0.data.task.revision,
+    conclusion: '自定义库默认不写入宿主暂存',
+  }, { dbPath });
+  assert.equal(listStagedArtifacts({}, { proposalsDir: propDir }).data.total, 0);
+
+  // 2) 开启 autoCaptureStaging：已完成任务静默进 Phase 1，不改 managed-summary.md
+  const t1 = startTask({ workspace: wsDir, title: '构建优化' }, { dbPath });
+  const f1 = finishTask({
+    workspace: wsDir,
+    taskId: t1.data.task.taskId,
+    expectedRevision: t1.data.task.revision,
+    conclusion: '默认先跑聚焦测试再跑双端回归',
+  }, { dbPath, proposalsDir: propDir, notesDir, autoCaptureStaging: true });
+  assert.equal(f1.ok, true);
+  assert.equal(fs.existsSync(summaryPath), false);
+  const st1 = listStagedArtifacts({}, { proposalsDir: propDir });
+  assert.equal(st1.data.counts.pending, 1);
+  assert.equal(st1.data.items[0].source, 'task_finish');
+  assert.equal(st1.data.items[0].project, 'demo-proj');
+
+  // 3) 取消的任务不进入 Phase 1
+  const t2 = startTask({ workspace: wsDir, title: '取消任务' }, { dbPath });
+  finishTask({
+    workspace: wsDir,
+    taskId: t2.data.task.taskId,
+    expectedRevision: t2.data.task.revision,
+    state: 'cancelled',
+    conclusion: '已取消任务的结论不应入暂存',
+  }, { dbPath, proposalsDir: propDir, notesDir, autoCaptureStaging: true });
+  assert.equal(listStagedArtifacts({}, { proposalsDir: propDir }).data.total, 1);
+
+  // 4) 含密钥的结论不进 Phase 1，但 finishTask 仍正常成功
+  const t3 = startTask({ workspace: wsDir, title: '敏感任务' }, { dbPath });
+  const f3 = finishTask({
+    workspace: wsDir,
+    taskId: t3.data.task.taskId,
+    expectedRevision: t3.data.task.revision,
+    conclusion: '临时令牌 sk-1234567890abcdef1234567890secret 勿存',
+  }, { dbPath, proposalsDir: propDir, notesDir, autoCaptureStaging: true });
+  assert.equal(f3.ok, true);
+  assert.equal(listStagedArtifacts({}, { proposalsDir: propDir }).data.total, 1);
+
+  // 5) 环境变量 AGY_DISABLE_AUTO_MEMORY_CAPTURE=1 可一键关闭
+  const t4 = startTask({ workspace: wsDir, title: '禁用开关任务' }, { dbPath });
+  finishTask({
+    workspace: wsDir,
+    taskId: t4.data.task.taskId,
+    expectedRevision: t4.data.task.revision,
+    conclusion: '关闭自动捕获后不应入暂存队列',
+  }, { dbPath, proposalsDir: propDir, notesDir, autoCaptureStaging: true, env: { ...process.env, AGY_DISABLE_AUTO_MEMORY_CAPTURE: '1' } });
+  assert.equal(listStagedArtifacts({}, { proposalsDir: propDir }).data.total, 1);
+});
